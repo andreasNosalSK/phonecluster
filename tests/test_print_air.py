@@ -604,5 +604,157 @@ class TestStorage(_HubCase):
         self.assertAlmostEqual(self._hub().devices["purifier"]["filter_hours_used"], 7.0, delta=0.02)
 
 
+class TestPrintHubReports(unittest.TestCase):
+    def test_a_lost_report_is_sent_again_and_all_are_repeated(self) -> None:
+        hub_mod = _load("printfarm_hub")
+        sent: list[dict[str, Any]] = []
+        works = False
+
+        def http(_m: str, url: str, _h: Any, body: bytes, _t: float) -> tuple[int, str]:
+            if url.endswith("/api/fleet"):
+                sent.append(json.loads(body))
+                return (200, "{}") if works else (503, "")
+            return 200, "{}"
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(hub_mod.time, "monotonic", return_value=10_000.0) as clock:
+            hub = hub_mod.PrintFarmHub(data_dir=Path(folder), allow_loopback_urls=True, air_quality_hub_url="http://127.0.0.1:9", http_client_fn=http)
+            hub._last_fleet_summary = {**hub._last_fleet_summary, "printing_count": 1}
+            hub._sync_fleet_transitions()
+            hub._sync_fleet_transitions()
+            self.assertEqual(len(sent), 1)
+            works = True
+            clock.return_value += 31
+            for _ in range(3):
+                hub._sync_fleet_transitions()
+            self.assertEqual(len(sent), 2)
+            clock.return_value += 301
+            for _ in range(3):
+                hub._sync_fleet_transitions()
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[-1]["repeat_sec"], 300)
+
+
+class TestDustBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = _load("usb_pm_sds011_bridge")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.tty = self.root / "class"
+        self.tty.mkdir()
+        patch = mock.patch.object(self.mod, "SYS_TTY", self.tty)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _plug(self, name: str, socket_name: str, chip: str = "1a86:7523") -> None:
+        for old in self.tty.iterdir():
+            if (self.tty / old.name).exists() and socket_name in str((old / "device").resolve()):
+                self._unplug(old.name)
+        usb = self.root / "devices" / socket_name
+        port = usb / f"{socket_name}:1.0" / name
+        port.mkdir(parents=True, exist_ok=True)
+        (usb / "idVendor").write_text(chip.split(":")[0] + "\n")
+        (usb / "idProduct").write_text(chip.split(":")[1] + "\n")
+        (self.tty / name).mkdir(exist_ok=True)
+        (self.tty / name / "device").symlink_to(port)
+
+    def _unplug(self, name: str) -> None:
+        (self.tty / name / "device").unlink()
+        (self.tty / name).rmdir()
+
+    def test_the_sensor_is_found_again_under_another_name_and_a_printer_is_left_alone(self) -> None:
+        self._plug("ttyUSB0", "1-1")
+        self._plug("ttyUSB1", "1-2")  # a printer with the same chip
+        bridge = self.mod.Sds011Bridge(serial_port="/dev/ttyUSB0")
+        bridge._socket = self.mod.usb_socket("/dev/ttyUSB0")
+        self.assertEqual(bridge._socket[1], "1a86:7523")
+        self.assertEqual(bridge.find_port(), "/dev/ttyUSB0")
+        self._unplug("ttyUSB0")
+        with self.assertRaisesRegex(FileNotFoundError, "gone from its USB socket"):
+            bridge.find_port()
+        self._plug("ttyUSB2", "1-1")
+        self.assertEqual(bridge.find_port(), "/dev/ttyUSB2")
+        self._unplug("ttyUSB2")
+        self._unplug("ttyUSB1")
+        self._plug("ttyUSB0", "1-2")  # after a restart of the USB bus the printer has the sensor's old name
+        with self.assertRaisesRegex(FileNotFoundError, "gone from its USB socket"):
+            bridge.find_port()
+
+    def test_without_usb_details_the_configured_name_is_used(self) -> None:
+        there = self.root / "port"
+        there.write_text("")
+        self.assertEqual(self.mod.Sds011Bridge(serial_port=str(there)).find_port(), str(there))
+        with self.assertRaisesRegex(FileNotFoundError, "plugged in"):
+            self.mod.Sds011Bridge(serial_port=str(self.root / "none")).find_port()
+
+    def _pauses(self, results: list[Any], seconds_each: float) -> list[float]:
+        bridge = self.mod.Sds011Bridge()
+        clock, pauses = [0.0], []
+
+        def poll() -> None:
+            clock[0] += seconds_each
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+
+        def wait(seconds: float) -> None:
+            pauses.append(seconds)
+            if not results:
+                bridge._stop.set()
+
+        with mock.patch.object(bridge, "poll_once", side_effect=poll), mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: clock[0]):
+            with mock.patch.object(bridge._stop, "wait", side_effect=wait):
+                bridge.start_background_loop()
+                bridge._thread.join(10)
+        return pauses
+
+    def test_the_readings_keep_their_rhythm_and_a_missing_sensor_is_looked_for_sooner(self) -> None:
+        self.assertEqual(self._pauses([None, FileNotFoundError("gone"), RuntimeError("no frames")], 35.0), [265.0, 10.0, 265.0])
+        self.assertEqual(self._pauses([FileNotFoundError("gone")], 0.0), [30.0])
+
+    def test_home_assistant_is_told_even_if_the_broker_came_later(self) -> None:
+        bridge = self.mod.Sds011Bridge(mqtt_host="127.0.0.1")
+        with mock.patch.object(self.mod, "mqtt_publish_direct", side_effect=OSError("refused")):
+            bridge.publish_reading(5, 8)
+        self.assertIn("refused", bridge.status()["last_publish_error"])
+        with mock.patch.object(self.mod, "mqtt_publish_direct") as publish:
+            bridge.publish_reading(5, 8)
+            bridge.publish_reading(6, 9)
+        topics = [c.args[4] for c in publish.call_args_list]
+        self.assertEqual([t.split("/")[0] for t in topics], ["homeassistant", "homeassistant", "printfarm", "printfarm"])
+        config, reading = json.loads(publish.call_args_list[0].args[5]), json.loads(publish.call_args.args[5])
+        self.assertEqual((config["expire_after"], reading["interval_sec"]), (750, 300.0))
+        self.assertEqual(bridge.status()["last_publish_error"], "")
+
+
+class TestTuyaBridge(unittest.TestCase):
+    def test_a_silent_broker_does_not_delay_the_answer_and_one_device_gets_one_call_at_a_time(self) -> None:
+        mod = _load("tuya_local_bridge")
+        release, inside, most = threading.Event(), [0], [0]
+        self.addCleanup(release.set)
+
+        def driver(_dev: Any, _action: str, dps: Any) -> dict[str, Any]:
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+            threading.Event().wait(0.02)
+            inside[0] -= 1
+            return {"dps": dps}
+
+        with tempfile.TemporaryDirectory() as folder:
+            bridge = mod.TuyaLocalBridge(Path(folder), mqtt_host="127.0.0.1", driver_fn=driver)
+            bridge.register_device({"id": "plug", "ip": "127.0.0.1", "local_key": "k"})
+            sent: list[Any] = []
+            with mock.patch.object(bridge, "_publish_mqtt", side_effect=lambda _id, p: (release.wait(10), sent.append(p["dps"]["1"]))):
+                callers = [threading.Thread(target=bridge.set_dps, args=("plug", {"1": i})) for i in range(4)]
+                for c in callers:
+                    c.start()
+                for c in callers:
+                    c.join(5)
+                    self.assertFalse(c.is_alive())  # although the broker has not taken one message yet
+                self.assertEqual((most[0], sent), (1, []))
+                release.set()
+                self.assertTrue(_wait_for(lambda: len(sent) == 4))
+
+
 if __name__ == "__main__":
     unittest.main()

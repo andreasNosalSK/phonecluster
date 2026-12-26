@@ -31,6 +31,7 @@ import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 _MQTT_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
@@ -184,7 +185,29 @@ def is_lan_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, 
     return is_lan_host_safe(parsed.hostname, port, allow_public=allow_public)
 
 
-def build_sds011_ha_discovery(zone: str) -> list[tuple[str, dict[str, Any]]]:
+SYS_TTY = Path("/sys/class/tty")
+MISSING_RETRY_SEC = 30.0  # an unplugged sensor is looked for this often
+
+
+def usb_socket(port: str) -> tuple[str, str]:
+    """The USB socket that a serial port sits in, and its chip ("1a86:7523"); empty where the system does not tell.
+
+    Names such as /dev/ttyUSB0 go to whoever is plugged in first, the socket stays the same.
+    """
+    device = SYS_TTY / Path(os.path.realpath(port)).name / "device"
+    if not device.exists():
+        return "", ""
+    place = Path(os.path.realpath(device))
+    if place.name.startswith("tty"):
+        place = place.parent  # .../1-1.2/1-1.2:1.0/ttyUSB0
+    try:
+        chip = ":".join((place.parent / f"id{part}").read_text(encoding="ascii").strip() for part in ("Vendor", "Product"))
+    except (OSError, ValueError):
+        return "", ""
+    return str(place), chip
+
+
+def build_sds011_ha_discovery(zone: str, *, expire_after: int = 0) -> list[tuple[str, dict[str, Any]]]:
     safe_zone = _sanitize_zone(zone)
     state_topic = f"printfarm/air/{safe_zone}"
     device = {
@@ -193,6 +216,9 @@ def build_sds011_ha_discovery(zone: str) -> list[tuple[str, dict[str, Any]]]:
         "manufacturer": "Nova Fitness",
         "model": "SDS011 Laser PM Sensor",
     }
+    common: dict[str, Any] = {"device": device, "origin": {"name": "PhoneCluster SDS011 bridge"}}
+    if expire_after > 0:
+        common["expire_after"] = expire_after  # then Home Assistant shows "unavailable" instead of an old value
     return [
         (
             f"homeassistant/sensor/phonecluster_sds011_{safe_zone}/pm25/config",
@@ -204,7 +230,7 @@ def build_sds011_ha_discovery(zone: str) -> list[tuple[str, dict[str, Any]]]:
                 "unit_of_measurement": "µg/m³",
                 "device_class": "pm25",
                 "state_class": "measurement",
-                "device": device,
+                **common,
             },
         ),
         (
@@ -217,7 +243,7 @@ def build_sds011_ha_discovery(zone: str) -> list[tuple[str, dict[str, Any]]]:
                 "unit_of_measurement": "µg/m³",
                 "device_class": "pm10",
                 "state_class": "measurement",
-                "device": device,
+                **common,
             },
         ),
     ]
@@ -277,15 +303,19 @@ class Sds011Bridge:
         self.last_error: str = ""
         self.last_publish_error: str = ""
         self.sample_count: int = 0
+        self._ha_announced = False
+        self._socket: tuple[str, str] = ("", "")  # where the sensor was when it last delivered a reading
 
-    def _publish_mqtt(self, topic: str, payload: str, *, retain: bool = False) -> None:
+    def _publish_mqtt(self, topic: str, payload: str, *, retain: bool = False) -> str:
+        """Send one message; returns what went wrong."""
         if not self.mqtt_host:
-            return
+            return ""
         try:
             mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
                                 topic, payload.encode("utf-8"), retain=retain)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            return f"MQTT error: {exc}"[:160]
+        return ""
 
     def publish_reading(self, pm2_5: float, pm10_0: float) -> dict[str, Any]:
         payload = {
@@ -294,6 +324,7 @@ class Sds011Bridge:
             "source": self.zone,
             "pm2_5": round(float(pm2_5), 1),
             "pm10_0": round(float(pm10_0), 1),
+            "interval_sec": self.poll_interval_sec,  # so that the hub knows when this sensor is late
         }
         pub_err = ""
         if self.air_hub_url:
@@ -316,12 +347,42 @@ class Sds011Bridge:
             else:
                 pub_err = f"hub URL blocked: {err_u}"[:160]
         if self.mqtt_host:
-            self._publish_mqtt(f"printfarm/air/{self.zone}", json.dumps(payload, allow_nan=False))
+            # Announced here and not once at the start: after a power cut this program is often up before the broker
+            mqtt_err = "" if self._ha_announced or not self.ha_discovery else self._announce()
+            mqtt_err = mqtt_err or self._publish_mqtt(f"printfarm/air/{self.zone}", json.dumps(payload, allow_nan=False))
+            pub_err = "; ".join(e for e in (pub_err, mqtt_err) if e)
         with self._lock:
             self.last_reading = payload
             self.last_publish_error = pub_err
             self.sample_count += 1
         return payload
+
+    def _announce(self) -> str:
+        for topic, cfg in build_sds011_ha_discovery(self.zone, expire_after=int(2.5 * self.poll_interval_sec)):
+            problem = self._publish_mqtt(topic, json.dumps(cfg, allow_nan=False), retain=True)
+            if problem:
+                return problem
+        self._ha_announced = True
+        return ""
+
+    def find_port(self) -> str:
+        """The serial port to open. After the first reading it follows the sensor's USB socket, not the name.
+
+        Only that socket: 3D printers use the same chips, and opening the port of a printer restarts it in mid-print.
+        """
+        place, chip = self._socket
+        if not place:
+            if not os.path.exists(self.serial_port):
+                raise FileNotFoundError(f"{self.serial_port} is not there. Is the sensor plugged in?")
+            return self.serial_port
+        if usb_socket(self.serial_port) == (place, chip):
+            return self.serial_port
+        for tty in sorted(SYS_TTY.iterdir()) if SYS_TTY.is_dir() else ():
+            if usb_socket(tty.name) == (place, chip):
+                return f"/dev/{tty.name}"
+        raise FileNotFoundError(
+            "The sensor is gone from its USB socket. Plug it into the same one, or set SDS011_PORT and restart (other devices are left alone)."
+        )
 
     def _read_frames_stream(
         self,
@@ -430,22 +491,22 @@ class Sds011Bridge:
         except ImportError as exc:
             raise RuntimeError("pyserial not installed (or configure SDS011_TCP_HOST/SDS011_TCP_PORT)") from exc
 
-        with serial.Serial(self.serial_port, baudrate=9600, timeout=2.0) as ser:
+        port = self.find_port()
+        with serial.Serial(port, baudrate=9600, timeout=2.0, exclusive=True) as ser:
             pm25, pm10 = self._read_frames_stream(
                 ser.read,
                 ser.write,
                 flush_fn=ser.reset_input_buffer,
                 is_tcp=False,
             )
+        self._socket = usb_socket(port)
         return self.publish_reading(pm25, pm10)
 
     def start_background_loop(self) -> None:
-        if self.ha_discovery and self.mqtt_host:
-            for topic, cfg in build_sds011_ha_discovery(self.zone):
-                self._publish_mqtt(topic, json.dumps(cfg, allow_nan=False), retain=True)
-
         def _loop() -> None:
             while not self._stop.is_set():
+                started = time.monotonic()
+                pause = self.poll_interval_sec
                 try:
                     self.poll_once()
                     with self._lock:
@@ -454,8 +515,10 @@ class Sds011Bridge:
                     with self._lock:
                         self.last_error = str(exc)[:200]
                         self.laser_state = "sleeping"
-                sleep_sec = max(10.0, self.poll_interval_sec - self.warmup_sec)
-                self._stop.wait(sleep_sec)
+                    if isinstance(exc, FileNotFoundError):
+                        pause = MISSING_RETRY_SEC
+                # A measurement takes half a minute of its own: without counting it, the readings came later and later
+                self._stop.wait(max(10.0, pause - (time.monotonic() - started)))
 
         self._thread = threading.Thread(target=_loop, name="sds011-loop", daemon=True)
         self._thread.start()
@@ -490,7 +553,7 @@ class Sds011Bridge:
         if st["last_publish_error"]:
             err_bits.append(f"<p style='color:#d29922;'>Publish error: {html.escape(st['last_publish_error'])}</p>")
         return (
-            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>PhoneCluster USB SDS011 PM Bridge</title>"
             "<style>body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;}</style></head><body>"
             "<h1>USB SDS011 Laser PM2.5 / PM10 Bridge</h1>"

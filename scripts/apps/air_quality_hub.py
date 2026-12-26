@@ -990,7 +990,7 @@ summary:focus-visible,a:focus-visible{outline:3px solid var(--link);outline-offs
   function answer(word, why) { cls(byId("answer"), word); text(byId("word"), WORDS[word]); text(byId("why"), why); }
   function line(id, points, at) {
     var end = points.length ? points[points.length - 1][0] : 0;
-    var value = points.map(function (p) { return (600 - (end - p[0]) * 600 / 180).toFixed(1) + "," + (120 - Math.min(125, p[at]) * 0.96).toFixed(1); }).join(" ");
+    var value = points.filter(function (p) { return p[at] >= 0; }).map(function (p) { return (600 - (end - p[0]) * 600 / 180).toFixed(1) + "," + (120 - Math.min(125, p[at]) * 0.96).toFixed(1); }).join(" ");
     if (byId(id).getAttribute("points") !== value) byId(id).setAttribute("points", value);
   }
   function draw(s) {
@@ -1008,7 +1008,8 @@ summary:focus-visible,a:focus-visible{outline:3px solid var(--link);outline-offs
     show(byId("moisture"), s.moisture);
     line("airline", s.trend, 1); line("fanline", s.trend, 2);
     var worst = 0, top = 0; s.trend.forEach(function (t) { worst = Math.max(worst, t[1]); top = Math.max(top, t[2]); });
-    text(byId("trendtext"), s.trend.length > 1 ? "The air reached at most " + worst + "% of the limit, and the fan at most " + top + "%." : "Nothing to show yet.");
+    var gaps = s.trend.filter(function (t) { return t[1] < 0; }).length;
+    text(byId("trendtext"), s.trend.length < 2 ? "Nothing to show yet." : (gaps === s.trend.length ? "Nothing measured the air." : "The air reached at most " + worst + "% of the limit" + (gaps ? ", not measured for " + gaps + " min" : "") + ".") + " The fan reached at most " + top + "%.");
     rows(byId("sensors"), s.sensors.map(function (z) {
       return {name: z.name, value: z.state === "online" ? ago(z.age) : z.state === "warming_up" ? "warming up" : "silent", tone: z.state === "unavailable" ? "badtext" : "", note: z.state === "unavailable" ? "Last reading " + ago(z.age) : ""};
     }));
@@ -2637,10 +2638,11 @@ class AirQualityHub:
                 if self._filter_hours_unsaved >= FILTER_SAVE_HOURS:
                     self._save_filter_hours_locked()
             minute = int(now_clock // 60)
+            rated = round(severity * 100) if ratios else -1  # -1: nothing measured, which is not the same as clean
             if self._trend and self._trend[-1][0] == minute:
-                self._trend[-1][1:] = [max(self._trend[-1][1], int(severity * 100)), target_pct]
+                self._trend[-1][1:] = [max(self._trend[-1][1], rated), target_pct]
             else:
-                self._trend.append([minute, int(severity * 100), target_pct])
+                self._trend.append([minute, rated, target_pct])
 
         # Filament Moisture Guard (worst-case across active zones)
         rh_thr = float(self.thresholds.get("moisture_rh_pct", 55.0))
