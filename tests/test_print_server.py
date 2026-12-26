@@ -7,17 +7,25 @@ import gzip
 import http.client
 import importlib.util
 import json
+import os
+import re
+import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 HUB_FILE = Path(__file__).resolve().parent.parent / "scripts" / "apps" / "printfarm_hub.py"
 _spec = importlib.util.spec_from_file_location("printfarm_hub_server", HUB_FILE)
@@ -463,7 +471,8 @@ class ServerCase(HubCase):
     def ask(self, method: str, path: str, body: Any = None, **headers: str) -> tuple[int, dict[str, str], bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
-            conn.request(method, path, body=body, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            conn.request(method, path, body=body, headers={k.replace("_", "-"): v for k, v in headers.items()},
+                         encode_chunked="Transfer_Encoding" in headers)
             answer = conn.getresponse()
             return answer.status, {k.lower(): v for k, v in answer.getheaders()}, answer.read()
         finally:
@@ -530,6 +539,236 @@ class TestStatusAnswer(ServerCase):
             answers = {self.ask("GET", "/", Accept_Encoding="gzip")[2] for _ in range(3)}
         self.assertEqual(pack.call_count, 1)
         self.assertEqual(gzip.decompress(answers.pop()).decode("utf-8"), hub_mod._WEB_UI_HTML)
+
+
+def upload_form(data: bytes, name: str = "cube.gcode", **fields: str) -> bytes:
+    """What OrcaSlicer sends."""
+    parts = [b'--B\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (k.encode(), v.encode()) for k, v in fields.items()]
+    parts.append(b'--B\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n' % name.encode())
+    parts.append(b"Content-Type: application/octet-stream\r\n\r\n" + data + b"\r\n--B--\r\n")
+    return b"".join(parts)
+
+
+class TestUploads(ServerCase):
+    FORM = {"X_Api_Key": "test-token", "Content_Type": "multipart/form-data; boundary=B"}
+    TO = "/slicer/a/api/files/local"
+    BIG = bytes(range(256)) * 4096 * 5 + b"end"  # 5 MB: larger than what stays in memory
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.make_hub()
+        self.add_printer(self.hub)
+        self.sent: list[tuple[str, bytes, bool]] = []
+        self.hub.drivers["moonraker"].upload = self.take
+        self.serve(self.hub)
+
+    def take(self, _printer: Any, filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
+        self.assertIsInstance(data, bytes)
+        self.sent.append((filename, data, start_print))
+        return {"ok": True, "print_started": start_print, "detail": ""}
+
+    def files(self) -> list[str]:
+        return sorted(str(p.relative_to(self.data_dir)) for p in self.data_dir.rglob("*") if p.is_file() and "uploads" in p.parts)
+
+    def test_a_large_file_arrives_whole_in_every_way_it_may_be_sent(self) -> None:
+        form = upload_form(self.BIG, print="true")
+
+        def pieces() -> Any:
+            for at in range(0, len(form), 300_000):
+                yield form[at:at + 300_000]
+
+        self.assertEqual(self.ask("POST", self.TO, form, **self.FORM)[0], 201)
+        self.assertEqual(self.ask("POST", self.TO, pieces(), **self.FORM, Transfer_Encoding="chunked")[0], 201)
+        self.assertEqual(self.ask("POST", "/slicer/a/server/files/upload", form, **self.FORM)[0], 201)
+        self.assertEqual(self.ask("POST", "/api/printers/a/upload?print=1&filename=cube.gcode", self.BIG, Authorization="Bearer test-token")[0], 201)
+        self.assertEqual(self.sent, [("cube.gcode", self.BIG, True)] * 4)
+        self.assertEqual(self.files(), ["uploads/a/cube.gcode"], "nothing else is left")
+
+    def test_the_file_is_asked_for_only_with_a_token(self) -> None:
+        form = upload_form(self.BIG)
+        head = (f"POST {self.TO} HTTP/1.1\r\nHost: hub\r\nX-Api-Key: %s\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+                f"Expect: 100-continue\r\nContent-Length: {len(form)}\r\n\r\n")
+        for token, first in (("wrong", b"HTTP/1.1 401"), ("test-token", b"HTTP/1.1 100")):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=20) as conn, conn.makefile("rb") as answer:
+                conn.sendall((head % token).encode())
+                self.assertTrue(answer.readline().startswith(first))
+                if token == "test-token":
+                    answer.readline()
+                    conn.sendall(form)
+                    self.assertTrue(answer.readline().startswith(b"HTTP/1.1 201"))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_wrong_token_is_told_also_to_those_who_send_at_once(self) -> None:
+        # The connection was closed under the browser, which then showed a network error.
+        for _ in range(3):
+            status, _, body = self.ask("POST", self.TO, bytes(20_000_000), X_Api_Key="wrong")
+            self.assertEqual(status, 401)
+            self.assertIn(b"unauthorized", body)
+
+    def test_a_large_upload_is_in_memory_once(self) -> None:
+        form = upload_form(self.BIG * 4)
+        size = len(form)
+        tracemalloc.start()
+        try:
+            self.addCleanup(tracemalloc.stop)
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            self.assertEqual(self.ask("POST", self.TO + "?queue=true", form, **self.FORM)[0], 201)
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 1.5 * size)
+
+    def test_uploads_take_turns_in_memory(self) -> None:
+        now, most, lock, form = 0, 0, threading.Lock(), upload_form(self.BIG)
+
+        def slow(*_args: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal now, most
+            with lock:
+                now += 1
+                most = max(most, now)
+            time.sleep(0.05)
+            with lock:
+                now -= 1
+            return {"ok": True, "detail": ""}
+
+        self.hub.drivers["moonraker"].upload = slow
+        codes: list[int] = []
+        with mock.patch.object(hub_mod, "UPLOADS_AT_ONCE_BYTES", int(len(form) * 1.5)):
+            senders = [threading.Thread(target=lambda: codes.append(self.ask("POST", self.TO, form, **self.FORM)[0])) for _ in range(4)]
+            for sender in senders:
+                sender.start()
+            for sender in senders:
+                sender.join(20)
+        self.assertEqual((codes, most), ([201] * 4, 1))
+
+    def test_a_full_phone_says_so(self) -> None:
+        full = OSError(hub_mod.errno.ENOSPC, "No space left on device")
+        with mock.patch.object(hub_mod.tempfile, "SpooledTemporaryFile", side_effect=full):
+            status, _, body = self.ask("POST", self.TO, upload_form(b"G28\n"), **self.FORM)
+        self.assertEqual(status, 507)
+        self.assertIn(b"No space left", body)
+
+
+class TestConnections(ServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.make_hub()
+        self.add_printer(self.hub)
+
+    def test_one_connection_serves_many_requests(self) -> None:
+        self.serve(self.hub)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(conn.close)
+        tag = ""
+        for method, path, body, want in (
+            ("GET", "/health", None, 200), ("HEAD", "/", None, 200), ("GET", "/api/status", None, 200), ("GET", "/api/status", None, 304),
+            ("DELETE", "/api/queue/none", None, 404), ("POST", "/api/materials/usage", b'{"grams": 5}', 200), ("GET", "/nowhere", None, 404),
+        ):
+            conn.request(method, path, body=body, headers={"If-None-Match": tag, "Authorization": "Bearer test-token"})
+            answer = conn.getresponse()
+            content = answer.read()
+            self.assertEqual(answer.status, want, path)
+            self.assertEqual(content == b"", method == "HEAD" or want == 304)
+            if path == "/api/status":
+                tag = answer.getheader("ETag") or ""
+            self.assertIsNotNone(conn.sock, "the connection is kept")
+        self.assertEqual(self.server.connections, 1)
+
+    def test_a_body_nobody_read_is_not_taken_for_the_next_request(self) -> None:
+        self.serve(self.hub)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=20) as conn:
+            smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+            conn.sendall(b"DELETE /api/queue/none HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-token\r\nContent-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+            conn.shutdown(socket.SHUT_WR)
+            with conn.makefile("rb") as stream:
+                answer = stream.read()
+        self.assertEqual(answer.count(b"HTTP/1.1"), 1)
+        self.assertIn(b"404", answer.split(b"\r\n")[0])
+
+    def test_a_client_that_sends_a_byte_now_and_then_is_dropped(self) -> None:
+        with mock.patch.object(hub_mod, "CLIENT_STALL_SEC", 0.3):
+            self.serve(self.hub)
+            with socket.create_connection(("127.0.0.1", self.port), timeout=20) as conn:
+                wait_for(lambda: self.server.connections == 1, "the connection")
+
+                def trickle() -> bool:
+                    try:
+                        conn.sendall(b"G")
+                    except OSError:
+                        pass
+                    time.sleep(0.02)
+                    return self.server.connections == 0
+
+                wait_for(trickle, "the end of the connection", 10)
+
+    def test_too_many_connections_are_turned_away_and_the_rest_goes_on(self) -> None:
+        with mock.patch.object(hub_mod, "MAX_CONNECTIONS", 3):
+            self.serve(self.hub)
+            idle = [socket.create_connection(("127.0.0.1", self.port), timeout=20) for _ in range(3)]
+            wait_for(lambda: self.server.connections == 3, "three connections")
+            self.assertEqual(self.ask("GET", "/health")[0], 503)
+            for conn in idle:
+                conn.close()
+            wait_for(lambda: self.server.connections == 0, "their end")
+            self.assertEqual(self.ask("GET", "/health")[0], 200)
+
+    def test_connections_are_not_kept_while_there_are_many(self) -> None:
+        with mock.patch.object(hub_mod, "BUSY_CONNECTIONS", 0):
+            self.serve(self.hub)
+            self.assertEqual(self.ask("GET", "/health")[1].get("connection"), "close")
+
+    def test_a_closed_page_leaves_no_trace_in_the_log(self) -> None:
+        self.serve(self.hub)
+        with mock.patch.object(sys, "stderr") as log:
+            for exc in (BrokenPipeError(), ConnectionResetError(), socket.timeout()):
+                try:
+                    raise exc
+                except OSError:
+                    self.server.handle_error(None, ("127.0.0.1", 1))
+        log.write.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux", "reads /proc")
+class TestStopping(unittest.TestCase):
+    def test_no_thread_can_take_the_stop_signal_away(self) -> None:
+        # A thread that polled a printer sometimes got it, and the hub went on until it was killed.
+        port = free_port()
+        boot = (
+            "import runpy, socketserver, sys\n"
+            "real = socketserver.TCPServer.server_bind\n"
+            "def bind(self):\n"
+            "    self.server_address = ('127.0.0.1', self.server_address[1])\n"
+            "    real(self)\n"
+            "socketserver.TCPServer.server_bind = bind\n"
+            "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": folder, "PORT": str(port), "DATA_DIR": folder, "APP_API_TOKEN": "t"}
+            proc = subprocess.Popen([sys.executable, "-c", boot, str(HUB_FILE)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                def answers() -> bool:
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                        return True
+                    except OSError:
+                        return False
+
+                wait_for(answers, "the start", 30)
+                others = [t for t in Path(f"/proc/{proc.pid}/task").iterdir() if t.name != str(proc.pid)]  # the main one waits for it
+                self.assertTrue(others)
+                for task in others:
+                    try:
+                        blocked = re.search(r"^SigBlk:\s*(\w+)", (task / "status").read_text(), re.M)
+                    except OSError:  # that thread has just ended
+                        continue
+                    assert blocked is not None
+                    self.assertTrue(int(blocked.group(1), 16) & (1 << (signal.SIGTERM - 1)))
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(10), 0)
+            finally:
+                proc.kill()
+                proc.wait()
 
 
 if __name__ == "__main__":

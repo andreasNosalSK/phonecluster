@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import errno
 import ftplib
 import functools
 import gzip
@@ -34,6 +35,7 @@ import io
 import ipaddress
 import json
 import math
+import mmap
 import operator
 import os
 import re
@@ -716,7 +718,7 @@ def _parse_header_params(header_val: str) -> tuple[str, dict[str, str]]:
 
 def parse_multipart_form_data(
     content_type: str,
-    body: bytes,
+    body: bytes | mmap.mmap,
 ) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
     """Pure-Python RFC 7578 multipart/form-data parser (no deprecated `cgi` module)."""
     ctype, params = _parse_header_params(content_type)
@@ -727,32 +729,36 @@ def parse_multipart_form_data(
         raise ValueError("Missing multipart boundary")
 
     delim = b"--" + boundary.encode("latin-1")
-    chunks = body.split(delim)
     fields: dict[str, str] = {}
     files: dict[str, dict[str, Any]] = {}
 
-    for chunk in chunks[1:]:
-        if chunk.startswith(b"--"):
+    # Searched in place: a sliced file may have 64 MB, and only its own bytes are copied, once.
+    at = body.find(delim)
+    while at != -1:
+        start = at + len(delim)
+        at = body.find(delim, start)
+        end = len(body) if at == -1 else at
+        if body[start : min(start + 2, end)] == b"--":
             break
-        if chunk.startswith(b"\r\n"):
-            chunk = chunk[2:]
-        elif chunk.startswith(b"\n"):
-            chunk = chunk[1:]
-        if chunk.endswith(b"\r\n"):
-            chunk = chunk[:-2]
-        elif chunk.endswith(b"\n"):
-            chunk = chunk[:-1]
+        if body[start : min(start + 2, end)] == b"\r\n":
+            start += 2
+        elif body[start : min(start + 1, end)] == b"\n":
+            start += 1
+        if body[max(start, end - 2) : end] == b"\r\n":
+            end -= 2
+        elif body[max(start, end - 1) : end] == b"\n":
+            end -= 1
 
-        sep_idx = chunk.find(b"\r\n\r\n")
+        sep_idx = body.find(b"\r\n\r\n", start, end)
         sep_len = 4
         if sep_idx == -1:
-            sep_idx = chunk.find(b"\n\n")
+            sep_idx = body.find(b"\n\n", start, end)
             sep_len = 2
         if sep_idx == -1:
             continue
 
-        raw_hdrs = chunk[:sep_idx].decode("latin-1", errors="replace")
-        part_data = chunk[sep_idx + sep_len :]
+        raw_hdrs = body[start:sep_idx].decode("latin-1", errors="replace")
+        part_data = body[sep_idx + sep_len : end]
         part_headers: dict[str, str] = {}
         for line in raw_hdrs.splitlines():
             if ":" in line:
@@ -7155,9 +7161,105 @@ th{background:var(--panel2);color:var(--muted);font-weight:600;}
 # ---------------------------------------------------------------------------
 
 
+MAX_CONNECTIONS = 64  # each has a thread
+BUSY_CONNECTIONS = 32  # from here on a connection is closed after its answer
+CLIENT_STALL_SEC = 30.0  # without a byte, or for the head of a request
+KEEP_ALIVE_SEC = 15.0  # the page asks every 5 seconds
+SLOWEST_BYTES_PER_SEC = 20_000  # a body that arrives more slowly than this for long is given up
+UPLOAD_IN_MEMORY_BYTES = 2 * 1024 * 1024  # a larger one waits in a file
+UPLOADS_AT_ONCE_BYTES = MAX_UPLOAD_BYTES + 32 * 1024 * 1024  # in memory, while they go to the printers
+UPLOAD_TURN_SEC = 900.0
+
+
+def _is_client_gone(exc: BaseException | None) -> bool:
+    """Whether an error only says that somebody closed the page, or that the Wi-Fi went away."""
+    gone = {errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN}
+    return isinstance(exc, (ConnectionError, socket.timeout)) or (isinstance(exc, OSError) and exc.errno in gone)
+
+
 class _HardenedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64  # a page with many cameras opens several connections at the same moment
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._places = threading.Lock()
+        self.connections = 0
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._places:
+            full = self.connections >= MAX_CONNECTIONS
+            self.connections += not full
+        if full:
+            try:
+                request.settimeout(1.0)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no thread for it
+            self._left()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._left()
+
+    def _left(self) -> None:
+        with self._places:
+            self.connections -= 1
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not _is_client_gone(sys.exc_info()[1]):
+            super().handle_error(request, client_address)
+
+
+class _PatientReader(io.RawIOBase):
+    """Reads from a client until a set time: one byte now and then must not hold a thread for ever."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        super().__init__()
+        self._sock = sock
+        self.until = 0.0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buf: Any) -> int:
+        left = self.until - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the client is too slow")
+        self._sock.settimeout(min(left, CLIENT_STALL_SEC))
+        try:
+            return self._sock.recv_into(buf)
+        finally:
+            self._sock.settimeout(CLIENT_STALL_SEC)
+
+
+class _UploadTurns:
+    """Lets uploads into memory as long as there is room. The others wait, each in its file."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._used = 0
+
+    def take(self, size: int) -> bool:
+        with self._changed:
+            if not self._changed.wait_for(lambda: self._used == 0 or self._used + size <= UPLOADS_AT_ONCE_BYTES, UPLOAD_TURN_SEC):
+                return False
+            self._used += size
+            return True
+
+    def give_back(self, size: int) -> None:
+        with self._changed:
+            self._used -= size
+            self._changed.notify_all()
 
 
 @functools.lru_cache(maxsize=4)
@@ -7172,11 +7274,57 @@ def _truthy_flag(val: Any) -> bool:
 
 def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     write_token = resolve_api_token(api_token, env_key="APP_API_TOKEN")
+    upload_turns = _UploadTurns()
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
         def setup(self) -> None:
-            self.request.settimeout(30.0)
+            self.request.settimeout(CLIENT_STALL_SEC)
             super().setup()
+            self.rfile.close()
+            self._incoming = _PatientReader(self.connection)
+            self.rfile = io.BufferedReader(self._incoming, 65536)
+            self._patience = CLIENT_STALL_SEC
+
+        def handle_one_request(self) -> None:
+            self._incoming.until = time.monotonic() + self._patience
+            self._patience = KEEP_ALIVE_SEC
+            self._body_read = False
+            self.headers = None  # type: ignore[assignment]
+            super().handle_one_request()
+            if self._body_is_left():
+                self.close_connection = True
+                self._drop_body()
+
+        def _body_is_left(self) -> bool:
+            if self._body_read or self.headers is None:
+                return False
+            return bool(self.headers.get("Transfer-Encoding")) or str(self.headers.get("Content-Length") or "0").strip() != "0"
+
+        def _drop_body(self) -> None:
+            """Closing while the client still sends would destroy the answer ("wrong token") before it is read."""
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self._incoming.until = time.monotonic() + 10.0
+                left = MAX_UPLOAD_BYTES
+                while left > 0:
+                    got = self.rfile.read1(65536)
+                    if not got:
+                        break
+                    left -= len(got)
+            except (OSError, ValueError):
+                pass
+
+        def handle_expect_100(self) -> bool:
+            return True  # the body is asked for in _read_body, after the token was checked
+
+        def end_headers(self) -> None:
+            crowded = getattr(self.server, "connections", 0) > BUSY_CONNECTIONS
+            if not self.close_connection and (crowded or self._body_is_left()):
+                self.send_header("Connection", "close")
+            super().end_headers()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -7191,7 +7339,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
         def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None, same_as: bytes = b"") -> None:
             """What browsers ask for again and again: compressed, or only "not modified" (while `same_as` is the same)."""
@@ -7238,67 +7387,98 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 except OSError:
                     pass
 
-        def _read_body(self, max_bytes: int) -> bytes | None:
-            te = str(self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in te:
-                self._send_continue_if_expected()
-                out = bytearray()
-                while True:
-                    size_line = self.rfile.readline(64)
-                    if not size_line:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated chunked stream"})
-                        return None
-                    size_str = size_line.split(b";", 1)[0].strip()
-                    try:
-                        chunk_len = int(size_str, 16)
-                    except ValueError:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunked encoding"})
-                        return None
-                    if chunk_len < 0:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunk size"})
-                        return None
-                    if chunk_len == 0:
-                        for _ in range(64):
-                            trailer = self.rfile.readline(4096)
-                            if not trailer or trailer in (b"\r\n", b"\n"):
-                                break
-                        break
-                    if len(out) + chunk_len > max_bytes:
-                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
-                        return None
-                    chunk = self.rfile.read(chunk_len)
-                    if len(chunk) != chunk_len:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated chunked body"})
-                        return None
-                    out.extend(chunk)
-                    crlf = self.rfile.read(2)
-                    if crlf != b"\r\n":
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunk terminator"})
-                        return None
-                return bytes(out)
-
-            raw_clen = self.headers.get("Content-Length")
-            if raw_clen is None:
-                return b""
-            try:
-                clen = int(raw_clen)
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
-                return None
-            if clen < 0:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
-                return None
-            if clen > max_bytes:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
-                return None
-            if clen > 0:
-                self._send_continue_if_expected()
-                body = self.rfile.read(clen)
-                if len(body) != clen:  # the sender is gone: half a G-code file must not be printed
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated body"})
+        def _read_body(self, max_bytes: int, *, spool: bool = False) -> Any:
+            """The body, or None when an error was sent. With `spool` a large one is a file in the data folder, as `mmap`."""
+            chunked = "chunked" in str(self.headers.get("Transfer-Encoding") or "").lower()
+            size = 0
+            if not chunked:
+                raw_clen = self.headers.get("Content-Length")
+                if raw_clen is None:
+                    self._body_read = True
+                    return b""
+                try:
+                    size = int(raw_clen)
+                except ValueError:
+                    size = -1
+                if size < 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
                     return None
-                return body
-            return b""
+                if size > max_bytes:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
+                    return None
+            try:
+                with self._body_store(size, spool) as store:
+                    self._send_continue_if_expected()
+                    error = self._read_chunks(store, max_bytes) if chunked else self._read_plain(store, size)
+                    if error:
+                        self._send_json(*error)
+                        return None
+                    self._body_read = True
+                    size = store.tell()
+                    if spool and size > UPLOAD_IN_MEMORY_BYTES:
+                        store.flush()
+                        return mmap.mmap(store.fileno(), size, access=mmap.ACCESS_READ)
+                    store.seek(0)
+                    return store.read()
+            except OSError as exc:
+                if _is_client_gone(exc):
+                    raise
+                self._send_json(HTTPStatus.INSUFFICIENT_STORAGE, {"error": f"the upload could not be stored: {exc.strerror}"})
+                return None
+
+        def _body_store(self, size: int, spool: bool) -> Any:
+            if not spool:
+                return io.BytesIO()
+            if hub.data_dir is not None:
+                (hub.data_dir / "uploads").mkdir(parents=True, exist_ok=True)
+            if hub.data_dir is not None and size > UPLOAD_IN_MEMORY_BYTES:
+                hub._make_room_for_upload(2 * size)
+            # Not /tmp: in a container that is memory. The file has no name, so nothing is left after a crash.
+            return tempfile.SpooledTemporaryFile(max_size=UPLOAD_IN_MEMORY_BYTES, dir=None if hub.data_dir is None else str(hub.data_dir))
+
+        def _read_plain(self, store: Any, size: int) -> tuple[int, dict[str, str]] | None:
+            self._incoming.until = time.monotonic() + 2 * CLIENT_STALL_SEC + size / SLOWEST_BYTES_PER_SEC
+            while size > 0:
+                chunk = self.rfile.read(min(size, 262144))
+                if not chunk:  # the sender is gone: half a G-code file must not be printed
+                    return HTTPStatus.BAD_REQUEST, {"error": "truncated body"}
+                store.write(chunk)
+                size -= len(chunk)
+            return None
+
+        def _read_chunks(self, store: Any, max_bytes: int) -> tuple[int, dict[str, str]] | None:
+            started = time.monotonic()
+            total = 0
+            while True:
+                self._incoming.until = started + 2 * CLIENT_STALL_SEC + total / SLOWEST_BYTES_PER_SEC
+                size_line = self.rfile.readline(64)
+                if not size_line:
+                    return HTTPStatus.BAD_REQUEST, {"error": "truncated chunked stream"}
+                size_str = size_line.split(b";", 1)[0].strip()
+                try:
+                    chunk_len = int(size_str, 16)
+                except ValueError:
+                    return HTTPStatus.BAD_REQUEST, {"error": "invalid chunked encoding"}
+                if chunk_len < 0:
+                    return HTTPStatus.BAD_REQUEST, {"error": "invalid chunk size"}
+                if chunk_len == 0:
+                    for _ in range(64):
+                        trailer = self.rfile.readline(4096)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    return None
+                total += chunk_len
+                if total > max_bytes:
+                    return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"}
+                while chunk_len > 0:
+                    chunk = self.rfile.read(min(chunk_len, 262144))
+                    if not chunk:
+                        return HTTPStatus.BAD_REQUEST, {"error": "truncated chunked body"}
+                    store.write(chunk)
+                    chunk_len -= len(chunk)
+                    self._incoming.until = started + 2 * CLIENT_STALL_SEC + store.tell() / SLOWEST_BYTES_PER_SEC
+                if self.rfile.read(2) != b"\r\n":
+                    return HTTPStatus.BAD_REQUEST, {"error": "malformed chunk terminator"}
 
         def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:
             raw_path, _, raw_query = str(self.path or "/").partition("?")
@@ -7312,6 +7492,9 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
         # --------------------------------------------------------------
         # GET Routes
         # --------------------------------------------------------------
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
 
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
@@ -7484,8 +7667,12 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             if not self._require_write_auth(allow_api_key=is_slicer):
                 return
 
-            raw = self._read_body(MAX_UPLOAD_BYTES if is_upload else MAX_BODY_BYTES)
+            raw = self._read_body(MAX_UPLOAD_BYTES if is_upload else MAX_BODY_BYTES, spool=is_upload)
             if raw is None:
+                return
+            in_memory = len(raw) if is_upload else 0
+            if in_memory and not upload_turns.take(in_memory):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "other uploads are still being sent to printers; try again later"})
                 return
             ct = str(self.headers.get("Content-Type") or "")
 
@@ -7495,6 +7682,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 if m_octo:
                     pid = m_octo.group(1)
                     fields, files = parse_multipart_form_data(ct, raw)
+                    raw = b""
                     fobj = files.get("file") or (next(iter(files.values())) if files else None)
                     if fobj is None:
                         raise ValueError("Missing multipart 'file' field")
@@ -7528,6 +7716,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 if m_moon:
                     pid = m_moon.group(1)
                     fields, files = parse_multipart_form_data(ct, raw)
+                    raw = b""
                     fobj = files.get("file") or (next(iter(files.values())) if files else None)
                     if fobj is None:
                         raise ValueError("Missing multipart 'file' field")
@@ -7562,6 +7751,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     pid = m_up.group(1)
                     if ct.lower().startswith("multipart/form-data"):
                         fields, files = parse_multipart_form_data(ct, raw)
+                        raw = b""
                         fobj = files.get("file") or (next(iter(files.values())) if files else None)
                         if fobj is None:
                             raise ValueError("Missing multipart 'file' field")
@@ -7571,7 +7761,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                         enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
                     else:
                         fn = str(self.headers.get("X-Filename") or qs.get("filename") or "")
-                        data = raw
+                        data, raw = bytes(raw), b""
                         start_p = _truthy_flag(qs.get("print"))
                         enq = _truthy_flag(qs.get("queue"))
                     res = hub.handle_upload(pid, fn, data, start_print=start_p, enqueue=enq, source="hub-upload")
@@ -7661,6 +7851,9 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
             except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            finally:
+                if in_memory:
+                    upload_turns.give_back(in_memory)
 
         # --------------------------------------------------------------
         # PUT & DELETE Routes
@@ -7715,8 +7908,10 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
 
 def main() -> None:
-    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Blocked in every thread, and awaited below. With a handler, a signal that another thread happened to get
+    # did not wake the main thread, which waits for connections: now and then stopping took 10 seconds.
+    stop_signals = {signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     hub = PrintFarmHub(
@@ -7756,13 +7951,10 @@ def main() -> None:
         f"ai_workers={len(hub.ai_workers)}, AUTO_PAUSE={hub.auto_pause})",
         flush=True,
     )
-    try:
-        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
-    except KeyboardInterrupt:
-        pass
-    finally:
-        hub.stop_background_threads()
-        srv.server_close()
+    # Requests wake it; the default interval wakes the phone twice a second.
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 3600}, name="printfarm-hub-http", daemon=True).start()
+    signal.sigwait(stop_signals)
+    hub.stop_background_threads()
 
 
 if __name__ == "__main__":
