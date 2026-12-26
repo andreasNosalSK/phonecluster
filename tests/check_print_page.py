@@ -176,6 +176,9 @@ class PrintPage(unittest.TestCase):
         expect(auto).to_be_visible()
         card.get_by_role("button", name="Edit").focus()
         self.page.evaluate("window.scrollTo(0, 120)")
+        # The page marks the cards that came into view a moment after the scroll; an observer made now is told after the page's.
+        self.page.evaluate("""() => new Promise(done => requestAnimationFrame(() => {
+            new IntersectionObserver((_, me) => { me.disconnect(); done(); }).observe(document.getElementById('fleet')); }))""")
         self.page.evaluate("""() => { window.changes = []; new MutationObserver(l => l.forEach(m => window.changes.push(m.type + ' ' + (m.target.className || m.target.nodeName))))
             .observe(document.getElementById('fleet'), {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-label', 'data-state']}); }""")
         self.update()
