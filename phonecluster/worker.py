@@ -395,8 +395,9 @@ class WorkerState:
         return False
 
     def sweep_leftovers(self) -> int:
-        """Remove files that an earlier run of this worker had not finished writing, and its job scripts."""
-        freed = leftovers.sweep(self.supervisor.state_dir)
+        """Remove files that an earlier run of this worker had not finished writing, its job scripts, and the
+        logs of apps that were removed long ago."""
+        freed = leftovers.sweep(self.supervisor.state_dir) + self.supervisor.drop_logs_of_removed_apps()
         for folder in filter(None, (Path(self.workdir), _private_script_stage_dir(Path(self.workdir)))):
             freed += leftovers.sweep(folder, leftovers.JOB_SCRIPT, min_age_sec=leftovers.JOB_SCRIPT_MIN_AGE_SEC)
         return freed

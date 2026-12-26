@@ -132,6 +132,44 @@ class WorkerLeftoverTests(Folder):
         self.assertEqual((script.exists(), mine.exists()), (False, True))
 
 
+class AppLogTests(unittest.TestCase):
+    LOGS = ("web.log", "web.log.1", "web.log.2", "web.log.3")
+
+    def setUp(self) -> None:
+        phone = upgrades.WorkerTests()
+        self.addCleanup(phone.doCleanups)
+        phone.setUp()
+        self.sup, self.first = phone.sup, phone.first
+
+    def write_logs(self, *names: str, at: float = OLD) -> None:
+        self.sup.logs_dir.mkdir(exist_ok=True)
+        for name in names:
+            path = self.sup.logs_dir / name
+            path.write_text("line")
+            aged(path, at)
+
+    def logs(self) -> set[str]:
+        return {p.name for p in self.sup.logs_dir.iterdir()}
+
+    def test_logs_go_with_the_data(self) -> None:
+        self.first()
+        self.write_logs(*self.LOGS, "web2.log", "web.log.txt")
+        self.assertEqual(self.sup.service_action("web", {"action": "remove", "purge_data": True})[0], 200)
+        self.assertEqual(self.logs(), {"web2.log", "web.log.txt"})
+
+    def test_logs_of_an_app_that_kept_its_data_go_after_a_month(self) -> None:
+        self.first()
+        self.write_logs(*self.LOGS, "apt-hook.log", at=time.time() - 31 * 86400)
+        self.write_logs("other.log", "other.log.1")
+        self.sup.drop_logs_of_removed_apps()
+        everything = {*self.LOGS, "apt-hook.log", "other.log", "other.log.1"}
+        self.assertEqual(self.logs(), everything)
+        self.assertEqual(self.sup.service_action("web", {"action": "remove"})[0], 200)
+        self.assertEqual(self.logs(), everything)
+        self.sup.drop_logs_of_removed_apps()
+        self.assertEqual(self.logs(), everything - {*self.LOGS})
+
+
 class BackupLeftoverTests(upgrades.MasterFixture):
     def setUp(self) -> None:
         super().setUp()
