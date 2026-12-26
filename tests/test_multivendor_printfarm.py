@@ -691,8 +691,11 @@ class TestAuditHardeningRegressions(unittest.TestCase):
                 return 200, json.dumps([{"id": 5, "filament": {"material": "PLA"}}])
             if "/server/files/upload" in url:
                 return 201, '{"item":{"path":"box.gcode"}}'
+            if "/printer/objects/query" in url:
+                return 200, json.dumps({"result": {"status": {"print_stats": {"state": u1_state[0], "filename": "box.gcode"}}}})
             return 200, '{"ok":true}'
 
+        u1_state = ["standby"]
         fetch_calls: list[tuple[str, dict[str, str]]] = []
 
         def fake_bytes(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes, str]:
@@ -739,9 +742,14 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             self.assertEqual(len(analyze_calls), 1)
             self.assertEqual(analyze_calls[0][2].get("Authorization"), "Bearer ai-watcher-tok")
 
-            # Upload with filament metadata notifies Spoolman PUT /api/v1/spool/5/use & lists spools
+            # A finished print notifies Spoolman PUT /api/v1/spool/5/use (not its start: it may be cancelled) & lists spools
             up = hub.handle_upload("u1", "box.gcode", b"; filament used [g] = 25.0\nG28\n", start_print=True)
             self.assertTrue(up["ok"])
+            u1_state[0] = "printing"
+            hub.poll_printer("u1")
+            self.assertFalse(any("/api/v1/spool/5/use" in c[1] for c in calls))
+            u1_state[0] = "complete"
+            hub.poll_printer("u1")
             self.assertTrue(any("/api/v1/spool/5/use" in c[1] and c[0] == "PUT" for c in calls))
             ok_sp, spools = hub.list_spoolman_spools()
             self.assertTrue(ok_sp)
