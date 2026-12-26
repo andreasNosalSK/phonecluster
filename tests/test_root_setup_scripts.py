@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,13 +34,14 @@ class RootSetupScriptTests(unittest.TestCase):
         path.write_text(f"#!/bin/bash\n{text}\n")
         path.chmod(0o755)
 
-    def _run(self, script: str, folders: dict[str, str], *args: str, server: str = "") -> subprocess.CompletedProcess:
+    def _run(self, script: str, folders: dict[str, str], *args: str, texts: Optional[dict[str, str]] = None) -> subprocess.CompletedProcess:
         text = (REPO_ROOT / "scripts" / script).read_text(encoding="utf-8")
         for real, name in folders.items():
             self.assertIn(real, text)
             text = text.replace(real, str(self.dir / name))
-        if server:
-            text = text.replace("https://images.linuxcontainers.org", server)
+        for old, new in (texts or {}).items():
+            self.assertIn(old, text)
+            text = text.replace(old, new)
         copy = self.dir / script
         copy.write_text(text, encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.dir), "T": str(self.dir)}
@@ -123,7 +131,7 @@ class RootSetupScriptTests(unittest.TestCase):
 
         def setup() -> subprocess.CompletedProcess:
             return self._run("04_debian13_chroot_setup.sh", {"/data/local/linux": "linux"}, "--dir", str(chroot),
-                             server=f"http://127.0.0.1:{server.server_port}")
+                             texts={"https://images.linuxcontainers.org": f"http://127.0.0.1:{server.server_port}"})
 
         state["limit"] = 50_000  # Wi-Fi that drops again and again: more than five attempts can make up for
         res = setup()
@@ -159,6 +167,85 @@ class RootSetupScriptTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("still working", res.stderr)
         self.assertEqual(pid_file.read_text(), f"{other.pid}\n")
+
+    # Notes every start, and refuses all work after a power cut until `dpkg --configure -a` has run, like apt.
+    APT = ('echo "$1" >> "$T/apt.log"; [ ! -e "$T/interrupted" ] || { echo "E: dpkg was interrupted" >&2; exit 100; }\n'
+           '[ "$1" != install ] || touch "$T/installed"')
+
+    def _apt_runs(self) -> list[str]:
+        log = self.dir / "apt.log"
+        runs = log.read_text().split() if log.exists() else []
+        log.unlink(missing_ok=True)
+        return runs
+
+    def _fake_debian(self) -> None:
+        self._tool("apt-get", self.APT)
+        self._tool("dpkg", 'case "$*" in *"--configure -a") rm -f "$T/interrupted" ;; esac')
+        self._tool("dpkg-query", 'shift 2; [ ! -e "$T/installed" ] || for p; do echo installed; done')
+        (self.dir / "interrupted").touch()
+
+    def test_the_pi_master_setup_continues_after_a_power_cut_and_fetches_nothing_twice(self) -> None:
+        self._fake_debian()
+        self._tool("systemctl", ":")
+        self._tool("sleep", ":")
+        self._tool("hostname", "echo 192.0.2.7")
+        self._tool("getent", 'echo "root:x:0:0::$T/home:/bin/sh"')
+        self._tool("id", "echo 0")
+        self._tool("uname", "echo x86_64")
+        port = free_port()
+        listener = socket.create_server(("127.0.0.1", port))
+        self.addCleanup(listener.close)
+        # A configured Master whose dashboard answers.
+        (self.dir / "config").mkdir()
+        (self.dir / "config" / "cluster.json").write_text(
+            json.dumps({"nodes": [{"id": "w1", "role": "worker"}, {"id": "boss", "role": "master"}], "dashboard_port": port}))
+        # AdGuard Home: unpacked, but the power went before it was registered as a service.
+        (self.dir / "opt" / "AdGuardHome").mkdir(parents=True)
+        program = self.dir / "opt" / "AdGuardHome" / "AdGuardHome"
+        program.write_text('#!/bin/sh\necho "$*" >> "$T/adguard.log"; touch "$T/units/AdGuardHome.service"\n')
+        program.chmod(0o755)
+        for name in ("local", "units"):
+            (self.dir / name).mkdir()
+
+        def setup() -> subprocess.CompletedProcess:
+            return self._run("setup_pi_master.sh", {"/usr/local/bin": "local", "/etc/systemd/system": "units", "/opt": "opt"},
+                             "--user", "root", "--with-adguard",
+                             texts={'"${EUID}"': "0", 'dirname "${BASH_SOURCE[0]}")/..': 'dirname "${BASH_SOURCE[0]}")'})
+
+        for wanted in (["update", "install"], []):
+            res = setup()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(self._apt_runs(), wanted)
+            self.assertIn(f"Master Dashboard listening on 127.0.0.1:{port}", res.stdout)
+            self.assertIn("--node-id boss ", (self.dir / "units" / "phonecluster-worker.service").read_text())
+        self.assertEqual((self.dir / "adguard.log").read_text(), "-s install\n")
+
+    def test_a_damaged_adguard_download_is_not_installed(self) -> None:
+        self._tool("curl", 'while [ "$1" != -o ]; do shift; done; case "$2" in *checksums.txt) '
+                           f'echo "{"0" * 64}  ./AdGuardHome_linux_amd64.tar.gz" ;; *) echo damaged ;; esac > "$2"')
+        self._tool("tar", 'touch "$T/unpacked"')
+        self._tool("uname", "echo x86_64")
+        text = (REPO_ROOT / "scripts" / "setup_pi_master.sh").read_text(encoding="utf-8")
+        part = text[text.index("# 5. Optional: Native AdGuard"):text.index("# 6. Optional:")].replace("/opt", f"{self.dir}/opt")
+        res = subprocess.run(["bash", "-c", "set -euo pipefail\nWITH_ADGUARD=1 MASTER_IP=192.0.2.7\n" + part + "\ntouch \"$T/went-on\""],
+                             env={**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "T": str(self.dir)},
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("The Master itself is ready", res.stderr)
+        for name in ("unpacked", "went-on"):
+            self.assertFalse((self.dir / name).exists(), name)
+        self.assertEqual(list((self.dir / "opt").iterdir()), [])
+
+    def test_the_android_terminal_setup_continues_after_an_interruption_and_fetches_nothing_twice(self) -> None:
+        self._fake_debian()
+        self._tool("sudo", 'exec "$@"')
+        self._tool("systemctl", ":")
+        self._tool("loginctl", ":")
+        self._tool("id", 'case "$*" in -u) echo 1000 ;; *) echo droid ;; esac')
+        for wanted in (["update", "install"], []):
+            res = self._run("08_android16_avf_setup.sh", {}, "--repo-dir", str(self.dir / "repo"))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(self._apt_runs(), wanted)
 
 
 if __name__ == "__main__":
