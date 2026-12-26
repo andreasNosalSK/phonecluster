@@ -4,7 +4,8 @@
 Pure-Python stdlib edge monitor for FRI UNIZA Embedded & Automotive labs:
 - Accepts CAN frames via `POST /api/ingest` (`{id_hex, data_hex, bus, ts}` or raw
   `candump` lines like `(1700000000.000) vcan0 123#DEADBEEF`).
-- Supports dynamic signal rules (`POST /api/signals`: `{id_hex, name, start_bit, bit_len, scale, offset, unit}`).
+- Supports dynamic signal rules (`POST /api/signals`: `{id_hex, name, start_bit, bit_len, scale, offset, unit}`),
+  kept in `signal_rules.json` next to this program, so that they are still there after a restart.
 - Maintains bounded ring buffer (last 1000 frames), per-ID Hz frame rate, bus-load estimate,
   and decoded engineering values.
 - Serves an offline live monitor UI at `GET /` and JSON telemetry at `GET /api/frames`.
@@ -24,10 +25,12 @@ import os
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 MAX_BODY_BYTES = 512 * 1024
@@ -103,7 +106,8 @@ def decode_bitfield_signal(
 class CanBusAnalyzer:
     """Bounded CAN-bus frame ring buffer, signal decoder, and rate/bus-load tracker."""
 
-    def __init__(self, *, max_frames: int = MAX_RING_FRAMES, bitrate_bps: int = 500000) -> None:
+    def __init__(self, *, max_frames: int = MAX_RING_FRAMES, bitrate_bps: int = 500000,
+                 rules_file: Path | None = None) -> None:
         self.max_frames = max(10, _as_int(max_frames, "max_frames"))
         self.bitrate_bps = max(10000, _as_int(bitrate_bps, "bitrate_bps"))
         self._lock = threading.Lock()
@@ -111,6 +115,43 @@ class CanBusAnalyzer:
         self.signals: dict[str, list[dict[str, Any]]] = {}
         self.decoded_latest: dict[str, dict[str, Any]] = {}
         self._id_timestamps: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
+        self._rules_file: Path | None = None  # set after loading, or each rule would be written again
+        if rules_file is not None:
+            self._load_rules(rules_file)
+            self._rules_file = rules_file
+
+    def _load_rules(self, path: Path) -> None:
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"WARN: cannot read the signal rules in {path}: {exc}", flush=True)
+            return
+        for rule in saved if isinstance(saved, list) else []:
+            try:
+                self.register_signal(rule)
+            except (ValueError, TypeError) as exc:
+                print(f"WARN: skipped a signal rule in {path}: {exc}", flush=True)
+
+    def _save_rules_locked(self) -> None:
+        if self._rules_file is None:
+            return
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".signal_rules.", dir=self._rules_file.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump([r for rules in self.signals.values() for r in rules], fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self._rules_file)
+        except OSError as exc:
+            print(f"WARN: cannot save the signal rules, they are lost at the next restart: {exc}", flush=True)
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def register_signal(self, rule: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(rule, dict):
@@ -147,8 +188,11 @@ class CanBusAnalyzer:
             if not replacing and total_rules >= MAX_SIGNAL_RULES:
                 raise ValueError(f"Maximum signal rules ({MAX_SIGNAL_RULES}) reached")
             rules = self.signals.setdefault(id_hex, [])
+            if clean in rules:
+                return clean  # sent again, for example by a script at every start
             rules[:] = [r for r in rules if r["name"] != name]
             rules.append(clean)
+            self._save_rules_locked()
         return clean
 
     def _normalize_frame(self, item: Any) -> dict[str, Any]:
@@ -407,7 +451,7 @@ def main() -> None:
     # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     port = int(os.environ.get("PORT", "8186"))
-    analyzer = CanBusAnalyzer()
+    analyzer = CanBusAnalyzer(rules_file=Path(__file__).resolve().with_name("signal_rules.json"))
     if not resolve_api_token():
         print("WARN: APP_API_TOKEN is not set; the write API is disabled.", flush=True)
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(analyzer))
