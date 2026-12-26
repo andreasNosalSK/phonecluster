@@ -5767,14 +5767,14 @@ label.tick{display:flex;align-items:center;min-height:44px;}
 .between{display:flex;justify-content:space-between;align-items:baseline;}
 .between>*+*{margin-left:12px;}
 
-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;max-width:1720px;margin:0 auto;padding:12px 16px 4px;}
-.brand{display:flex;align-items:center;min-width:0;}
+header{display:flex;align-items:center;justify-content:space-between;max-width:1720px;margin:0 auto;padding:12px 16px 4px;}
+.brand{display:flex;align-items:center;min-width:0;flex:1 1 auto;}
 .brand svg{width:38px;height:38px;flex:none;margin-right:10px;}
 .brand h1{font-size:1.22rem;line-height:1.2;letter-spacing:-.01em;}
 .brand p{font-size:.9rem;color:var(--soft);}
 #live{background:none;border-color:transparent;font-weight:500;font-size:.9rem;color:var(--soft);padding:8px;}
 #live::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--go);margin-right:8px;}
-.lost #live{color:var(--bad);}
+.lost #live{color:var(--bad);max-width:46%;text-align:right;}
 .lost #live::before{background:var(--bad);}
 .lost #fleet,.lost #cams{opacity:.5;}
 nav{position:fixed;z-index:20;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(5,1fr);padding-bottom:env(safe-area-inset-bottom,0);}
@@ -5788,6 +5788,7 @@ main>section>h2{margin:0 0 12px;}
 .box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:16px;}
 .box>h2,.box>h3{margin-bottom:10px;}
 .box>*+*{margin-top:12px;}
+.box>.sr+*{margin-top:0;}
 .notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border:1px solid var(--gold);background:var(--card);border-radius:14px;padding:8px 14px;margin:0 0 14px;}
 .notice>*{margin:4px 0;}
 .notice form{display:flex;flex:1 1 280px;max-width:520px;}
@@ -5796,13 +5797,13 @@ main>section>h2{margin:0 0 12px;}
 .wants{margin:0 0 12px;}
 .wants button{border-color:var(--gold);color:var(--gold);background:var(--card);}
 
-#fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px;align-items:start;}
-.card{background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;}
+#fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px;}
+.card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;contain:content;content-visibility:auto;contain-intrinsic-size:auto 620px;}
 .card[data-state=printing]{--tone:var(--go);}
 .card[data-state=paused],.card[data-state=complete]{--tone:var(--gold);}
 .card[data-state=failed]{--tone:var(--bad);}
 .card.drop{outline:3px dashed var(--gold);outline-offset:-3px;}
-.card .in{padding:12px 16px 14px;}
+.card .in{padding:12px 16px 14px;flex:1 1 auto;display:flex;flex-direction:column;}
 .card .in>*+*{margin-top:10px;}
 .top{padding:13px 16px 9px;display:flex;justify-content:space-between;align-items:baseline;}
 .state{flex:none;margin-left:10px;font-weight:650;font-size:.92rem;color:var(--tone);}
@@ -5812,14 +5813,15 @@ main>section>h2{margin:0 0 12px;}
 .stage::before{content:"";display:block;padding-top:66%;}
 .stage>*{position:absolute;}
 .scene{left:0;top:0;width:100%;height:100%;}
-.card[data-state=offline] .scene{opacity:.45;}
+.card[data-state=offline] .scene,.card[data-state=offline] .head{opacity:.45;}
 .head{left:43.333%;width:13.333%;height:auto;margin-top:0;}
 .card[data-state=printing] .head.go{animation:sweep 3.4s ease-in-out infinite alternate;will-change:transform;}
 .card:not(.seen) .head.go,.hidden .head.go{animation-play-state:paused !important;}
 @keyframes sweep{from{transform:translateX(calc(var(--w,60%) * -1));}to{transform:translateX(var(--w,60%));}}
 .stage .cam{left:0;top:0;width:100%;height:100%;object-fit:cover;background:#0b0e0f;}
 .stage .none{left:0;right:0;top:44%;text-align:center;color:#c4ced0;}
-.stage .swap{right:8px;bottom:8px;font-size:.86rem;padding:4px 12px;background:var(--card);border-color:var(--line);}
+.stage .swap{right:6px;bottom:6px;padding:9px;background:var(--card);border-color:var(--line);}
+.swap svg{display:block;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;}
 .fr{fill:none;stroke:var(--frame);stroke-width:5;stroke-linejoin:round;stroke-linecap:round;}
 .thin{fill:none;stroke:var(--frame);stroke-width:1.6;}
 .room{fill:var(--room);}
@@ -5847,6 +5849,7 @@ main>section>h2{margin:0 0 12px;}
 .warn{color:var(--bad);overflow-wrap:anywhere;}
 .keys{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;}
 .keys button{padding:6px;line-height:1.2;}
+.card>.in>.keys{grid-auto-columns:auto;}
 .keys.armed{display:block;}
 .keys.armed button{display:none;}
 .keys.armed button.sure{display:block;width:100%;min-height:56px;}
@@ -5856,7 +5859,8 @@ details>summary{cursor:pointer;min-height:44px;display:flex;align-items:center;f
 details>summary::-webkit-details-marker{display:none;}
 details>summary::after{content:"";width:9px;height:9px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 5px 0 auto;flex:none;}
 details[open]>summary::after{transform:rotate(-135deg);margin-top:4px;}
-.card details{border-top:1px solid var(--line);margin-bottom:-8px;}
+.card .in>details{border-top:1px solid var(--line);margin-top:auto;margin-bottom:-8px;}
+.card .in>.last{flex:1 1 12px;min-height:12px;margin:0;}
 .card details>*+*{margin-top:10px;}
 .card details .soft{overflow-wrap:anywhere;}
 @media (min-width:760px){
@@ -5910,6 +5914,7 @@ input:focus+.file-drop{outline:3px solid var(--gold);outline-offset:2px;}
 #full .none{position:absolute;left:0;right:0;top:46%;text-align:center;}
 #toast{position:fixed;z-index:60;left:12px;right:12px;bottom:80px;margin:auto;max-width:520px;background:var(--ink);color:var(--bg);border-radius:12px;padding:12px 16px;overflow-wrap:anywhere;box-shadow:0 8px 30px rgba(0,0,0,.4);}
 #toast:empty{display:none;}
+@media (max-width:859px){body:not(.lost) #live-say{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);}#live::before{margin:0 6px;}}
 @media (min-width:860px){
 body{padding-bottom:0;}
 header{padding-top:16px;}
@@ -5930,7 +5935,7 @@ main{padding-top:16px;}
 <header>
   <div class="brand"><svg viewBox="0 0 38 38" aria-hidden="true"><path d="M12 3h14v9l-5 6h-4l-5-6z" fill="var(--frame)"/><path d="M7 24h24M5 29.5h28M7 35h24" stroke="var(--key)" stroke-width="3.6" stroke-linecap="round"/></svg>
     <div><h1>Print lab</h1><p id="sum">Asking the printers</p></div></div>
-  <button id="live" type="button" title="Ask again now">Live</button>
+  <button id="live" type="button" title="Ask again now"><span id="live-say">Live</span></button>
 </header>
 <nav aria-label="Main">
   <a href="#printers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v18H4zM4 8h16M12 8v3M8 18h8M9.5 15h5"/></svg>Printers</a>
@@ -6126,12 +6131,14 @@ main{padding-top:16px;}
 
   // ---- Words and numbers ----
   function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  var NB = String.fromCharCode(160);  // keeps "1 h 30 min" on one line
   function span(sec) {
     var m = Math.round(sec / 60), h = Math.floor(m / 60);
     if (m < 1) { return "under a minute"; }
-    if (h >= 48) { return Math.floor(h / 24) + " days " + (h % 24) + " h"; }
-    return h ? h + " h" + (m % 60 ? " " + (m % 60) + " min" : "") : m + " min";
+    if (h >= 48) { return Math.floor(h / 24) + " days " + (h % 24) + NB + "h"; }
+    return h ? h + NB + "h" + (m % 60 ? NB + (m % 60) + NB + "min" : "") : m + NB + "min";
   }
+  function ending(sec) { return clock(Math.round((Date.now() + sec * 1000) / 6e4) * 6e4); }
   var clockFmt = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
   var dayFmt = new Intl.DateTimeFormat([], { weekday: "short", day: "numeric", month: "short" });
   function clock(ms) {
@@ -6369,7 +6376,7 @@ main{padding-top:16px;}
     if (pic) {
       // The slicer's own picture of the part, uncovered from the bed upwards.
       this.crop.setAttribute("y", tip); this.crop.setAttribute("height", Math.max(0.1, bed - tip));
-      this.img = svg("image", { x: 0, y: bed - 90 - tip, width: 92, height: 92, preserveAspectRatio: "xMidYMax meet", href: pic }, this.crop);
+      this.img = svg("image", { x: 0, y: bed - 84 - tip, width: 92, height: 92, preserveAspectRatio: "xMidYMax meet", href: pic }, this.crop);
       return;
     }
     this.crop.setAttribute("height", 0);
@@ -6382,27 +6389,31 @@ main{padding-top:16px;}
   function svgSet(node, name, val) { node.setAttribute(name, val); }
 
   // ---- Which job is next for whom ----
+  function plastic(v) {
+    v = up(v);
+    var base = MATERIALS.filter(function(m){ return v === m || v.indexOf(m + "-") === 0 || v.indexOf(m + " ") === 0 || v.indexOf(m + "+") === 0; })[0];
+    return base || (v.indexOf("PA") === 0 ? "NYLON" : v);
+  }
+  function plain(v) { return String(v || "").toLowerCase().replace(/[^a-z0-9]/g, ""); }
+  function isModel(p, want) {
+    var brand = plain(p.brand);
+    return [p.preset_id, p.model].concat(String(p.model || "").replace(/[(].*?[)]/g, "").split("/")).some(function(m){ m = plain(m); return m && (m === want || brand + m === want || m === brand + want); });
+  }
   function fits(p, j) {
-    var n = j.needs || {}, t = p.telemetry || {};
-    if (n.material) {
-      var on = [up(p.material)];
-      (t.ams_slots || []).concat(t.toolheads || []).forEach(function(s){ if (s && s.material) { on.push(up(s.material)); } });
-      if (on.indexOf(up(n.material)) < 0) { return false; }
-    }
-    if (n.model) {
-      var want = up(n.model);
-      if (up(p.preset_id) !== want && up(p.model).indexOf(want) < 0) { return false; }
-    }
-    return true;
+    var n = j.needs || {}, made = plain((j.metadata || {}).printer_model);
+    if (n.material && plastic(n.material) !== plastic(p.material)) { return false; }
+    if (n.model) { return isModel(p, plain(n.model)); }
+    // A file sliced for another printer of this workshop belongs there.
+    return !made || isModel(p, made) || !S.status.printers.some(function(x){ return isModel(x, made); });
   }
   function plan(st) {
     S.next = {}; S.running = {};
-    var free = [];
     (st.queue || []).forEach(function(j){
       if (j.status === "queued") {
-        if (j.printer_id === "any") { free.push(j); }
         st.printers.forEach(function(p){ if (!S.next[p.id] && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j)))) { S.next[p.id] = j; } });
       } else if (j.status === "printing") { S.running[j.printer_id] = j; }
+      // A hub that says itself which job is next knows better.
+      st.printers.forEach(function(p){ if (p.next_job_id !== undefined && p.next_job_id === j.id) { S.next[p.id] = j; } });
     });
   }
   function secondsOf(j) { return num((j.metadata || {}).estimated_time_sec); }
@@ -6442,6 +6453,7 @@ main{padding-top:16px;}
     c.mode = look.stage;
     c.shows = function(){ return c.mode === "cam"; };
     h.swap = key("", "swap", function(){ c.mode = c.mode === "cam" ? "" : "cam"; stageMode(c); loadPics(); });
+    h.swapI = svg("path", {}, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, h.swap));
     add(h.stage, h.swap);
     stageMode(c);
 
@@ -6471,7 +6483,7 @@ main{padding-top:16px;}
     });
     h.stop = stopKey(c);
     add(h.keys, h.pause, h.resume, h.cancel, h.stop);
-    add(box, h.nums, h.bar, h.file, h.warn, h.act, h.next, h.temps, h.keys, moreOf(c));
+    add(box, h.nums, h.bar, h.file, h.warn, h.act, h.next, h.temps, h.keys, el("div", "last"), moreOf(c));
     sight.observe(c);
     pics.push(c);
     ["dragover", "dragleave", "drop"].forEach(function(ev){ c.addEventListener(ev, function(e){
@@ -6486,7 +6498,7 @@ main{padding-top:16px;}
     c.machine.root.style.display = c.machine.head.style.display = cam ? "none" : "";
     c.img.style.display = cam ? "" : "none";
     h.none.style.display = cam ? "" : "none";
-    put(h.swap, cam ? "Drawing" : "Camera");
+    attr(h.swapI, "d", cam ? "M6 4h12v6l-3.5 4h-5L6 10zM4 18h16M4 21h16" : "M3 7h4l2-3h6l2 3h4v13H3zM12 9a4 4 0 1 0 .01 0");
   }
   // Question in place: the harmless answer comes first and gets the focus.
   function sure(c, from, text, no, yes, go) {
@@ -6525,8 +6537,12 @@ main{padding-top:16px;}
   function bigPress(c) {
     var p = c.item, j = S.next[p.id], h = c.h;
     if (c.big === "clear") {
-      // The job this key named goes along, so a hub that checks it cannot start another one.
-      press(h.big, "POST", pUrl(p, "/bed-clear"), j ? { job_id: j.id } : {}, function(){ return p.auto_next && j ? "Thank you. " + title(j.filename) + " starts on " + p.name + "." : "Thank you, noted for " + p.name + "."; });
+      // The ended print and the job this key named go along, so the hub can refuse if either has changed meanwhile.
+      put(h.bigT, p.auto_next && j ? "Starting, please wait" : "One moment");
+      press(h.big, "POST", pUrl(p, "/bed-clear"), { print_id: p.last_print_id || "", job_id: j ? j.id : "" }, function(r){
+        var is = (S.status.queue || []).filter(function(x){ return x.id === r.job_id; })[0] || j;
+        return !p.auto_next ? "Noted: the bed of " + p.name + " is clear" : r.started === false ? "Nothing starts on " + p.name + ": " + (r.reason || "no job fits") : is ? title(is.filename) + " starts on " + p.name : "Noted: the bed of " + p.name + " is clear";
+      });
       return;
     }
     if (!j) { return; }
@@ -6586,6 +6602,7 @@ main{padding-top:16px;}
       var go = "head" + (state === "printing" ? " go" : "");
       if (c._go !== go) { c._go = go; c.machine.head.setAttribute("class", go); }
     }
+    attr(h.swap, "title", c.mode === "cam" ? "Drawing" : "Camera");
     attr(h.swap, "aria-label", (c.mode === "cam" ? "Show the drawing of " : "Show the camera of ") + (p.name || p.id));
     if (c.img._alt !== p.name) { c.img._alt = p.name; c.img.alt = "Camera of " + (p.name || p.id); }
 
@@ -6594,7 +6611,7 @@ main{padding-top:16px;}
       var left = leftOf(t, state, job);
       put(h.pctN, Math.floor(pct));
       put(h.left, left ? (left.about ? "about " : "") + span(left.sec) + " left" : "Time not known yet");
-      put(h.end, left && state === "printing" ? "ends " + clock(Math.round((Date.now() + left.sec * 1000) / 6e4) * 6e4) : state === "paused" ? "waits for you" : "");
+      put(h.end, left && state === "printing" ? "ends " + ending(left.sec) : state === "paused" ? "waits for you" : "");
       css(h.bar.firstChild, "transform", "translateX(" + (pct - 100).toFixed(1) + "%)");
       attr(h.bar, "aria-valuenow", String(Math.floor(pct)));
       attr(h.bar, "aria-label", "Progress of " + (p.name || p.id));
@@ -6619,17 +6636,17 @@ main{padding-top:16px;}
     var nextSay = next ? title(next.filename) + (secondsOf(next) ? ", " + span(secondsOf(next)) : "") : "";
     if (rest && modern && !p.bed_clear && (next || state === "complete" || state === "failed")) {
       big = "clear"; head = "Bed is clear";
-      sub = next ? (p.auto_next ? "Then starts: " : "Next in line, you start it: ") + nextSay : p.auto_next ? "Nothing is waiting. A job added later may then start by itself." : "Nothing is waiting for this printer";
+      sub = next ? (p.auto_next ? "Then starts: " : "Next in line, you start it: ") + nextSay : "Nothing is waiting for this printer";
       sub += hotBed;
     } else if (rest && next) {
       big = "start"; head = "Start " + title(next.filename);
-      sub = p.auto_next && p.bed_clear ? "Starts by itself in a moment, the bed is clear" : dots([secondsOf(next) ? span(secondsOf(next)) : "", p.bed_clear ? "the bed is clear" : "asks first if the bed is clear"]);
+      sub = dots([secondsOf(next) ? span(secondsOf(next)) : "", p.bed_clear ? "the bed is clear" : "asks first if the bed is clear"]);
     }
     c.big = big;
     show(h.act, !!big || c.asking); show(h.big, !!big && !c.asking); show(h.sure, !!c.asking);
     put(h.bigT, head); put(h.bigS, sub);
     show(h.next, live && !!next);
-    if (live && next) { put(h.next, "Next: " + nextSay); }
+    if (live && next) { put(h.next, "Next: " + nextSay + (next.printer_id === "any" ? ", if no other printer takes it first" : "")); }
 
     fillTemps(h.temps, p, t, state, spools);
     var heats = num(t.nozzle_target) > 0 || num(t.bed_target) > 0;
@@ -6670,8 +6687,8 @@ main{padding-top:16px;}
     if (s === "paused") { return "is paused"; }
     if (s === "failed") { return "stopped by a fault"; }
     if ((p.ai || {}).is_failure && s === "printing") { return "looks wrong"; }
-    if ("bed_clear" in p && !p.bed_clear && (s === "complete" || (s === "idle" && next))) { return "clear the bed"; }
-    if (s === "idle" && next && !(p.auto_next && p.bed_clear)) { return "can start"; }
+    if ("bed_clear" in p && !p.bed_clear && (s === "complete" || (s === "idle" && !!next))) { return "clear the bed"; }
+    if ((s === "idle" || s === "complete") && next) { return "can start"; }
     return "";
   }
   function renderPrinters(st) {
@@ -6741,7 +6758,7 @@ main{padding-top:16px;}
       }
       r.del = key("Remove", "", function(){
         if (r.del._sure) { r.del._sure = false; press(r.del, "DELETE", jUrl(now()), undefined, title(now().filename) + " removed"); return; }
-        if (!waits) { press(r.del, "DELETE", jUrl(now()), undefined, title(now().filename) + " removed"); return; }
+        if (!waits && now().status !== "printing") { press(r.del, "DELETE", jUrl(now()), undefined, title(now().filename) + " removed"); return; }
         r.del._sure = true; r.del.textContent = "Really remove?"; r.del.className = "bad sure"; aloud("Press again to remove");
         setTimeout(function(){ r.del._sure = false; r.del.textContent = "Remove"; r.del.className = ""; }, 5000);
       });
@@ -6832,7 +6849,7 @@ main{padding-top:16px;}
     options($("up-printer"), st.printers.map(function(p){ return [p.id, p.name || p.id]; }).concat(S.modern && st.printers.length > 1 ? [["any", "Any printer that fits"]] : []));
     var models = {};
     st.printers.forEach(function(p){ if (p.preset_id) { models[p.preset_id] = p.model; } });
-    options($("up-model"), [["", "Any model"]].concat(Object.keys(models).map(function(k){ return [k, models[k]]; })));
+    options($("up-model"), [["", "Any that fits the file"]].concat(Object.keys(models).map(function(k){ return [k, models[k]]; })));
     upForm();
   }
 
@@ -6858,7 +6875,7 @@ main{padding-top:16px;}
     if (mode !== "print=1") { $("up-clear").checked = false; }
     put($("up-go"), mode === "queue=1" ? "Add to the queue" : mode === "print=1" ? "Send and start printing" : "Send to the printer");
   }
-  function sendFile(file, url) {
+  function sendFile(file, url, needs) {
     return new Promise(function(done, fail){
       xhr = new XMLHttpRequest();
       xhr.open("POST", url);
@@ -6873,6 +6890,7 @@ main{padding-top:16px;}
       xhr.onerror = function(){ fail(new Error("The connection to the hub broke while sending " + file.name)); };
       xhr.onabort = function(){ fail(new Error("Stopped. " + file.name + " was not sent.")); };
       var fd = new FormData();
+      if (needs) { fd.append("needs", needs); }
       fd.append("file", file, file.name);
       xhr.send(fd);
     });
@@ -6886,13 +6904,13 @@ main{padding-top:16px;}
     if (mode === "print=1" && !$("up-clear").checked) { toast("Say first that the bed is clear"); $("up-clear").focus(); return; }
     if (mode === "print=1" && files.length > 1) { toast("Only one file can start at once. Add the others to the queue."); return; }
     var url = "/api/printers/" + encodeURIComponent(pid) + "/upload?" + mode;
-    if (any) { url += "&material=" + encodeURIComponent($("up-mat").value) + "&model=" + encodeURIComponent($("up-model").value); }
+    var needs = any && ($("up-mat").value || $("up-model").value) ? JSON.stringify({ material: $("up-mat").value, model: $("up-model").value }) : "";
     show($("up-prog"), true); show($("up-stop"), true); $("up-go").disabled = true;
     var said = "";
     files.reduce(function(before, f){
-      return before.then(function(){ return sendFile(f, url); }).then(function(r){
+      return before.then(function(){ return sendFile(f, url, needs); }).then(function(r){
         if (r.ok === false) { throw new Error(r.error || (r.driver_result && r.driver_result.detail) || "The printer refused " + f.name); }
-        said = title(r.filename || f.name) + (r.queued ? " waits in the queue" : r.print_started ? " starts printing" : " is on the printer");
+        said = title(r.filename || f.name) + (r.queued ? " waits in the queue" : r.print_started ? " starts printing" : " is on the printer" + (mode === "print=1" ? ", but does not print. " + ((r.driver_result || {}).detail || "") : ""));
         files = files.filter(function(x){ return x !== f; });
       });
     }, Promise.resolve()).then(function(){ toast(said); $("up-file").value = ""; $("up-clear").checked = false; }).catch(function(err){ toast(err.message); }).then(function(){
@@ -7060,7 +7078,6 @@ main{padding-top:16px;}
       function(li, w){ put(li.a, w.name || w.id); put(li.b, dots([w.healthy ? "Works" : "Problem: " + (w.last_error || "does not answer"), w.url, w.last_backend, Math.round(w.last_latency_ms || 0) + " ms", (w.requests || 0) + " checks", (w.failures || 0) + " failed"])); });
     put($("s-ap"), ((st.ai_workers || []).length ? "" : "None yet: the hub does a simple check itself. ") + "Pausing by AI is " + (st.auto_pause ? "ON for printers that allow it." : "off, the AI only tells you."));
     Array.prototype.forEach.call(document.querySelectorAll("[data-new]"), function(n){ show(n, S.modern || !st.printers.length); });
-    if (!S.priced) { S.priced = true; loadPrices(); }
   }
   function presetNote() {
     var p = S.presets[$("p-preset").value];
@@ -7129,6 +7146,8 @@ main{padding-top:16px;}
   function loadPrices() {
     ask("/api/settings").then(function(d){
       S.currency = d.currency || "";
+      hist.mark = "";
+      if (S.view === "history" && S.status) { loadHistory(); }
       $("c-cur").value = S.currency; $("c-kwh").value = d.price_per_kwh || "";
       MATERIALS.forEach(function(m){ $("c-" + m).value = (d.price_per_kg || {})[m] || ""; });
     }).catch(function(e){
@@ -7166,7 +7185,7 @@ main{padding-top:16px;}
     Array.prototype.forEach.call($("fleet").children, function(c){ c.mode = look.stage; stageMode(c); });
   });
   options($("p-mat"), MATERIALS.map(function(m){ return [m, m === "OTHER" ? "Other" : m]; }));
-  options($("up-mat"), [["", "Any material"]].concat(MATERIALS.map(function(m){ return [m, m]; })));
+  options($("up-mat"), [["", "What the file says"]].concat(MATERIALS.map(function(m){ return [m, m]; })));
   options($("p-driver"), DRIVERS.map(function(d){ return [d, d]; }));
   function loadPresets() {
     return ask("/api/presets").then(function(d){
@@ -7194,6 +7213,7 @@ main{padding-top:16px;}
     Array.prototype.forEach.call(document.querySelectorAll("nav a"), function(a){ if (a.getAttribute("href") === "#" + v) { a.setAttribute("aria-current", "page"); } else { a.removeAttribute("aria-current"); } });
     if (!first) { window.scrollTo(0, 0); }
     if (v === "settings" && !S.presetsAsked) { S.presetsAsked = true; loadPresets().catch(function(){ S.presetsAsked = false; }); }
+    if ((v === "settings" || v === "history") && !S.priced) { S.priced = true; loadPrices(); }
     if (S.status) { render(S.status); }
   }
   window.addEventListener("hashchange", showView);
@@ -7208,7 +7228,7 @@ main{padding-top:16px;}
       if (s === "offline") { off += 1; }
       if (s === "printing") { busy += 1; l = leftOf(p.telemetry || {}, s, S.running[p.id]); if (l && (!ends || l.sec < ends)) { ends = l.sec; } }
     });
-    put($("sum"), !st.printers.length ? "No printers yet" : dots([busy ? busy + " of " + st.printers.length + " printing" : st.printers.length === 1 ? "Not printing" : "Nothing is printing", ends ? "next done " + clock(Date.now() + ends * 1000) : "", off ? off + " not reachable" : ""]));
+    put($("sum"), !st.printers.length ? "No printers yet" : dots([busy ? busy + " of " + st.printers.length + " printing" : st.printers.length === 1 ? "Not printing" : "Nothing is printing", ends ? "next done " + ending(ends) : "", off ? off + " not reachable" : ""]));
     var name = (busy ? busy + " printing, " : "") + VIEWS[S.view] + " - Print lab";
     if (document.title !== name) { document.title = name; }
     put($("q-badge"), S.waiting.length); show($("q-badge"), S.waiting.length > 0);
@@ -7232,7 +7252,7 @@ main{padding-top:16px;}
     fetch("/api/status", { headers: auth(), signal: stop ? stop.signal : undefined }).then(function(r){ return r.text().then(function(t){ if (!r.ok) { answer(r.status, t); } return t; }); }).then(function(text){
       S.wait = 5000; S.since = Date.now();
       document.body.classList.remove("lost");
-      put($("live"), "Live");
+      put($("live-say"), "Live");
       if (text !== S.text) {
         S.text = text;
         S.status = JSON.parse(text);
@@ -7246,7 +7266,7 @@ main{padding-top:16px;}
       if (window.console && !(e instanceof TypeError && /fetch/i.test(e.message))) { console.warn(e); }
       S.wait = Math.min(30000, S.wait * 1.6);
       document.body.classList.add("lost");
-      put($("live"), S.since ? "No answer since " + clock(S.since) : "The hub does not answer");
+      put($("live-say"), S.since ? "No answer since " + clock(S.since) : "The hub does not answer");
       if (!S.status) { put($("sum"), "Waiting for the hub"); }
     }).then(function(){
       clearTimeout(late);
