@@ -1861,6 +1861,194 @@ class DashboardControls(unittest.TestCase):
         expect(self.page.locator(".topo-svg [aria-pressed='true']")).to_have_count(0)
         expect(self.page.locator("#topo-info")).to_be_hidden()
 
+    def test_app_storage_volumes_card_and_lock_scrubbing(self):
+        page = self.page
+        asked = []
+        page.on("request", lambda r: asked.append(r.url) if "/api/storage/volumes" in r.url else None)
+        self.get_json["/api/storage/volumes"] = {
+            "supported": True,
+            "total_bytes": 642252800,
+            "total_mb": 612.5,
+            "nodes_checked": ["phone-a"],
+            "nodes_skipped": [],
+            "warnings": [],
+            "volumes": [
+                {
+                    "app": "vault-<img src=x onerror=alert(1)>",
+                    "node_id": "phone-a",
+                    "bytes": 314572800,
+                    "mb": 300.0,
+                    "file_count": 420,
+                    "truncated": False,
+                    "mount_free_mb": 4096.0,
+                    "mount_total_mb": 8192.0,
+                    "mount_used_pct": 50.0,
+                    "quota_mb": 250.0,
+                    "quota_pct": 120.0,
+                    "status": "over_quota",
+                },
+                {
+                    "app": "memos-notes",
+                    "node_id": "phone-a",
+                    "bytes": 235929600,
+                    "mb": 225.0,
+                    "file_count": 90,
+                    "truncated": False,
+                    "mount_free_mb": 4096.0,
+                    "mount_total_mb": 8192.0,
+                    "mount_used_pct": 50.0,
+                    "quota_mb": 250.0,
+                    "quota_pct": 90.0,
+                    "status": "warn",
+                },
+                {
+                    "app": "ntfy-alerts",
+                    "node_id": "phone-a",
+                    "bytes": 91750400,
+                    "mb": 87.5,
+                    "file_count": 12,
+                    "truncated": False,
+                    "mount_free_mb": 4096.0,
+                    "mount_total_mb": 8192.0,
+                    "mount_used_pct": 50.0,
+                    "quota_mb": 250.0,
+                    "quota_pct": 35.0,
+                    "status": "ok",
+                },
+            ],
+        }
+        page.set_viewport_size({"width": 320, "height": 640})
+        page.locator("#tab-apps").click()
+        card = page.locator("#ops-volumes-card")
+        expect(card).to_be_visible()
+        vol_list = page.locator("#ops-volumes-list")
+        for needle in ("vault-<img src=x onerror=alert(1)>", "300 MB", "420 files", "4.00 GB free", "Over quota", "High", "OK"):
+            expect(vol_list).to_contain_text(needle)
+        self.assertEqual(vol_list.locator("img").count(), 0)
+        self.assertGreaterEqual(vol_list.locator(".bar").count(), 3)
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+
+        page.locator("#ops-volumes-quota").fill("200")
+        page.locator("#btn-volumes-refresh").click()
+        self.assertTrue(any("quota_mb=200" in u for u in asked), asked)
+
+        page.evaluate("clearToken(true)")
+        expect(vol_list).not_to_contain_text("memos-notes")
+        expect(vol_list).not_to_contain_text("Over quota")
+        expect(page.locator("#ops-volumes-quota")).to_have_value("")
+
+    def test_selftest_sensors_and_bench_card_and_lock_scrubbing(self):
+        page = self.page
+        self.get_json["/api/sensors"] = {
+            "kinds": ["camera", "imu", "oled"],
+            "bridge_count": 2,
+            "active_count": 1,
+            "nodes": [
+                {
+                    "node_id": "phone-a",
+                    "role": "worker",
+                    "tier": 1,
+                    "online": True,
+                    "sensors": {
+                        "camera": {
+                            "kind": "camera",
+                            "configured": True,
+                            "enabled": True,
+                            "running": True,
+                            "state": "running",
+                            "target": "rtsp://192.168.1.10:8555",
+                        },
+                        "imu": {
+                            "kind": "imu",
+                            "configured": True,
+                            "enabled": False,
+                            "running": False,
+                            "state": "stopped",
+                            "target": "http://192.168.1.10:8099",
+                        },
+                        "oled": {
+                            "kind": "oled",
+                            "configured": False,
+                            "enabled": False,
+                            "running": False,
+                            "state": "unconfigured",
+                            "target": "",
+                        },
+                    },
+                }
+            ],
+            "bridges": [],
+        }
+        self.get_json["/api/selftest"] = {
+            "running": False, "started_at": None, "finished_at": None,
+            "dry_run": True, "node": None, "ok": None,
+            "passed": 0, "failed": 0, "skipped": 0, "steps": [], "error": "",
+            "dashboard_require_auth": True,
+        }
+        self.get_json["/api/bench"] = {
+            "running": False, "started_at": None, "finished_at": None,
+            "mode": "", "node": None, "ok": None, "results": None, "error": "",
+            "dashboard_require_auth": True,
+        }
+        page.locator("#tab-settings").click()
+        expect(page.locator("#ops-selftest-card")).to_be_visible()
+        sensors = page.locator("#ops-sensors-list")
+        for text in ("phone-a", "camera: running", "imu: stopped", "oled: off", "rtsp://192.168.1.10:8555"):
+            expect(sensors).to_contain_text(text)
+
+        self.responses["/api/selftest"] = {
+            "started": True, "running": True, "started_at": 100, "finished_at": None,
+            "dry_run": True, "node": None, "ok": None,
+            "passed": 0, "failed": 0, "skipped": 0, "steps": [], "error": "",
+            "dashboard_require_auth": True,
+        }
+        self.get_json["/api/selftest"] = {
+            "running": False, "started_at": 100, "finished_at": 102,
+            "dry_run": True, "node": None, "ok": False,
+            "passed": 1, "failed": 1, "skipped": 1,
+            "steps": [
+                {"step": "Node answers", "status": "PASS", "node": "phone-a", "detail": "pinned TLS, 2 ms", "fix": ""},
+                {"step": "Backups writable", "status": "FAIL", "node": "phone-a", "detail": "disk full", "fix": "Run `pc storage-audit --volumes`"},
+                {"step": "Job round trip", "status": "SKIP", "node": "phone-a", "detail": "Dry run", "fix": ""},
+            ],
+            "error": "",
+            "dashboard_require_auth": True,
+        }
+        page.locator("#btn-selftest-dry").click()
+        st_box = page.locator("#ops-selftest-results")
+        for text in ("PASS", "FAIL", "SKIP", "disk full", "Copy fix"):
+            expect(st_box).to_contain_text(text)
+        self.assertEqual([c for c in self.calls if c[0] == "/api/selftest"], [("/api/selftest", {"dry_run": True})])
+
+        self.responses["/api/bench"] = {
+            "started": True, "running": True, "started_at": 200, "finished_at": None,
+            "mode": "cpu", "node": None, "ok": None, "results": None, "error": "",
+            "dashboard_require_auth": True,
+        }
+        self.get_json["/api/bench"] = {
+            "running": False, "started_at": 200, "finished_at": 201,
+            "mode": "cpu", "node": None, "ok": True,
+            "results": {
+                "kind": "cpu",
+                "rows": [
+                    {"target": "master", "metric": "CPU (SHA-256 + Int)", "value": "42.5 score", "detail": "4250 ops/s", "ok": True}
+                ],
+            },
+            "error": "",
+            "dashboard_require_auth": True,
+        }
+        page.locator("#ops-bench-mode").select_option("cpu")
+        page.locator("#btn-bench-run").click()
+        bench_box = page.locator("#ops-bench-results")
+        expect(bench_box).to_contain_text("42.5 score")
+        self.assertEqual([c for c in self.calls if c[0] == "/api/bench"], [("/api/bench", {"mode": "cpu"})])
+
+        page.evaluate("clearToken(true)")
+        expect(st_box).not_to_contain_text("disk full")
+        expect(sensors).not_to_contain_text("rtsp://192.168.1.10:8555")
+        expect(bench_box).not_to_contain_text("42.5 score")
+        self.assertEqual(page.evaluate("[_selftestPollTimer, _benchPollTimer]"), [None, None])
+
 
 if __name__ == "__main__":
     unittest.main()

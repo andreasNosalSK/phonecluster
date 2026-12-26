@@ -8,19 +8,26 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
+
+from .config import APP_NAME_RE
 
 DEFAULT_MAX_LOG_FILE_BYTES = 5 * 1024 * 1024   # 5 MiB per active log file
 DEFAULT_MAX_LOG_TOTAL_BYTES = 25 * 1024 * 1024  # 25 MiB total log directory cap
 DEFAULT_MAX_LOG_BACKUPS = 3
 DEFAULT_MIN_FREE_MB = 256.0
 DEFAULT_WARN_FREE_MB = 512.0
+DEFAULT_VOLUME_MAX_ENTRIES = 50000
+DEFAULT_VOLUME_MAX_SEC = 3.0
+DEFAULT_VOLUME_WARN_PCT = 85.0
 
 _TMPFS_TYPES = frozenset({"tmpfs", "ramfs", "devtmpfs"})
 _FLASH_WEAR_FS_TYPES = frozenset({"ext4", "ext3", "ext2", "f2fs", "btrfs", "vfat", "exfat", "xfs"})
@@ -790,3 +797,390 @@ def check_app_image_digests(
         "findings": findings,
         "exit_code": exit_code,
     }
+
+
+def _scandir_nofollow_entries(directory: Path) -> list[tuple[str, os.stat_result]]:
+    """List `(name, lstat)` for immediate children of `directory` without following symlinks."""
+    entries: list[tuple[str, os.stat_result]] = []
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(str(directory), flags)
+        try:
+            with os.scandir(fd) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append((entry.name, st))
+        finally:
+            os.close(fd)
+        return entries
+
+    st_dir = os.lstat(directory)
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise OSError("Refusing symlink or non-directory")
+    with os.scandir(directory) as it:
+        for entry in it:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            entries.append((entry.name, st))
+    return entries
+
+
+def _mount_usage_mb(directory: Path) -> tuple[float, float, float]:
+    """Return `(free_mb, total_mb, used_pct)` for the filesystem holding `directory`."""
+    try:
+        usage = shutil.disk_usage(directory)
+        if usage.total > 0:
+            free_mb = round(usage.free / (1024 * 1024), 1)
+            total_mb = round(usage.total / (1024 * 1024), 1)
+            used_pct = round((usage.used / usage.total) * 100.0, 1)
+            return free_mb, total_mb, used_pct
+    except OSError:
+        pass
+    return 0.0, 0.0, 0.0
+
+
+def scan_app_volumes(
+    roots: Sequence[str | Path],
+    *,
+    max_entries: int = DEFAULT_VOLUME_MAX_ENTRIES,
+    max_sec: float = DEFAULT_VOLUME_MAX_SEC,
+) -> dict[str, Any]:
+    """Scan per-app persistent data subdirectories across `roots` without following symlinks.
+
+    Each existing, non-symlink root directory is inspected for immediate non-symlink subdirectories
+    with valid PhoneCluster app names (skipping dot-directories like `.tmp`, `.cache`, and
+    `.phonecluster-env`). Traversal uses `os.scandir` with `follow_symlinks=False` / `lstat`
+    (and `O_NOFOLLOW` where available) and stops cleanly if `max_entries` or `max_sec` is reached.
+    Duplicate app names across roots are merged cleanly and results are sorted largest-first.
+    """
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
+        raise ValueError("max_entries must be a positive integer")
+    if isinstance(max_sec, bool):
+        raise ValueError("max_sec must be a positive finite number")
+    max_sec_f = float(max_sec)
+    if not math.isfinite(max_sec_f) or max_sec_f <= 0.0:
+        raise ValueError("max_sec must be a positive finite number")
+
+    deadline = time.monotonic() + max_sec_f
+    entries_seen = 0
+    global_truncated = False
+    roots_scanned: list[str] = []
+    skipped_symlinks: list[str] = []
+    seen_root_keys: set[tuple[int, int]] = set()
+    by_app: dict[str, dict[str, Any]] = {}
+    has_nofollow_fd = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+    open_dir_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    def _note_symlink(path_str: str) -> None:
+        if len(skipped_symlinks) < 64:
+            skipped_symlinks.append(path_str)
+
+    for raw_root in roots:
+        if global_truncated:
+            break
+        if raw_root is None:
+            continue
+        raw_s = str(raw_root).strip()
+        if not raw_s:
+            continue
+        root_path = Path(raw_s).expanduser()
+        try:
+            root_st = os.lstat(root_path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(root_st.st_mode):
+            _note_symlink(str(root_path))
+            continue
+        if not stat.S_ISDIR(root_st.st_mode):
+            continue
+        root_key = (root_st.st_dev, root_st.st_ino)
+        if root_key in seen_root_keys:
+            continue
+        try:
+            immediate = _scandir_nofollow_entries(root_path)
+        except OSError:
+            continue
+        seen_root_keys.add(root_key)
+        roots_scanned.append(str(root_path))
+        root_label = root_path.name or str(root_path)
+        mount_free_mb, mount_total_mb, mount_used_pct = _mount_usage_mb(root_path)
+
+        immediate.sort(key=lambda item: item[0])
+        for name, child_st in immediate:
+            if name.startswith(".") or not APP_NAME_RE.fullmatch(name):
+                continue
+            app_dir = root_path / name
+            if stat.S_ISLNK(child_st.st_mode):
+                _note_symlink(str(app_dir))
+                continue
+            if not stat.S_ISDIR(child_st.st_mode):
+                continue
+            if entries_seen >= max_entries or time.monotonic() >= deadline:
+                global_truncated = True
+                break
+
+            app_bytes = 0
+            app_files = 0
+            app_truncated = False
+            visited_dirs: set[tuple[int, int]] = {(child_st.st_dev, child_st.st_ino)}
+            seen_hardlinks: set[tuple[int, int]] = set()
+            stack: list[Path] = [app_dir]
+
+            while stack:
+                if entries_seen >= max_entries or time.monotonic() >= deadline:
+                    app_truncated = True
+                    global_truncated = True
+                    break
+                cur_dir = stack.pop()
+                if has_nofollow_fd:
+                    try:
+                        fd = os.open(str(cur_dir), open_dir_flags)
+                    except OSError:
+                        continue
+                    try:
+                        with os.scandir(fd) as it:
+                            for sub in it:
+                                if entries_seen >= max_entries or time.monotonic() >= deadline:
+                                    app_truncated = True
+                                    global_truncated = True
+                                    break
+                                entries_seen += 1
+                                try:
+                                    sub_st = sub.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if stat.S_ISLNK(sub_st.st_mode):
+                                    _note_symlink(str(cur_dir / sub.name))
+                                    continue
+                                if stat.S_ISDIR(sub_st.st_mode):
+                                    dkey = (sub_st.st_dev, sub_st.st_ino)
+                                    if dkey not in visited_dirs:
+                                        visited_dirs.add(dkey)
+                                        stack.append(cur_dir / sub.name)
+                                elif stat.S_ISREG(sub_st.st_mode):
+                                    if sub_st.st_nlink > 1:
+                                        fkey = (sub_st.st_dev, sub_st.st_ino)
+                                        if fkey in seen_hardlinks:
+                                            continue
+                                        seen_hardlinks.add(fkey)
+                                    app_bytes += max(0, int(sub_st.st_size))
+                                    app_files += 1
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(fd)
+                else:
+                    try:
+                        cur_st = os.lstat(cur_dir)
+                        if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISDIR(cur_st.st_mode):
+                            continue
+                        with os.scandir(cur_dir) as it:
+                            for sub in it:
+                                if entries_seen >= max_entries or time.monotonic() >= deadline:
+                                    app_truncated = True
+                                    global_truncated = True
+                                    break
+                                entries_seen += 1
+                                try:
+                                    sub_st = sub.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if stat.S_ISLNK(sub_st.st_mode):
+                                    _note_symlink(str(cur_dir / sub.name))
+                                    continue
+                                if stat.S_ISDIR(sub_st.st_mode):
+                                    dkey = (sub_st.st_dev, sub_st.st_ino)
+                                    if dkey not in visited_dirs:
+                                        visited_dirs.add(dkey)
+                                        stack.append(cur_dir / sub.name)
+                                elif stat.S_ISREG(sub_st.st_mode):
+                                    if sub_st.st_nlink > 1:
+                                        fkey = (sub_st.st_dev, sub_st.st_ino)
+                                        if fkey in seen_hardlinks:
+                                            continue
+                                        seen_hardlinks.add(fkey)
+                                    app_bytes += max(0, int(sub_st.st_size))
+                                    app_files += 1
+                    except OSError:
+                        continue
+
+            existing = by_app.get(name)
+            if existing is None:
+                by_app[name] = {
+                    "app": name,
+                    "path": str(app_dir),
+                    "paths": [str(app_dir)],
+                    "root": root_label,
+                    "roots": [root_label],
+                    "bytes": app_bytes,
+                    "mb": round(app_bytes / (1024 * 1024), 2),
+                    "file_count": app_files,
+                    "truncated": app_truncated,
+                    "mount_free_mb": mount_free_mb,
+                    "mount_total_mb": mount_total_mb,
+                    "mount_used_pct": mount_used_pct,
+                    "_primary_bytes": app_bytes,
+                }
+            else:
+                existing["bytes"] += app_bytes
+                existing["mb"] = round(existing["bytes"] / (1024 * 1024), 2)
+                existing["file_count"] += app_files
+                existing["truncated"] = bool(existing["truncated"] or app_truncated)
+                if str(app_dir) not in existing["paths"]:
+                    existing["paths"].append(str(app_dir))
+                if root_label not in existing["roots"]:
+                    existing["roots"].append(root_label)
+                if app_bytes > existing["_primary_bytes"]:
+                    existing["path"] = str(app_dir)
+                    existing["root"] = root_label
+                    existing["_primary_bytes"] = app_bytes
+                if mount_total_mb > 0.0 and (
+                    existing["mount_total_mb"] <= 0.0
+                    or mount_free_mb < existing["mount_free_mb"]
+                    or mount_used_pct > existing["mount_used_pct"]
+                ):
+                    existing["mount_free_mb"] = mount_free_mb
+                    existing["mount_total_mb"] = mount_total_mb
+                    existing["mount_used_pct"] = mount_used_pct
+
+            if global_truncated:
+                break
+
+    volumes: list[dict[str, Any]] = []
+    for entry in by_app.values():
+        entry.pop("_primary_bytes", None)
+        volumes.append(entry)
+    volumes.sort(key=lambda v: (-int(v["bytes"]), str(v["app"])))
+    total_bytes = sum(int(v["bytes"]) for v in volumes)
+
+    return {
+        "volumes": volumes,
+        "roots_scanned": roots_scanned,
+        "skipped_symlinks": skipped_symlinks,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "entries_scanned": entries_seen,
+        "truncated": global_truncated,
+    }
+
+
+def evaluate_volume_quotas(
+    volumes: list[dict[str, Any]],
+    *,
+    default_quota_mb: float = 0.0,
+    per_app_quotas: Mapping[str, float] | None = None,
+    warn_pct: float = DEFAULT_VOLUME_WARN_PCT,
+) -> list[dict[str, Any]]:
+    """Annotate scanned app volumes with `quota_mb`, `quota_pct`, and `status`.
+
+    Status values:
+      - ``"over_quota"``: app volume meets or exceeds its configured quota (`quota_mb > 0`).
+      - ``"disk_low"``: backing mount has `mount_used_pct >= warn_pct` or
+        `mount_free_mb < DEFAULT_MIN_FREE_MB`.
+      - ``"warn"``: app volume is approaching its quota (`quota_pct >= warn_pct`).
+      - ``"ok"``: within quota and mount headroom limits.
+    """
+    if isinstance(default_quota_mb, bool):
+        raise ValueError("default_quota_mb must be a finite number >= 0")
+    default_q = float(default_quota_mb)
+    if not math.isfinite(default_q) or default_q < 0.0:
+        raise ValueError("default_quota_mb must be a finite number >= 0")
+    if isinstance(warn_pct, bool):
+        raise ValueError("warn_pct must be a finite number between 0 and 100")
+    warn_p = float(warn_pct)
+    if not math.isfinite(warn_p) or not (0.0 < warn_p <= 100.0):
+        raise ValueError("warn_pct must be a finite number in (0, 100]")
+
+    clean_per_app: dict[str, float] = {}
+    if per_app_quotas is not None:
+        for k, v in per_app_quotas.items():
+            name = str(k or "").strip()
+            if not name or isinstance(v, bool):
+                continue
+            try:
+                qf = float(v)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(qf) and qf >= 0.0:
+                clean_per_app[name] = qf
+
+    annotated: list[dict[str, Any]] = []
+    for raw in volumes:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        app_name = str(item.get("app") or "").strip()
+
+        raw_bytes = item.get("bytes", 0)
+        used_bytes = (
+            max(0, int(raw_bytes))
+            if isinstance(raw_bytes, (int, float)) and not isinstance(raw_bytes, bool) and math.isfinite(float(raw_bytes))
+            else 0
+        )
+        raw_mb = item.get("mb")
+        if isinstance(raw_mb, (int, float)) and not isinstance(raw_mb, bool) and math.isfinite(float(raw_mb)):
+            used_mb = max(0.0, float(raw_mb))
+        else:
+            used_mb = round(used_bytes / (1024 * 1024), 2)
+
+        if app_name in clean_per_app:
+            quota_mb = clean_per_app[app_name]
+        else:
+            quota_mb = default_q
+
+        quota_pct: float | None = None
+        over_quota = False
+        quota_warn = False
+        if quota_mb > 0.0:
+            raw_pct = (used_mb / quota_mb) * 100.0
+            quota_pct = round(raw_pct, 1)
+            if used_mb >= quota_mb:
+                over_quota = True
+            elif raw_pct >= warn_p:
+                quota_warn = True
+
+        disk_low = False
+        m_used = item.get("mount_used_pct")
+        if m_used is not None and not isinstance(m_used, bool):
+            try:
+                m_used_f = float(m_used)
+                if math.isfinite(m_used_f) and m_used_f >= warn_p:
+                    disk_low = True
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not disk_low:
+            m_free = item.get("mount_free_mb")
+            m_total = item.get("mount_total_mb")
+            if m_free is not None and not isinstance(m_free, bool):
+                try:
+                    m_free_f = float(m_free)
+                    has_total = True
+                    if m_total is not None and not isinstance(m_total, bool):
+                        m_total_f = float(m_total)
+                        has_total = math.isfinite(m_total_f) and m_total_f > 0.0
+                    if math.isfinite(m_free_f) and has_total and m_free_f < DEFAULT_MIN_FREE_MB:
+                        disk_low = True
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        if over_quota:
+            status = "over_quota"
+        elif disk_low:
+            status = "disk_low"
+        elif quota_warn:
+            status = "warn"
+        else:
+            status = "ok"
+
+        item["quota_mb"] = round(quota_mb, 2)
+        item["quota_pct"] = quota_pct
+        item["status"] = status
+        annotated.append(item)
+    return annotated

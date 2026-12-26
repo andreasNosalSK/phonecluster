@@ -17,7 +17,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable
+from typing import Any, Callable, Collection, Iterable, Sequence
 
 from .alerts import AlertManager
 from .apps import AppManager
@@ -88,6 +88,7 @@ BROADCAST_THREADS = 128
 # How long a job waits for a phone that was off at the last poll to accept a connection.
 DISPATCH_GRACE_SEC = 0.2
 _MAX_JOBS_RESP_BYTES = 512 * 1024
+_MAX_VOLUMES_RESP_BYTES = 512 * 1024
 _MAX_HEALTH_JOBS_RESP_BYTES = _MAX_HEALTH_RESP_BYTES + _MAX_JOBS_RESP_BYTES + (16 * 1024)
 _MAX_CTRL_RESP_BYTES = 64 * 1024
 _MAX_JOB_TIMEOUT_SEC = 86400.0
@@ -494,6 +495,8 @@ class MasterController:
         # node id -> monotonic time of the last full-length poll that found it unreachable
         self._unreachable_lock = threading.Lock()
         self._unreachable: dict[str, float] = {}
+        self._volume_report_lock = threading.Lock()
+        self._last_volume_report: dict[str, Any] | None = None
 
     def _headers_for(
         self, node: NodeConfig, method: str = "GET", path: str = "/", body: bytes = b""
@@ -3405,3 +3408,273 @@ class MasterController:
                 if (next_h, next_p) in tried:
                     break
         return {"cancelled": False, "error": last_err or "unreachable"}
+
+    def _resolve_volume_quota_policy(
+        self,
+        app_names: Iterable[str],
+        quota_mb: float | None,
+    ) -> tuple[float, dict[str, float], float]:
+        """Resolve `(default_quota_mb, per_app_quotas, warn_pct)` from explicit arg, config, and app manifests."""
+        with self.config_lock:
+            cfg = self.config
+            safety = getattr(cfg, "safety", None)
+            cfg_default: Any = None
+            for obj, attr in (
+                (cfg, "default_volume_quota_mb"),
+                (cfg, "volume_quota_mb"),
+                (safety, "default_volume_quota_mb"),
+                (safety, "volume_quota_mb"),
+            ):
+                val = getattr(obj, attr, None) if obj is not None else None
+                if val is not None and not isinstance(val, bool):
+                    cfg_default = val
+                    break
+            raw_warn = getattr(safety, "volume_warn_pct", None) if safety is not None else None
+            cfg_per_app: dict[str, float] = {}
+            for attr in ("volume_quotas", "app_volume_quotas"):
+                mapping = getattr(cfg, attr, None)
+                if isinstance(mapping, dict):
+                    for k, v in mapping.items():
+                        if isinstance(v, bool):
+                            continue
+                        vf = _safe_float(v, -1.0)
+                        if vf >= 0.0 and str(k or "").strip():
+                            cfg_per_app[str(k).strip()] = vf
+
+        if quota_mb is not None:
+            default_q = float(quota_mb)
+        else:
+            default_q = max(0.0, _safe_float(cfg_default, 0.0))
+
+        warn_pct = _safe_float(raw_warn, 85.0)
+        if not (0.0 < warn_pct <= 100.0):
+            warn_pct = 85.0
+
+        per_app: dict[str, float] = {}
+        unique_apps = sorted({str(a or "").strip() for a in app_names if str(a or "").strip()})
+        apps_mgr = getattr(self, "apps", None)
+        if unique_apps and apps_mgr is not None:
+            state_records: dict[str, Any] = {}
+            try:
+                cfg_source = getattr(self.config, "_source", None)
+                cfg_path = cfg_source[0] if isinstance(cfg_source, tuple) and cfg_source else None
+                loaded = apps_mgr.load_apps_state(config_path=cfg_path, strict=False)
+                if isinstance(loaded, dict):
+                    state_records = loaded
+            except Exception:
+                state_records = {}
+
+            catalog = getattr(apps_mgr, "catalog", None)
+            for app_name in unique_apps:
+                cand_q: Any = None
+                rec = state_records.get(app_name)
+                if isinstance(rec, dict):
+                    cand_q = rec.get("max_disk_mb")
+                    if cand_q is None and isinstance(rec.get("limits"), dict):
+                        cand_q = rec["limits"].get("max_disk_mb")
+                if cand_q is None and catalog is not None:
+                    try:
+                        prof = catalog.get_profile(app_name)
+                        if isinstance(prof, dict):
+                            cand_q = prof.get("max_disk_mb")
+                            if cand_q is None and isinstance(prof.get("resources"), dict):
+                                cand_q = prof["resources"].get("max_disk_mb")
+                    except Exception:
+                        pass
+                if cand_q is not None and not isinstance(cand_q, bool):
+                    qf = _safe_float(cand_q, -1.0)
+                    if qf > 0.0:
+                        per_app[app_name] = qf
+
+        # Explicit config per-app overrides take precedence over manifest defaults
+        per_app.update(cfg_per_app)
+        return default_q, per_app, warn_pct
+
+    def _query_node_storage_volumes(
+        self,
+        node: NodeConfig,
+        timeout_sec: float,
+    ) -> tuple[bool, list[dict[str, Any]], str]:
+        """Query `GET /storage/volumes` on one worker. Returns `(ok, volumes, skip_reason)`."""
+        tried: set[tuple[str, int]] = set()
+        last_err = ""
+        for _attempt in range(2):
+            ctl_host, ctl_port, ctl_plane = self.transport.control_endpoint(node)
+            if (ctl_host, ctl_port) in tried:
+                break
+            tried.add((ctl_host, ctl_port))
+            quick = self._quick_unreachable(node, ctl_host, ctl_port)
+            if quick:
+                last_err = quick
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+                continue
+            req = worker_request(
+                node,
+                ctl_host,
+                ctl_port,
+                "/storage/volumes",
+                headers=self._headers_for(node, "GET", "/storage/volumes"),
+                method="GET",
+            )
+            try:
+                with _DIRECT_OPENER.open(req, timeout=timeout_sec) as resp:
+                    data = read_json_object_bounded(
+                        resp, _MAX_VOLUMES_RESP_BYTES, deadline_sec=max(1.0, float(timeout_sec))
+                    )
+                self.transport.record_probe(node.id, ctl_plane, True)
+                raw_vols = data.get("volumes")
+                if not isinstance(raw_vols, list):
+                    return False, [], "invalid response payload"
+                cleaned: list[dict[str, Any]] = []
+                for entry in raw_vols[:512]:
+                    if not isinstance(entry, dict):
+                        continue
+                    app_name = str(entry.get("app") or "").strip()
+                    if not app_name:
+                        continue
+                    size_bytes = max(0, _safe_int(entry.get("bytes"), 0))
+                    size_mb = round(max(0.0, _safe_float(entry.get("mb"), size_bytes / (1024 * 1024))), 2)
+                    vol_row: dict[str, Any] = {
+                        "node_id": node.id,
+                        "app": app_name,
+                        "path": str(entry.get("path") or ""),
+                        "bytes": size_bytes,
+                        "mb": size_mb,
+                        "file_count": max(0, _safe_int(entry.get("file_count"), 0)),
+                        "truncated": bool(entry.get("truncated", False)),
+                        "mount_free_mb": round(max(0.0, _safe_float(entry.get("mount_free_mb"), 0.0)), 1),
+                        "mount_total_mb": round(max(0.0, _safe_float(entry.get("mount_total_mb"), 0.0)), 1),
+                        "mount_used_pct": round(max(0.0, _safe_float(entry.get("mount_used_pct"), 0.0)), 1),
+                    }
+                    if entry.get("root"):
+                        vol_row["root"] = str(entry["root"])
+                    cleaned.append(vol_row)
+                return True, cleaned, ""
+            except urllib.error.HTTPError as exc:
+                _read_http_error_body(exc, 4096)
+                if exc.code in (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED):
+                    return False, [], f"unsupported (HTTP {exc.code})"
+                return False, [], f"HTTP {exc.code}"
+            except (urllib.error.URLError, http.client.HTTPException, socket.timeout, OSError, ValueError, OverflowError) as exc:
+                last_err = str(exc)[:160]
+                self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
+                next_h, next_p, _ = self.transport.control_endpoint(node)
+                if (next_h, next_p) in tried:
+                    break
+        return False, [], last_err or "unreachable"
+
+    def collect_app_volume_usage(
+        self,
+        *,
+        node_ids: Sequence[str] | None = None,
+        quota_mb: float | None = None,
+        timeout_sec: float = 5.0,
+    ) -> dict[str, Any]:
+        """Query online workers' `GET /storage/volumes` in parallel and evaluate per-app disk quotas."""
+        from .storage_guard import evaluate_volume_quotas
+
+        if isinstance(timeout_sec, bool):
+            raise ValueError("timeout_sec must be a finite number between 0.2 and 60.0")
+        eff_timeout = float(timeout_sec)
+        if not math.isfinite(eff_timeout) or not (0.2 <= eff_timeout <= 60.0):
+            raise ValueError("timeout_sec must be a finite number between 0.2 and 60.0")
+
+        if quota_mb is not None:
+            if isinstance(quota_mb, bool):
+                raise ValueError("quota_mb must be a finite number >= 0")
+            q_val = float(quota_mb)
+            if not math.isfinite(q_val) or q_val < 0.0:
+                raise ValueError("quota_mb must be a finite number >= 0")
+            quota_mb = q_val
+
+        with self.config_lock:
+            all_nodes = list(self.config.nodes)
+            quarantined = set(self.config.gateway.quarantined_nodes)
+
+        if node_ids is not None:
+            want = set(node_ids)
+            selected = [n for n in all_nodes if n.id in want]
+        else:
+            selected = list(all_nodes)
+
+        nodes_checked: list[str] = []
+        nodes_skipped: list[str] = []
+        skipped_details: dict[str, str] = {}
+        to_query: list[NodeConfig] = []
+
+        for node in selected:
+            if node_ids is None and node.id in quarantined:
+                nodes_skipped.append(node.id)
+                skipped_details[node.id] = "quarantined"
+                continue
+            to_query.append(node)
+
+        raw_volumes: list[dict[str, Any]] = []
+        if to_query:
+            max_workers = min(POLL_THREADS, len(to_query))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                results = list(
+                    pool.map(lambda n: (n.id, self._query_node_storage_volumes(n, eff_timeout)), to_query)
+                )
+            for nid, (ok, vols, reason) in results:
+                if ok:
+                    nodes_checked.append(nid)
+                    raw_volumes.extend(vols)
+                else:
+                    nodes_skipped.append(nid)
+                    skipped_details[nid] = reason or "unavailable"
+
+        default_q, per_app_q, warn_pct = self._resolve_volume_quota_policy(
+            (v.get("app", "") for v in raw_volumes),
+            quota_mb,
+        )
+        evaluated = evaluate_volume_quotas(
+            raw_volumes,
+            default_quota_mb=default_q,
+            per_app_quotas=per_app_q,
+            warn_pct=warn_pct,
+        )
+        evaluated.sort(key=lambda v: (-int(v.get("bytes", 0)), str(v.get("node_id", "")), str(v.get("app", ""))))
+
+        warnings: list[str] = []
+        for vol in evaluated:
+            st = vol.get("status")
+            app_name = str(vol.get("app") or "?")
+            nid = str(vol.get("node_id") or "?")
+            if st == "over_quota":
+                warnings.append(
+                    f"{app_name} on {nid} is over quota ({vol['mb']:.1f} MB / {vol['quota_mb']:.1f} MB)"
+                )
+            elif st == "disk_low":
+                warnings.append(
+                    f"{app_name} on {nid} is on a low-disk mount "
+                    f"({vol['mount_free_mb']:.1f} MB free, {vol['mount_used_pct']:.1f}% used)"
+                )
+            elif st == "warn":
+                warnings.append(
+                    f"{app_name} on {nid} is nearing quota "
+                    f"({vol.get('quota_pct', 0.0):.1f}% of {vol['quota_mb']:.1f} MB)"
+                )
+            if vol.get("truncated"):
+                warnings.append(f"{app_name} on {nid} volume scan was truncated (entry/time limit reached)")
+
+        total_bytes = sum(int(v.get("bytes", 0)) for v in evaluated)
+        report: dict[str, Any] = {
+            "timestamp": int(time.time()),
+            "volumes": evaluated,
+            "nodes_checked": nodes_checked,
+            "nodes_skipped": nodes_skipped,
+            "skipped_details": skipped_details,
+            "warnings": warnings,
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "default_quota_mb": round(default_q, 2),
+            "supported": True,
+        }
+        if node_ids is None:
+            with self._volume_report_lock:
+                self._last_volume_report = report
+        return report

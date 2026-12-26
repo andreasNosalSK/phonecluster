@@ -206,6 +206,7 @@ pc backup run homeassistant                       # back up now
 pc backup verify homeassistant                    # test-restore the newest backup now
 pc failover status                                # what is down, what is waiting
 pc failover restore homeassistant --to node2      # bring it back elsewhere (warns about data since the backup)
+pc storage-audit --volumes --quota-mb 2048        # live per-app disk usage & quota status across online phones
 ```
 
 Details, all settings and the split-brain rules: [Setup Guide](docs/SETUP_GUIDE.md#2b-scheduled-verified-backups-and-automatic-failover-pc-backup-pc-failover).
@@ -291,6 +292,7 @@ Never leave aging smartphone Li-Po batteries pinned at **100% charge 24/7** (acc
 | :--- | :--- |
 | **3-Path Android setup & air-gapped APT proxy** | [3-Path Install & Air-Gapped APT Guide](docs/INSTALL_PATHS.md) |
 | **New to Android clustering?** | [Android Beginner Guide](docs/ANDROID_BEGINNER_GUIDE.md) · [1-Page Pre-Flight Checklist](docs/ANDROID_PREFLIGHT.md) |
+| **Native Android Companion app** | [Android Companion App (`android/`)](docs/ANDROID_COMPANION.md) |
 | **Hardware recipes (Pi 5, Orange Pi, Redmi)** | [Tested Hardware Playbook](docs/DEVICES.md) |
 | **Manual setup, Wi-Fi pairing & verified updates** | [Complete Setup Guide](docs/SETUP_GUIDE.md) |
 | **Zero-Wi-Fi USB 3.0 Hub & `/30` routing** | [USB 3.0 Hub Routing Guide](docs/USB_HUB_ROUTING.md) |

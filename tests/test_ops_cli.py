@@ -346,6 +346,10 @@ class TestLogStream(unittest.TestCase):
         self.assertEqual(fifth.status, 429)
         self.assertIn("max_clients", fifth.body_text)
 
+        # A connected viewer has a slot before its first line is sent, so wait for that too
+        while not all("event: log" in h.body_text for h in handlers) and time.monotonic() < deadline + 3.0:
+            time.sleep(0.01)
+
         # Setting stop_event exits all 4 SSE threads immediately (no hang)
         t0 = time.monotonic()
         stop_evt.set()
