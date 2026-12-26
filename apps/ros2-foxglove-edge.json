@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "engineering",
   "tags": ["ros2", "robotics", "foxglove", "jazzy", "telemetry", "mechatronics"],
-  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone; exposes Foxglove WebSocket bridge on 8768/tcp (avoids worker :8765).",
+  "hardware_notes": "Best on 4-6 GB Tier 3 Ubuntu Touch Docker phone; exposes Foxglove WebSocket bridge on 8768/tcp (avoids worker :8765). No login: whoever reaches it can send to your robot, so limit it with --allow-from.",
   "description": "ROS 2 Jazzy Edge Node & Foxglove Studio WebSocket Telemetry Bridge (8768/tcp)",
   "arch": "arm64",
   "min_ram_mb": 1024,

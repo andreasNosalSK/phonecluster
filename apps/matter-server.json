@@ -10,7 +10,7 @@
     "homeassistant",
     "smarthome"
   ],
-  "hardware_notes": "Lets Home Assistant control Matter devices. Best on the same device as homeassistant: add the Matter integration there with ws://127.0.0.1:5580/ws. Needs IPv6 on your network. Thread devices also need a border router.",
+  "hardware_notes": "Lets Home Assistant control Matter devices. Best on the same device as homeassistant: add the Matter integration there with ws://127.0.0.1:5580/ws. Needs IPv6 on your network. Thread needs a border router. No login: any device at home can use it.",
   "description": "Matter controller for Home Assistant (5580/tcp, host network)",
   "arch": "any",
   "arches": [

@@ -47,6 +47,11 @@ class TestCatalogRules(unittest.TestCase):
                             self.assertTrue(str(value).startswith("{{secret:") and str(value).endswith("}}"))
 
 
+    def test_apps_that_others_can_control_without_a_login_say_so(self) -> None:
+        for name in ("spoolman", "llama-server", "matter-server", "ros2-foxglove-edge", "ddns-updater"):
+            with self.subTest(app=name):
+                self.assertIn("no login", PROFILES[name]["hardware_notes"].lower())
+
     def test_no_running_app_shows_its_password_in_the_process_list(self) -> None:
         # Every program on the phone can read the arguments of all others. What comes after the last `exec` stays there
         # for as long as the app runs.
