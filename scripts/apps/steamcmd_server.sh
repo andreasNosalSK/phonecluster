@@ -73,14 +73,23 @@ fi
 
 if [ "${UPDATE}" != "0" ] || [ ! -e "${DATA}/server/${BIN}" ]; then
   echo "phonecluster: installing or updating Steam app ${APP_ID} (anonymous login)."
+  # "validate" reads every file of the game again (many GB) and puts back files of the game that you edited. So
+  # only the first install, an update that did not finish and a retry use it. Delete this file to check again.
+  COMPLETE="${DATA}/steam-app-${APP_ID}.complete"
+  validate=validate
+  if [ -f "${COMPLETE}" ] && [ -e "${DATA}/server/${BIN}" ]; then validate=; fi
+  rm -f "${COMPLETE}"
   # A fresh SteamCMD often answers its first app_update with "Missing configuration"; a retry fixes it.
   tries=0
   until "${DATA}/steamcmd/steamcmd.sh" +@sSteamCmdForcePlatformType linux +force_install_dir "${DATA}/server" \
-      +login anonymous +app_update "${APP_ID}" validate +quit; do
+      +login anonymous +app_update "${APP_ID}" ${validate} +quit; do
     tries=$((tries + 1))
     [ "${tries}" -lt 3 ] || fail "SteamCMD could not install app ${APP_ID}."
+    validate=validate
     echo "phonecluster: SteamCMD failed; retrying (${tries}/2)."
   done
+  sync
+  : > "${COMPLETE}"
 fi
 
 [ -x "${DATA}/server/${BIN}" ] || fail "${BIN} is not in the install of app ${APP_ID}."
@@ -88,5 +97,37 @@ fi
 export LD_LIBRARY_PATH="${DATA}/server:${DATA}/server/linux64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export SteamAppId="${STEAM_GAME_ID:-${APP_ID}}"
 cd "$(dirname "${DATA}/server/${BIN}")"
+
+# This script stays process 1 of the container. There a game never gets a stop signal that it does not handle, and
+# its own start script would not pass one on: it was killed after 10 seconds, with all since its last autosave.
+SERVER=
+stop_server() {
+  trap '' TERM INT
+  [ -n "${SERVER}" ] || exit 0
+  echo "phonecluster: stopping the game so that it can save."
+  case "${APP_ID}" in
+    380870) echo quit >&3 ;;  # Project Zomboid saves on this console command
+    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Necesse, Satisfactory, Palworld
+    232130|343050|896660|1169370|1690800|2394010) kill -s INT -- "-${SERVER}" 2>/dev/null || true ;;
+    *) kill -s TERM -- "-${SERVER}" 2>/dev/null || true ;;
+  esac
+  while kill -s 0 -- "-${SERVER}" 2>/dev/null; do sleep 0.2; done
+  exit 0
+}
+trap stop_server TERM INT
+
+if [ "${APP_ID}" = 380870 ]; then
+  PIPES="$(mktemp -d)"
+  mkfifo "${PIPES}/console"
+  exec 3<>"${PIPES}/console"
+  rm -rf "${PIPES}"
+else
+  exec 3</dev/null
+fi
+# A program started with "&" ignores Ctrl-C until env turns it on again. setsid: the signal reaches all its processes.
 # shellcheck disable=SC2086 # STEAM_SERVER_ARGS is a list of game flags, checked above
-exec "${DATA}/server/${BIN}" ${ARGS}
+setsid env --default-signal=INT,QUIT "${DATA}/server/${BIN}" ${ARGS} <&3 3<&- &
+SERVER=$!
+rc=0
+wait "${SERVER}" || rc=$?
+exit "${rc}"

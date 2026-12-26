@@ -85,14 +85,15 @@ ALLOW_ENV_KEYS = ("PHONECLUSTER_RPC_ALLOW", "PHONECLUSTER_MASTER_HOST", "PHONECL
 # the rpc-server it fronts goes away.
 GUARD_SRC = r'''
 import ipaddress
+import select
 import signal
 import socket
 import sys
 import threading
 import time
 
-_marker, LISTEN_HOST, PORT, BACKEND_PORT, RPC_PID, RPC_STARTED, ALLOW = sys.argv[1:8]
-PORT, BACKEND_PORT, RPC_PID = int(PORT), int(BACKEND_PORT), int(RPC_PID)
+_marker, LISTEN_HOST, PORT, BACKEND_PORT, RPC_PID, RPC_STARTED, ALLOW, RPC_PIPE = sys.argv[1:9]
+PORT, BACKEND_PORT, RPC_PID, RPC_PIPE = int(PORT), int(BACKEND_PORT), int(RPC_PID), int(RPC_PIPE)
 MAX_CLIENTS = 64
 MAX_CLIENTS_PER_IP = 16
 # No idle timeout: a llama.cpp client keeps one RPC connection open across prompts and aborts
@@ -218,7 +219,13 @@ def main():
             pass
     server.bind((LISTEN_HOST, PORT))
     server.listen(64)
-    server.settimeout(1.0)
+    server.setblocking(False)
+    # rpc-server holds the other end of this pipe, so its end wakes the guard. Looking for it every second
+    # would wake the phone all day.
+    events = select.poll()
+    events.register(server, select.POLLIN)
+    events.register(RPC_PIPE, select.POLLIN)
+    wait_ms = None
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     slots = threading.BoundedSemaphore(MAX_CLIENTS)
     peer_counts = {}
@@ -226,9 +233,13 @@ def main():
     rejected = {}
     log(f"listening on {LISTEN_HOST}:{PORT} -> 127.0.0.1:{BACKEND_PORT}; allowed: loopback,{ALLOW}")
     while backend_alive():
+        if any(fd == RPC_PIPE for fd, _ in events.poll(wait_ms)):
+            events.unregister(RPC_PIPE)
+            wait_ms = 1000  # it is just ending
+            continue
         try:
             client, addr = server.accept()
-        except socket.timeout:
+        except BlockingIOError:
             continue
         except OSError:
             time.sleep(0.1)
@@ -466,12 +477,15 @@ def start_rpc(directory, port, bind_host="0.0.0.0", allow=()):
     log_path = LOG_DIR / f"llama-rpc-{port}.log"
     rpc_proc = guard_proc = None
     written = False
+    alive_read, alive_write = os.pipe()  # closes when rpc-server ends, which wakes the guard
     try:
         with log_path.open("ab") as log:
             rpc_proc = subprocess.Popen(
                 [str(Path(binary).resolve()), "-H", rpc_host, "-p", str(rpc_port)],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(alive_write,),
             )
+        os.close(alive_write)
+        alive_write = -1
         rpc_started = None
 
         def rpc_ready():
@@ -492,8 +506,8 @@ def start_rpc(directory, port, bind_host="0.0.0.0", allow=()):
         with log_path.open("ab") as log:
             guard_proc = subprocess.Popen(
                 [sys.executable or "python3", "-c", GUARD_SRC, GUARD_MARKER, bind_host, str(port), str(rpc_port),
-                 str(rpc_proc.pid), rpc_started, ",".join(allow)],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                 str(rpc_proc.pid), rpc_started, ",".join(allow), str(alive_read)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, pass_fds=(alive_read,),
             )
         guard_started = None
 
@@ -513,6 +527,10 @@ def start_rpc(directory, port, bind_host="0.0.0.0", allow=()):
         if written:
             session.unlink(missing_ok=True)
         raise
+    finally:
+        for fd in (alive_read, alive_write):
+            if fd >= 0:
+                os.close(fd)
 
 
 def stop_rpc():

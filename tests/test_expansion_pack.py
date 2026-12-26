@@ -299,6 +299,31 @@ class TestCustomEdgeServices(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_canbus_signal_rules_survive_a_restart(self) -> None:
+        mod = _load_script_module("canbus_analyzer", EDGE_DIR / "canbus_analyzer.py")
+        with tempfile.TemporaryDirectory() as td:
+            file = Path(td) / "signal_rules.json"
+            first = mod.CanBusAnalyzer(rules_file=file)
+            first.register_signal({"id_hex": "123", "name": "rpm", "bit_len": 16})
+            rule = first.register_signal({"id_hex": "0x123", "name": "rpm", "bit_len": 16, "scale": 0.25, "unit": "rpm"})
+            first.register_signal({"id_hex": "7FF", "name": "temp", "signed": True})
+            written = file.stat().st_ino
+            first.register_signal(dict(rule))
+            self.assertEqual(file.stat().st_ino, written, "the same rule again needs no write")
+
+            second = mod.CanBusAnalyzer(rules_file=file)
+            self.assertEqual(second.signals, first.signals)
+            self.assertEqual(second.ingest("can0 123#A00F")["decoded"], {"rpm": 1000.0})
+            self.assertEqual([p.name for p in Path(td).iterdir()], [file.name])
+
+            file.write_text('[{"id_hex": "xyz"}, {"id_hex": "1", "name": "ok"}]', encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(list(mod.CanBusAnalyzer(rules_file=file).signals), ["001"])
+                file.write_text("half a fi", encoding="utf-8")
+                self.assertEqual(mod.CanBusAnalyzer(rules_file=file).signals, {})
+                mod.CanBusAnalyzer(rules_file=Path(td) / "gone" / "x.json").register_signal(rule)
+            self.assertEqual(out.getvalue().count("WARN"), 3)
+
     def test_canbus_analyzer_candump_bitfield_decoding_and_ring_buffer(self) -> None:
         mod = _load_script_module("canbus_analyzer", EDGE_DIR / "canbus_analyzer.py")
         analyzer = mod.CanBusAnalyzer(max_frames=1000)
