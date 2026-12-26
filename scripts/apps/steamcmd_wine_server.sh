@@ -185,5 +185,30 @@ fi
 [ -f "${DATA}/server/${BIN}" ] || fail "${BIN} is not in the install of app ${APP_ID}."
 cd "$(dirname "${DATA}/server/${BIN}")"
 echo "phonecluster: launching ${BIN} under Xvfb + Wine."
+
+# This script stays process 1 of the container. xvfb-run cannot be that: it waits for a signal that the X server
+# never sends to process 1, so the game did not start. It also passes no stop signal on.
+# Wine turns SIGINT into the Ctrl-C on which these servers save; SIGTERM ends them at once. Only the game gets it:
+# Wine's own server and the display would stop too, and take the game with them before it has saved.
+RUNNER=
+stop_server() {
+  trap '' TERM INT
+  [ -n "${RUNNER}" ] || exit 0
+  echo "phonecluster: stopping the game so that it can save."
+  for proc in /proc/[0-9]*; do
+    program=
+    { IFS= read -r program < "${proc}/cmdline"; } 2>/dev/null || true
+    case "${program}" in  # Wine shows the game under its own path
+      "${DATA}/server/${BIN}"*|[A-Za-z]:*"\\${BIN##*/}"*) kill -s INT "${proc#/proc/}" 2>/dev/null || true ;;
+    esac
+  done
+  wait "${RUNNER}" || true
+  exit 0
+}
+trap stop_server TERM INT
 # shellcheck disable=SC2086 # STEAM_SERVER_ARGS is validated above
-exec xvfb-run --auto-servernum --server-args="-screen 0 640x480x24" wine "${DATA}/server/${BIN}" ${ARGS}
+xvfb-run --auto-servernum --server-args="-screen 0 640x480x24" wine "${DATA}/server/${BIN}" ${ARGS} &
+RUNNER=$!
+rc=0
+wait "${RUNNER}" || rc=$?
+exit "${rc}"
