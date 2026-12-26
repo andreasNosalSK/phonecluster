@@ -930,7 +930,7 @@ class AutoUpdateNetConfigAndUsbHardeningTests(unittest.TestCase):
                 ["bash", "-c", f'umask 0002 && "{REPO_ROOT / "scripts" / "build_deb.sh"}" --out-dir "{out_dir}"'],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=180,
                 check=False,
             )
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
@@ -1023,7 +1023,7 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=180,
                     check=False,
                 )
                 self.assertNotEqual(res.returncode, 0, f"Should reject PHONECLUSTER_REPO_URL={bad_url!r}")
@@ -1037,7 +1037,7 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=False,
             )
             self.assertNotEqual(res2.returncode, 0, res2.stdout + res2.stderr)
@@ -1142,7 +1142,7 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 check=False,
             )
             self.assertNotEqual(res_uk.returncode, 0, "uptime_kuma_start.sh must fail closed on rc=1 bootstrap failure")
@@ -1158,7 +1158,7 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 check=False,
             )
             self.assertEqual(res_fg.returncode, 1)

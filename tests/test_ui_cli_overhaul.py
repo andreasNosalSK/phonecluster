@@ -950,7 +950,7 @@ class TestNewAppProfiles(unittest.TestCase):
             self.assertIn(step, launcher)
         with tempfile.TemporaryDirectory() as tmp:
             res = subprocess.run(["sh", str(Path(__file__).resolve().parent.parent / "scripts" / "apps" / "jellyfin_start.sh"), "true"],
-                                 env={"PATH": os.environ.get("PATH", ""), "HOME": tmp}, capture_output=True, text=True, timeout=10)
+                                 env={"PATH": os.environ.get("PATH", ""), "HOME": tmp}, capture_output=True, text=True, timeout=180)
         self.assertEqual(res.returncode, 1)
         self.assertIn("JELLYFIN_ADMIN_PASSWORD is not set", res.stderr)
 

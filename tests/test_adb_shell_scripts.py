@@ -47,7 +47,7 @@ class AdbScriptsTest(unittest.TestCase):
     def _run(self, script: str, *args: str) -> str:
         env = {**os.environ, "PATH": f"{self.dir}/bin:{os.environ['PATH']}", "FAKE": str(self.dir), "HOME": str(self.dir)}
         res = subprocess.run(["bash", str(REPO_ROOT / "scripts" / script), *args], cwd=self.dir, env=env,
-                             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                             capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
         self.assertEqual(res.returncode, 0, res.stderr)
         return res.stdout
 

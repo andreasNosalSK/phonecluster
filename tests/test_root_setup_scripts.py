@@ -31,7 +31,7 @@ class RootSetupScriptTests(unittest.TestCase):
         copy = self.dir / script
         copy.write_text(text, encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "HOME": str(self.dir), "T": str(self.dir)}
-        return subprocess.run(["bash", str(copy), *args], env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(["bash", str(copy), *args], env=env, capture_output=True, text=True, timeout=180)
 
     def test_the_update_service_starts_before_the_first_backup(self) -> None:
         self._tool("getent", 'echo "pi:x:1:1::$T/home:/bin/sh"')

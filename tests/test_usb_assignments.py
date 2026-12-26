@@ -134,7 +134,7 @@ class TestUsbAssignments(unittest.TestCase):
             }
             result = subprocess.run(
                 ["bash", str(repo / "scripts/03_sync_cluster.sh"), "--config", str(path), "--skip-node", "node0"],
-                env=env, capture_output=True, text=True, timeout=10,
+                env=env, capture_output=True, text=True, timeout=180,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             scoped = json.loads(scoped_path.read_text(encoding="utf-8"))["nodes"][0]

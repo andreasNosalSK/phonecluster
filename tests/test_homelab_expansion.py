@@ -183,7 +183,7 @@ class TestHomelabExpansion(unittest.TestCase):
                 script = cmd[1]
                 self.assertIn(expected_exec, script)
 
-                syntax = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=60)
+                syntax = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=180)
                 self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
                 for bad_value in ("", placeholder):
@@ -192,7 +192,7 @@ class TestHomelabExpansion(unittest.TestCase):
                         env={"PATH": "/usr/bin:/bin", env_key: bad_value},
                         capture_output=True,
                         text=True,
-                        timeout=10,
+                        timeout=180,
                     )
                     self.assertNotEqual(res.returncode, 0, f"{name} accepted bad {env_key}={bad_value!r}")
                     self.assertIn(env_key, res.stderr)

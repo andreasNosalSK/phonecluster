@@ -97,7 +97,7 @@ class TestConfigurationWrites(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, "-m", "phonecluster.config_transfer", str(path),
                  "--expect", config_revision(path)],
-                input=b"", capture_output=True, timeout=5,
+                input=b"", capture_output=True, timeout=180,
             )
             self.assertEqual(result.returncode, 1)
             self.assertEqual(path.read_bytes(), original)

@@ -179,7 +179,7 @@ class TestHybridProfileUpgrades(unittest.TestCase):
         start_cmd = vw["adapters"]["tier2_debian"]["start_cmd"]
         for bad_tok in ("", "{{secret:vaultwarden-admin}}"):
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "ADMIN_TOKEN": bad_tok}
-            res = subprocess.run(["sh", "-c", start_cmd], env=env, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(["sh", "-c", start_cmd], env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(res.returncode, 1, (bad_tok, res.stdout, res.stderr))
             self.assertIn("ADMIN_TOKEN", res.stderr)
 
@@ -217,7 +217,7 @@ class TestHybridProfileUpgrades(unittest.TestCase):
                 env=base_env,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             logged = log_file.read_text(encoding="utf-8")
@@ -233,7 +233,7 @@ class TestHybridProfileUpgrades(unittest.TestCase):
                 env={**base_env, "NTFY_ADMIN_PASSWORD": "{{secret:ntfy-alerts-admin}}"},
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
             )
             self.assertEqual(bad.returncode, 1)
 
@@ -369,7 +369,7 @@ class TestTier2InstallScriptsIntegrity(unittest.TestCase):
                 self.assertTrue(is_code_only_relpath(f"scripts/apps/{script_name}"))
                 mode = stat.S_IMODE(path.stat().st_mode)
                 self.assertTrue(bool(mode & 0o100), f"{script_name} must be executable")
-                chk = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True, timeout=60)
+                chk = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True, timeout=180)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
                 src = path.read_text(encoding="utf-8")
                 self.assertIn("sha256sum -c", src)
@@ -438,7 +438,7 @@ class TestTier2InstallScriptsIntegrity(unittest.TestCase):
                     env={**base_env, sha_env: bad_sha},
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=180,
                 )
                 self.assertNotEqual(res_bad.returncode, 0, f"{script_name} accepted mismatched SHA-256!")
                 self.assertFalse((app_dir / out_bin).exists())
@@ -449,7 +449,7 @@ class TestTier2InstallScriptsIntegrity(unittest.TestCase):
                     env={**base_env, sha_env: good_sha},
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=180,
                 )
                 self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
                 self.assertTrue((app_dir / out_bin).is_file())

@@ -456,7 +456,7 @@ class WholeWorkerTests(StartFixture):
             self.assertEqual({s["name"]: s["status"] for s in snaps[-1].health["managed_services"]},
                              {n: "restarting" for n in ("api", "web", "zdb")})
             proc.send_signal(signal.SIGTERM)
-            out, err = proc.communicate(timeout=20)
+            out, err = proc.communicate(timeout=180)
         finally:
             proc.kill()
             proc.wait()

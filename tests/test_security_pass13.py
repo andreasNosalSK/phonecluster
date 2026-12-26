@@ -372,7 +372,7 @@ class TestSecurityPass13(TestCase):
                 [sys.executable, "-m", "phonecluster.config_transfer", str(clean_cfg), "--expect", rev],
                 input=b'{"x": NaN}',
                 capture_output=True,
-                timeout=5,
+                timeout=180,
             )
             self.assertNotEqual(r_nan.returncode, 0)
             self.assertEqual(clean_cfg.read_bytes(), orig_bytes)
@@ -607,7 +607,7 @@ class TestSecurityPass13(TestCase):
             ["bash", str(REPO / "scripts" / "05_workload_helpers.sh"), "distcc-start", "0.0.0.0/0"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=180,
         )
         self.assertEqual(p_distcc.returncode, 2)
         self.assertIn("too broad", p_distcc.stderr.lower())

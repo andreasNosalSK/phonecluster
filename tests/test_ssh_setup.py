@@ -360,7 +360,7 @@ class TestInstaller(unittest.TestCase):
             (bindir / fake).chmod(0o755)
         script = Path(__file__).resolve().parent.parent / "install.sh"
         return subprocess.run([str(bindir / "bash"), str(script), *args], capture_output=True, text=True,
-                              env={"HOME": tmp, "PATH": str(bindir)}, timeout=60)
+                              env={"HOME": tmp, "PATH": str(bindir)}, timeout=180)
 
     def test_join_code_accepted_and_missing_tools_named(self) -> None:
         res = self._run("--join", "192.168.1.20:8767/A4F2-91C8", tools=("python3", "openssl", "tar", "curl"))

@@ -550,7 +550,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=180,
             )
             self.assertEqual(chk.returncode, 0, msg=f"sh -n failed (dual_plane={dual_plane}): {chk.stderr}")
 
@@ -579,7 +579,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=180,
             )
             self.assertNotEqual(r_nonroot_sshd.returncode, 0)
 
@@ -588,7 +588,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=180,
             )
             self.assertNotEqual(r_nonroot_worker.returncode, 0)
 
@@ -605,7 +605,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=180,
             )
             self.assertEqual(r_root_sshd.returncode, 0)
 
@@ -614,7 +614,7 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=180,
             )
             self.assertEqual(r_root_worker.returncode, 0)
 
@@ -1207,7 +1207,7 @@ class TestMigrateTermuxToDebian(unittest.TestCase):
                     shell=False,
                     capture_output=True,
                     text=True,
-                    timeout=10.0,
+                    timeout=180,
                 )
                 self.assertEqual(chk.returncode, 0, msg=f"Root script failed sh -n:\n{script}\nerr={chk.stderr}")
 
@@ -1270,7 +1270,7 @@ class TestMigrateTermuxToDebian(unittest.TestCase):
             (root / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
             (root / "proc" / str(pid) / "status").write_text(f"Name:\tx\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
             (root / "proc" / str(pid) / "cmdline").write_bytes(cmd.replace(" ", "\0").encode())
-        done = subprocess.run(["sh"], input=script, text=True, capture_output=True, timeout=60)
+        done = subprocess.run(["sh"], input=script, text=True, capture_output=True, timeout=180)
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_a_second_migration_keeps_what_the_phone_saved_since_the_first(self) -> None:

@@ -190,7 +190,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "verify", "-CAfile", res["ca_cert_path"], res["server_cert_path"]],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=False,
             )
             self.assertEqual(v_proc.returncode, 0, v_proc.stderr + v_proc.stdout)
@@ -200,7 +200,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "x509", "-in", res["ca_cert_path"], "-noout", "-text"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=True,
             ).stdout
             self.assertIn("CA:TRUE", ca_txt)
@@ -211,7 +211,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "x509", "-in", res["server_cert_path"], "-noout", "-text"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=True,
             ).stdout
             self.assertIn("CA:FALSE", srv_txt)

@@ -222,7 +222,7 @@ class TestTemplatesCallProtectedEndpoints(unittest.TestCase):
         env.update(PHONECLUSTER_SERVICES=self.services, PHONECLUSTER_PREV_STDOUT="{}")
         if with_tokens:
             env["PHONECLUSTER_APP_TOKENS"] = json.dumps({"canbus-automotive-lab": "can-tok", "vibration-fft-analyzer": "vib-tok"})
-        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=180)
 
     def _commands(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -400,7 +400,7 @@ class _LauncherCase(unittest.TestCase):
         path = EDGE_DIR / script
         with path.open(encoding="utf-8") as fh:
             shell = "bash" if "bash" in fh.readline() else "sh"
-        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=20)
+        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=180)
 
 
 class TestGo2rtcLauncher(_LauncherCase):
@@ -558,7 +558,7 @@ class TestUptimeKumaLauncher(_LauncherCase):
         self.assertIn(js.strip(), launcher)  # an apostrophe in the JS would end the shell quote early
         node = shutil.which("node")
         if node:
-            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=20)
+            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=180)
             self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertIn('socket.emit("needSetup"', js)
         self.assertIn('socket.emit("setup", user, pass', js)

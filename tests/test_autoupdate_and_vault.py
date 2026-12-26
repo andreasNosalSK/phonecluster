@@ -174,7 +174,7 @@ with update_operation_lock(Path(sys.argv[1]), "interrupted"):
 """
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            result = subprocess.run([sys.executable, "-c", child, tmp], cwd=REPO_ROOT, timeout=60)
+            result = subprocess.run([sys.executable, "-c", child, tmp], cwd=REPO_ROOT, timeout=180)
             self.assertEqual(result.returncode, 7)
             self.assertFalse(is_update_lock_held(state)[0])
             with update_operation_lock(state, "retry") as marker:

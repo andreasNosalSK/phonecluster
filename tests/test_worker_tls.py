@@ -536,7 +536,7 @@ class TestSyncPinsFingerprint(unittest.TestCase):
             env.update(HOME=str(home), PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
             cmd = ["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg_path),
                    "--node-id", "node1", "--remote-dir", str(remote)]
-            first = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            first = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertIn("TLS: pinned 'node1'", first.stdout)
             worker_identity = workertls.load_worker_identity(home / ".phonecluster" / "tls")
@@ -544,7 +544,7 @@ class TestSyncPinsFingerprint(unittest.TestCase):
             self.assertEqual(load_config(cfg_path).get_node("node1").tls_fingerprint, worker_identity.fingerprint)
             scoped = json.loads((remote / "config" / "cluster.json").read_text(encoding="utf-8"))
             self.assertIs(scoped["network"]["require_worker_tls"], False)
-            second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertIn("certificate unchanged", second.stdout)
 

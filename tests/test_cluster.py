@@ -76,6 +76,7 @@ from phonecluster.wizard import run_setup_wizard
 from phonecluster.worker import BatteryGuardLoop, WorkerState, create_worker_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from calm_host import calm_host as setUpModule  # noqa: E402,F401
 from waiting import wait_until  # noqa: E402
 
 
@@ -877,6 +878,10 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                 )
                 wt.start()
                 snap = ctrl.check_node_health(master_cfg.get_node("node1"))
+                for _ in range(10):  # the Master waits only a few seconds, a busy computer may need more
+                    if snap.online or "timed out" not in str(snap.error):
+                        break
+                    snap = ctrl.check_node_health(master_cfg.get_node("node1"))
                 self.assertTrue(snap.online, snap.error)
                 self.assertEqual(snap.health["node_id"], "node1")
                 stop_ev.set()

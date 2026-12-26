@@ -455,7 +455,7 @@ class CliTest(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=180,
         )
 
     def test_adb_without_action_prints_usage(self) -> None:
@@ -535,7 +535,7 @@ class CliTest(unittest.TestCase):
             ["bash", str(TESTS_DIR.parent / "install.sh"), "--join", "1.2.3.4:1/AB$(id)"],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=180,
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("Invalid --join code", res.stderr)

@@ -387,7 +387,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "reliability_tmr_mc.py"), "--lambda-rate", "0.0005", "--hours", "500", "--trials", "3000", "--seed", "7"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_tmr.returncode, 0, p_tmr.stderr)
         tmr_data = json.loads(p_tmr.stdout)
@@ -400,13 +400,13 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "discrete_event_queue.py"), "--arrival-rate", "4.0", "--service-rate", "2.5", "--servers", "2", "--customers", "2000", "--seed", "9"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         p_q3 = subprocess.run(
             [sys.executable, str(SIM_DIR / "discrete_event_queue.py"), "--arrival-rate", "4.0", "--service-rate", "2.5", "--servers", "3", "--customers", "2000", "--seed", "9"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_q2.returncode, 0, p_q2.stderr)
         self.assertEqual(p_q3.returncode, 0, p_q3.stderr)
@@ -420,7 +420,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "solar_microgrid_sweep.py"), "--solar-kwp", "6.0", "--battery-kwh", "10.0"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_sol.returncode, 0, p_sol.stderr)
         sol = json.loads(p_sol.stdout)

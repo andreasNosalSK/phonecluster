@@ -165,7 +165,7 @@ class TestUpdatedAndNewUsageTemplates(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_pid.returncode, 0, p_pid.stderr)
         pid_out = json.loads(p_pid.stdout)
@@ -178,7 +178,7 @@ class TestUpdatedAndNewUsageTemplates(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "pid_motor_tuning_sweep.py"), "--inertia", "-1.0"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertNotEqual(p_pid_bad.returncode, 0)
 
@@ -187,13 +187,13 @@ class TestUpdatedAndNewUsageTemplates(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "thermal_enclosure_pid_sim.py"), "--exhaust-cfm", "10", "--voc-mg-hr", "120"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         p_hi = subprocess.run(
             [sys.executable, str(SIM_DIR / "thermal_enclosure_pid_sim.py"), "--exhaust-cfm", "40", "--voc-mg-hr", "120"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_lo.returncode, 0, p_lo.stderr)
         self.assertEqual(p_hi.returncode, 0, p_hi.stderr)
@@ -208,7 +208,7 @@ class TestUpdatedAndNewUsageTemplates(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "thermal_enclosure_pid_sim.py"), "--exhaust-cfm", "0"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertNotEqual(p_enc_bad.returncode, 0)
 

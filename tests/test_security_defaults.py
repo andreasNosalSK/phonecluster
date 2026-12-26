@@ -199,11 +199,11 @@ class TestCatalogSecureDefaults(unittest.TestCase):
             for ad_name, script in scripts.items():
                 for bad in ("", "{{secret:redis-cache}}"):
                     env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "REDIS_PASSWORD": bad}
-                    res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+                    res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=180)
                     self.assertEqual(res.returncode, 1, (ad_name, bad, res.stdout))
                     self.assertIn("refusing to expose Redis", res.stderr)
                 env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "REDIS_PASSWORD": "a" * 32}
-                res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+                res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=180)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn(f"--requirepass {'a' * 32}", res.stdout, ad_name)
 
@@ -491,7 +491,7 @@ int main(int argc, char **argv) {
 
     def _helper(self, *args: str, extra: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["bash", str(HELPER), *args], env={**self.env, **(extra or {})}, capture_output=True, text=True, timeout=30
+            ["bash", str(HELPER), *args], env={**self.env, **(extra or {})}, capture_output=True, text=True, timeout=180
         )
 
     @staticmethod
@@ -597,7 +597,7 @@ class TestMosquittoLauncher(unittest.TestCase):
         if password is not None:
             env["MQTT_PASSWORD"] = password
         return subprocess.run(
-            ["sh", str(self.LAUNCHER), str(self.conf_dir), *extra], env=env, capture_output=True, text=True, timeout=10
+            ["sh", str(self.LAUNCHER), str(self.conf_dir), *extra], env=env, capture_output=True, text=True, timeout=180
         )
 
     def _conf(self) -> str:

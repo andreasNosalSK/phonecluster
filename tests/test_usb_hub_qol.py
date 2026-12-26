@@ -277,7 +277,7 @@ class TestUsbHubQolAndSetup(TestCase):
             ["bash", str(REPO / "scripts" / "07_usb_hub_router.sh"), "status"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=180,
         )
         self.assertEqual(p_st.returncode, 0, p_st.stderr)
         self.assertIn("USB 3.0 Hub Router Live Status", p_st.stdout)

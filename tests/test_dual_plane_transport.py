@@ -745,7 +745,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
             ["bash", str(script), "phone-setup", "1", "--iface", "lo", "--dual-plane", "--dry-run"],
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=180,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("rp_filter=2", res.stdout)

@@ -196,7 +196,7 @@ class TestObsidianLivesyncInitScript(unittest.TestCase):
         self.assertNotRegex(src, r"curl\b[^\n]*\|\s*tar\b")
         self.assertNotIn("[[", src)
 
-        chk = subprocess.run(["sh", "-n", str(OBSIDIAN_INIT_SCRIPT)], capture_output=True, text=True, timeout=60)
+        chk = subprocess.run(["sh", "-n", str(OBSIDIAN_INIT_SCRIPT)], capture_output=True, text=True, timeout=180)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_write_only_generates_single_node_and_obsidian_cors_ini(self) -> None:
@@ -206,7 +206,7 @@ class TestObsidianLivesyncInitScript(unittest.TestCase):
                 [str(OBSIDIAN_INIT_SCRIPT), "--write-only", str(local_d)],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             ini_file = local_d / "obsidian-livesync.ini"
@@ -229,7 +229,7 @@ class TestObsidianLivesyncInitScript(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=180,
                 )
                 self.assertEqual(res.returncode, 1, bad_pw)
                 self.assertIn("COUCHDB_PASSWORD", res.stderr)

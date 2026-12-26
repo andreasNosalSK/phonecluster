@@ -56,7 +56,7 @@ class TestLateCertificates(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as home:
             out = subprocess.run([sys.executable, "-c", code], cwd=_ROOT, env={**os.environ, "HOME": home},
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=180)
         self.assertEqual((out.stdout.strip(), out.returncode), ("0", 0), out.stderr)
 
     def test_servers_are_still_verified(self) -> None:

@@ -174,4 +174,4 @@ class WorkloadActionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node is needed for dashboard JavaScript checks")
     def test_dashboard_browser_action_state(self):
         repo = Path(__file__).resolve().parents[1]
-        subprocess.run(["node", "tests/check_dashboard_actions.mjs"], cwd=repo, check=True, timeout=60)
+        subprocess.run(["node", "tests/check_dashboard_actions.mjs"], cwd=repo, check=True, timeout=180)

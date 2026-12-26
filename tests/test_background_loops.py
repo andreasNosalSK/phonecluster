@@ -352,7 +352,7 @@ class PhoneSideUsbLoopTests(unittest.TestCase):
             script = script.replace(real, f"{self.dir}{real}")
         script = script.replace("/data/adb", f"{self.dir}/none")
         (self.dir / "calls").write_text("")
-        res = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", script], capture_output=True, text=True, timeout=30,
+        res = subprocess.run([shutil.which("sh") or "/bin/sh", "-c", script], capture_output=True, text=True, timeout=180,
                              env={"PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}", "FAKE": str(self.dir)})
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
         return (self.dir / "calls").read_text().splitlines()

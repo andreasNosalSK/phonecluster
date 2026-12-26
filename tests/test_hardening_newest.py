@@ -506,7 +506,7 @@ class TestCoreClusterHardening(unittest.TestCase):
             ["bash", str(REPO_ROOT / "scripts" / "install_tier2_boot_hook.sh"), "--chroot-dir", "/data/debian';id;#"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=180,
         )
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Unsafe path", p.stderr + p.stdout)

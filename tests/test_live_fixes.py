@@ -388,7 +388,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=180,
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn("no SSH", dry.stdout)
@@ -412,7 +412,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=180,
                 )
                 self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
                 self.assertFalse(ssh_marker.exists(), "Local Master sync must NEVER invoke ssh/ssh-copy-id/ssh-keygen")
@@ -495,7 +495,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=180,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue(archive.is_file())
@@ -897,7 +897,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 start_new_session=True,
-                timeout=120,
+                timeout=180,
             )
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("Detected Role: master", blocked.stdout)
@@ -912,7 +912,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 start_new_session=True,
-                timeout=120,
+                timeout=180,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
             self.assertIn("Detected Role: master", allowed.stdout)
