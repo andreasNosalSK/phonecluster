@@ -570,6 +570,17 @@ class FailoverTests(ClusterFixture):
         self.poll(5)
         self.assertEqual(sum(1 for c in self.cluster.calls if c[2] == "/services/deploy-if-absent"), 1)  # acts once
 
+    def test_you_are_told_which_passwords_a_moved_app_lost(self):
+        self.place("web", "w1")
+        with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
+            records["web"]["private_env"] = ["ADMIN_PASSWORD"]
+        self.poll(1)
+        self.go_down("w1")
+        self.assertEqual(self.record("web")["node_id"], "w2")
+        alert = next(a for a in self.alerts.sent if a["key"] == "failover:web:moved")
+        self.assertIn("without the values you gave for ADMIN_PASSWORD", alert["message"])
+        self.assertIn("pc apps deploy web --env ADMIN_PASSWORD=...", alert["message"])
+
     def test_stateful_app_is_not_moved_and_gets_a_restore_offer(self):
         self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes()})
         self.backups.run_backup("db")

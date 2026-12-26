@@ -398,6 +398,15 @@ class FailoverManager:
         except Exception as exc:
             LOG.warning("Failover alert dispatch failed: %s", exc)
 
+    @staticmethod
+    def _lost_settings(app: str, rec: dict[str, Any]) -> str:
+        """Passwords given with --env are never stored on the Master, so the new copy runs without them."""
+        names = [str(n) for n in rec.get("private_env") or []]
+        if not names:
+            return ""
+        return (f" It runs without the values you gave for {', '.join(names)}: only the old phone knew them. Give them again: "
+                f"pc apps deploy {app} " + " ".join(f"--env {n}=..." for n in names))
+
     def _new_event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
         return {"at": int(self._now()), "kind": kind, "message": message, **{k: v for k, v in fields.items() if v is not None}}
 
@@ -869,7 +878,7 @@ class FailoverManager:
             self._release_move(app, from_node)
         if res.get("ok"):
             msg = (f"'{app}' was moved from {from_node} (offline) to {res['node_id']}. "
-                   f"The old copy will be removed from {from_node} when it returns.")
+                   f"The old copy will be removed from {from_node} when it returns.{self._lost_settings(app, rec)}")
             self._event("moved", msg, app=app, node_id=from_node, to_node=res["node_id"])
             self._alert(f"failover:{app}:moved", f"'{app}' moved to {res['node_id']}", msg, severity="warning", node_id=from_node)
         else:
@@ -1279,6 +1288,7 @@ class FailoverManager:
                        f"The old copy on {src} keeps its data and will be stopped when {src} returns.")
             else:
                 msg = f"'{clean}' was redeployed on {dest.id} (it keeps no data). The old copy on {src} will be removed when it returns."
+            msg += self._lost_settings(clean, rec)
             self._event("restored", msg, app=clean, node_id=src, to_node=dest.id)
             self._alert(f"failover:{clean}:restored", f"'{clean}' restored on {dest.id}", msg, severity="warning", node_id=src)
         else:

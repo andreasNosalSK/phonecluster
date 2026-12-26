@@ -4640,7 +4640,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
 
     if action == "move":
         ingress_mgr = IngressManager(ctrl)
+        given = _parse_kv_env_list(args.env)
         try:
+            rec = ctrl.apps.load_apps_state(config_path=cfg_path).get(args.name) or {}
+            lost = [] if args.finish or args.cancel else [n for n in rec.get("private_env") or [] if n not in given]
+            if lost:
+                print(f"Note: only {rec.get('node_id')} knows the values you gave for {', '.join(lost)}. The new copy runs without them "
+                      f"until you give them again with --env.", file=sys.stderr)
             res = ctrl.apps.move_app(
                 args.name,
                 from_node=str(getattr(args, "from_node", "") or "") or None,
@@ -4651,7 +4657,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 prepare=args.prepare,
                 finish=args.finish,
                 cancel=args.cancel,
-                env_overrides=_parse_kv_env_list(args.env),
+                env_overrides=given,
                 config_path=cfg_path,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
@@ -7632,6 +7638,7 @@ def _cmd_cron(args: argparse.Namespace) -> int:
 
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
+    from .tls_ca import resolve_ca_dir
 
     action = getattr(args, "master_action", None) or "standby"
     if action == "promote":
@@ -7641,7 +7648,8 @@ def _cmd_master(args: argparse.Namespace) -> int:
             Path(args.bundle),
             Path(args.target_config_dir),
             key_bytes=key_bytes,
-            ca_dir=(Path(args.ca_dir) if getattr(args, "ca_dir", "") else None),
+            ca_dir=resolve_ca_dir(getattr(args, "ca_dir", "") or None),
+            state_dir=Path.home() / ".phonecluster",  # where `pc secrets` looks for the vault
             switch_to_wifi=switch_wifi,
             standby_ip=str(getattr(args, "standby_ip", "") or ""),
         )
@@ -7664,7 +7672,8 @@ def _cmd_master(args: argparse.Namespace) -> int:
     if sb_action == "sync":
         kp = Path(getattr(args, "key_file", "") or sb_cfg.keyfile_path)
         key_bytes = load_standby_key(kp)
-        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
+        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes,
+                              ca_dir=resolve_ca_dir(None), state_dir=Path.home() / ".phonecluster")
         print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Standby sync: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
         return 0 if res.get("ok") else 1
     st = standby_status(sb_cfg)
