@@ -11766,9 +11766,23 @@ function renderUpgradeDialog() {
     b.type = 'button';
     b.dataset.key = key;
     b.onclick = fn;
+    b.disabled = cls.includes('danger') && !dlg.armed;
     buttons.appendChild(b);
   };
-  const setStep = step => { dlg.step = step; renderUpgradeDialog(); document.querySelector('#upgrade-body button')?.focus(); };
+  // What the question on screen is about. A refresh may bring another answer while it is open.
+  const asked = JSON.stringify([row.node_id, row.running_version, row.target_version, (row.rollback || {}).version]);
+  const setStep = step => {
+    Object.assign(dlg, { step, asked, armed: false });
+    renderUpgradeDialog();
+    document.querySelector('#upgrade-body button')?.focus();
+    // The second half of a double click must not answer the question that the first half brought up.
+    if (step) setTimeout(() => { if (_upgDialog === dlg) { dlg.armed = true; renderUpgradeDialog(); } }, 500);
+  };
+  if (dlg.step && dlg.asked !== asked) {
+    Object.assign(dlg, { step: '', plan: null });
+    showToast('The versions of ' + dlg.app + ' changed meanwhile. Please look again.', 'warn');
+    setTimeout(loadUpgradePlan, 0);
+  }
   const job = _upgJob(dlg.app);
   const busy = Boolean((job && job.state === 'running') || row.upgrade_running);
   document.getElementById('upgrade-title').textContent = 'Version of ' + dlg.app;

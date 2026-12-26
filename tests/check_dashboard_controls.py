@@ -689,6 +689,33 @@ class DashboardControls(unittest.TestCase):
         expect(modal).to_contain_text("a power cut is in progress")
         self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "allow_major": True}))
 
+    def test_a_double_click_does_not_answer_the_question_it_brings_up(self):
+        self.page.set_viewport_size({"width": 360, "height": 500})
+        modal = self.open_apps_with_upgrades(rollback={"version": "16.1", "warnings": []}, running_version="16.2", target_version="16.3")
+        self.page.clock.install()
+        self.page.evaluate("() => { openUpgradeDialog('db'); }")
+        expect(modal).to_contain_text("Download 16.2")
+        modal.get_by_role("button", name="Go back to 16.1").dblclick()
+        expect(modal).to_contain_text("Stop 16.2 and start 16.1")
+        self.assertNotIn("/api/apps/rollback", [path for path, _ in self.calls])
+        self.page.clock.run_for(600)
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        self.assertIn(("/api/apps/rollback", {"app": "db"}), self.calls)
+
+    def test_a_question_about_versions_goes_away_when_they_change(self):
+        modal = self.open_apps_with_upgrades(rollback={"version": "16.1", "warnings": []}, running_version="16.2", target_version="16.3")
+        self.page.evaluate("() => { openUpgradeDialog('db'); }")
+        row = self.get_json["/api/apps/upgrades"]["apps"][0]
+        for change in ({"rollback": {"version": "15.0", "warnings": []}}, {"rollback": None}):
+            modal.get_by_role("button", name="Go back to").click()
+            expect(modal).to_contain_text("with the settings it had before")
+            row.update(change)
+            self.page.evaluate("loadAppUpgrades()")
+            expect(modal).not_to_contain_text("with the settings it had before")
+            expect(modal).not_to_contain_text("undefined")
+            expect(self.page.locator("#toast-msg")).to_contain_text("changed meanwhile")
+        self.assertNotIn("/api/apps/rollback", [path for path, _ in self.calls])
+
     def test_lock_clears_the_version_dialog_and_a_late_answer(self):
         modal = self.open_apps_with_upgrades()
         self.hold_paths.add("/api/apps/upgrade")
