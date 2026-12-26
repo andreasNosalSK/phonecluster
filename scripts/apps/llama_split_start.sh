@@ -125,13 +125,15 @@ part_ready() { # asks the RPC server itself: PhoneCluster's port guard accepts c
   timeout 20 "$BIN/llama-server" --rpc "$1" --list-devices 2>&1 | grep -q "RPC.*MiB"
 }
 
-wait_for_parts() {
+wait_for_parts() {  # each question starts the whole server program, so a phone that stays away is asked less often
   for part in $(echo "$RPC_SERVERS" | tr ',' ' '); do
     told=
+    pause=$CHECK_SEC
     until part_ready "$part"; do
       [ -n "$told" ] || say "waiting for the part on $part"
       told=1
-      sleep "$CHECK_SEC" & wait $! || true
+      sleep "$pause" & wait $! || true
+      [ "$pause" -ge $((CHECK_SEC * 6)) ] || pause=$((pause + CHECK_SEC))
     done
   done
 }
