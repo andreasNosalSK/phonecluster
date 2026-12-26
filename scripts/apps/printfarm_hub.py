@@ -25,7 +25,9 @@ from __future__ import annotations
 import base64
 import collections
 import csv
+import errno
 import ftplib
+import functools
 import glob
 import gzip
 import hashlib
@@ -38,6 +40,7 @@ import math
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -445,6 +448,7 @@ def is_url_safe(
     return is_host_safe(parsed.hostname, eff_port, allow_public=allow_public, allow_loopback=allow_loopback)
 
 
+@functools.lru_cache(maxsize=1024)
 def _is_sensitive_key(key: str) -> bool:
     lk = key.strip().lower().replace("-", "_")
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
@@ -4980,6 +4984,7 @@ class PrintFarmHub:
         mqtt_port: int = 1883,
         mqtt_username: str = "",
         mqtt_password: str = "",
+        ha_mqtt_discovery: bool = True,
         services_env: str | None = None,
         http_client_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
         http_bytes_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, bytes, str]] | None = None,
@@ -5060,6 +5065,11 @@ class PrintFarmHub:
         self._starting_printers: set[str] = set()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
+        self._poll_wake = threading.Event()
+        self._polled_at: dict[str, float] = {}
+        self._poll_soon: dict[str, float] = {}
+        self._quiet_since: dict[str, tuple[str, float]] = {}
+        self._watched_until = 0.0
 
         self.prints: dict[str, dict[str, Any]] = {}  # the print each printer works on, by printer
         self.printer_state: dict[str, dict[str, Any]] = {}  # bed and counters, by printer
@@ -5075,6 +5085,8 @@ class PrintFarmHub:
         self._spool_wait_sec = 60.0
 
         self._load_state()
+        self._outbox = _AlertOutbox(self)
+        self._mqtt = _MqttLink(self, discovery=ha_mqtt_discovery)
         self._load_prints()
         if self.data_dir is not None:
             for path in (self.data_dir / "uploads" / "_incoming").glob("*"):  # from before a power cut
@@ -5557,52 +5569,15 @@ class PrintFarmHub:
         *,
         webhook_url: str = "",
     ) -> dict[str, Any]:
+        """List an alert and hand it to the threads that deliver it: the printers' polls do not wait for that."""
         rec = {
             "ts": int(time.time()),
             "kind": kind,
             "message": redact_url(message),
             **redact_secrets(extra or {}),
         }
-        with self._lock:
-            self.alerts.appendleft(rec)
-
-        target_hook = webhook_url or self.alert_webhook_url
-        if target_hook:
-            self._http_call(
-                target_hook,
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                body=json.dumps(rec).encode("utf-8"),
-                timeout=4.0,
-            )
-
-        if self.mqtt_host:
-            ok_mh, _err_mh = is_host_safe(
-                self.mqtt_host,
-                self.mqtt_port,
-                allow_public=self.allow_public_urls,
-                allow_loopback=True,
-            )
-            if ok_mh:
-                # Not through mosquitto_pub: its command line would show the password to every process.
-                try:
-                    sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
-                    try:
-                        sock.sendall(
-                            mqtt_encode_connect(
-                                f"pc-hub-pub-{secrets.token_hex(3)}",
-                                username=self.mqtt_username,
-                                password=self.mqtt_password,
-                                keepalive=15,
-                            )
-                        )
-                        sock.recv(16)
-                        sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
-                        sock.sendall(mqtt_encode_disconnect())
-                    finally:
-                        sock.close()
-                except OSError:
-                    pass
+        if self._outbox.add(rec, webhook_url or self.alert_webhook_url):
+            self._mqtt.alert(rec)
         return rec
 
     # ------------------------------------------------------------------
@@ -5921,6 +5896,7 @@ class PrintFarmHub:
                 self._printer_state_locked(pid)["bed_clear"] = not record["auto_next"] or pid in self.prints
                 self._save_tracking_locked()
             view = self._redact_printer_view(record)
+        self._poll_wake.set()  # ask a new printer at once
 
         if existing and existing.get("driver") != driver:
             self._forget_connections(pid)
@@ -7836,6 +7812,8 @@ class PrintFarmHub:
 
     def start_background_threads(self) -> None:
         self._stop.clear()
+        self._outbox.start()
+        self._mqtt.start()
         if self._poll_thread is None or not self._poll_thread.is_alive():
             self._poll_thread = threading.Thread(target=self._poll_loop, name="printfarm-hub-poll", daemon=True)
             self._poll_thread.start()
@@ -7845,6 +7823,15 @@ class PrintFarmHub:
 
     def stop_background_threads(self) -> None:
         self._stop.set()
+        self._poll_wake.set()
+        self._outbox.stop()
+        self._mqtt.stop()
+
+    def _poll_and_tell(self, printer_id: str) -> None:
+        try:
+            self.poll_printer(printer_id)
+        finally:
+            self._mqtt.look_at(printer_id)
 
     def _in_background(
         self, printer_ids: list[str], busy: set[str], slots: threading.BoundedSemaphore, check: Callable[[str], Any]
@@ -7875,13 +7862,71 @@ class PrintFarmHub:
                 with self._lock:
                     busy.discard(pid)
 
+    def page_in_use(self) -> None:
+        """Somebody looks at the printers now: ask all of them at the usual pace, and at once those that rested."""
+        rested = time.monotonic() >= self._watched_until
+        self._watched_until = time.monotonic() + PAGE_IN_USE_SEC
+        if rested:
+            self._poll_wake.set()
+
+    def poll_soon(self, printer_id: str = "") -> None:
+        """Something was changed or commanded: look at that printer (or all) after it had a moment to react."""
+        with self._lock:
+            for pid in [printer_id] if printer_id else list(self.printers):
+                self._poll_soon[pid] = time.monotonic() + POLL_AFTER_COMMAND_SEC
+                self._quiet_since.pop(pid, None)
+        self._poll_wake.set()
+
+    def _poll_pace(self, pid: str, now: float) -> float:
+        """How long to wait between two polls of a printer. One whose print is still open never rests."""
+        printer = self.printers[pid]
+        state = str((printer.get("telemetry") or {}).get("state") or printer.get("state") or "").lower()
+        if state not in _RESTING_STATES or pid in self.prints:
+            self._quiet_since.pop(pid, None)
+            return self.poll_interval_sec
+        known, since = self._quiet_since.get(pid, ("", now))
+        if known != state:
+            self._quiet_since[pid] = (state, now)
+            since = now
+        if now < self._watched_until or now - since < POLL_REST_AFTER_SEC:
+            return self.poll_interval_sec
+        away = state == "offline" and now - since >= POLL_AWAY_AFTER_SEC
+        return max(self.poll_interval_sec, POLL_AWAY_SEC if away else POLL_REST_SEC)
+
+    def _due_polls(self) -> tuple[list[str], float]:
+        """The printers to ask now, and how long nothing else is due."""
+        now = time.monotonic()
+        wait = 60.0
+        due: list[str] = []
+        together = self.poll_interval_sec / 4  # those nearly due are asked in the same round: one wakeup, not many
+        with self._lock:
+            for known in (self._polled_at, self._poll_soon, self._quiet_since):
+                for pid in [x for x in known if x not in self.printers]:
+                    del known[pid]
+            for pid in self.printers:
+                pace = self._poll_pace(pid, now)
+                left = self._polled_at[pid] + pace - now if pid in self._polled_at else 0.0
+                soon = self._poll_soon.get(pid)
+                if left <= together or (soon is not None and soon <= now):
+                    due.append(pid)
+                    self._polled_at[pid] = now
+                    if soon is not None and soon <= now:
+                        del self._poll_soon[pid]
+                    left = pace
+                if pid in self._poll_soon:
+                    left = min(left, self._poll_soon[pid] - now)
+                wait = min(wait, left)
+        return due, max(0.01, wait)
+
     def _poll_loop(self) -> None:
         busy: set[str] = set()
-        while not self._stop.is_set():
-            with self._lock:
-                pids = list(self.printers.keys())
-            self._in_background(pids, busy, self._poll_slots, self.poll_printer)
-            self._stop.wait(self.poll_interval_sec)
+        while True:
+            self._poll_wake.clear()
+            if self._stop.is_set():
+                return
+            due, wait = self._due_polls()
+            self._in_background(due, busy, self._poll_slots, self._poll_and_tell)
+            self._poll_wake.wait(wait)
 
     def _scheduled_ai_check(self, printer_id: str) -> None:
         check = self._print_check(printer_id)
@@ -7932,9 +7977,11 @@ class PrintFarmHub:
     # Hub Status View (All Secrets Strictly Redacted)
     # ------------------------------------------------------------------
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, brief: bool = False) -> dict[str, Any]:
+        """Everything about the hub. `brief` is for the page, which asks again and again: a job without what only its
+        own answer needs (`/api/queue` has it), and no `/api/ai/history`. Older alerts are at `/api/alerts`."""
         with self._lock:
-            return {
+            full = {
                 "service": "printfarm-hub",
                 "preset_count": len(PRINTER_PRESETS),
                 "drivers": sorted(DRIVER_CLASSES.keys()),
@@ -7944,7 +7991,7 @@ class PrintFarmHub:
                 "pause_triggered_count": self.pause_triggered_count,
                 "fleet": dict(self._last_fleet_summary),
                 "printers": [self._redact_printer_view(self.printers[k]) for k in sorted(self.printers.keys())],
-                "queue": self.list_queue(),
+                "queue": [_brief_job(x) for x in self.list_queue()] if brief else self.list_queue(),
                 "ai_workers": [redact_secrets(self.ai_workers[k]) for k in sorted(self.ai_workers.keys())],
                 "integrations": {
                     "air_quality_hub": redact_url(self.air_quality_hub_url) if self.air_quality_hub_url else "",
@@ -7952,15 +7999,637 @@ class PrintFarmHub:
                     "go2rtc": redact_url(self.go2rtc_url) if self.go2rtc_url else "",
                     "ai_supervisor": redact_url(self.ai_supervisor_url) if self.ai_supervisor_url else "",
                     "mqtt_configured": bool(self.mqtt_host),
+                    "mqtt_connected": self._mqtt.connected,
+                    "mqtt_error": self._mqtt.error,
                     "alert_webhook_configured": bool(self.alert_webhook_url),
+                    "alert_channel": _alert_channel(self.alert_webhook_url) if self.alert_webhook_url else "",
+                    "alerts_waiting": self._outbox.waiting(),
+                    "alert_error": self._outbox.last_error,
                 },
                 "material_grams": dict(self.material_grams),
                 "last_hub_push_result": self._last_hub_push_result,
                 "last_batch_alert": self._last_batch_alert,
                 "last_ai_briefing": self._last_ai_briefing,
                 "alerts": list(self.alerts)[:30],
-                "ai_history": list(self.ai_history)[:30],
+                "alerts_total": len(self.alerts),
             }
+            if not brief:
+                full["ai_history"] = list(self.ai_history)[:30]
+            return full
+
+
+# Idle, finished and unreachable printers are asked less often while nobody looks at the page.
+_RESTING_STATES = frozenset({"idle", "complete", "failed", "offline"})
+POLL_REST_AFTER_SEC = 300.0
+POLL_REST_SEC = 30.0  # below the 60 seconds after which a Bambu printer closes a silent connection
+POLL_AWAY_AFTER_SEC = 1800.0
+POLL_AWAY_SEC = 60.0
+POLL_AFTER_COMMAND_SEC = 1.5
+PAGE_IN_USE_SEC = 20.0
+_JOB_DETAILS = frozenset({"archived_path", "driver_result", "sha256"})
+_NOISE_KEYS = frozenset({"updated_at", "last_check_ts", "latency_ms", "last_latency_ms", "last_seen", "requests", "filament_used_mm"})
+
+
+def _brief_job(job: dict[str, Any]) -> dict[str, Any]:
+    """A job of the queue as the page lists it. Why it failed is `detail`."""
+    out = dict(job)
+    for key in _JOB_DETAILS:
+        out.pop(key, None)
+    meta = job.get("metadata")
+    if isinstance(meta, dict):
+        out["metadata"] = {k: v[:60] if isinstance(v, str) else v for k, v in meta.items() if v not in (None, "") and not isinstance(v, (dict, list))}
+    result = job.get("driver_result")
+    if isinstance(result, dict) and not result.get("ok") and result.get("detail"):
+        out["detail"] = str(result["detail"])[:160]
+    return out
+
+
+def _without_noise(obj: Any) -> Any:
+    """The status as far as a person sees a difference: no "last asked at", whole degrees and minutes.
+
+    Two answers that are the same here count as the same (their ETag), so the browser keeps the one it has.
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for key, val in obj.items():
+            if key in _NOISE_KEYS:
+                continue
+            if type(val) is float and key.endswith("temp"):
+                val = round(val)
+            elif type(val) in (int, float) and key.endswith("_sec"):
+                val = val // 60
+            elif type(val) in (dict, list):
+                val = _without_noise(val)
+            out[key] = val
+        return out
+    if isinstance(obj, list):
+        return [_without_noise(x) for x in obj]
+    return obj
+
+
+def _status_answer(status: dict[str, Any]) -> tuple[bytes, bytes]:
+    """The status as JSON, and what its ETag is made from. The long queue is turned into JSON only once for both.
+
+    Once a minute the ETag changes anyway, so that no time shown in the page gets older than that.
+    """
+    noisy = {key: status[key] for key in ("printers", "ai_workers")}
+    rest = json.dumps({k: v for k, v in status.items() if k not in noisy}).encode("utf-8")
+    tag = b"%d %s %s" % (time.time() // 60, json.dumps(_without_noise(noisy)).encode("utf-8"), rest)
+    return b"%s, %s" % (json.dumps(noisy)[:-1].encode("utf-8"), rest[1:]), tag
+
+
+# ---------------------------------------------------------------------------
+# Delivery of Alerts: ntfy, Gotify or a Generic JSON Webhook
+# ---------------------------------------------------------------------------
+
+MAX_UNSENT_ALERTS = 50
+ALERTS_KEPT = 100  # in server_state.json, for after a restart
+ALERT_RETRY_SEC = (5.0, 15.0, 60.0, 300.0, 900.0)  # after the first, second... failure; then every 15 minutes
+ALERT_GIVE_UP_SEC = 12 * 3600
+ALERT_SAVE_EVERY_SEC = 30.0  # at most one write in this time, to spare the phone's storage
+ALERT_REPEAT_SEC = 600.0  # the same alert again within this time is counted, not sent
+_ALERT_ONCE_SEC = {"print_finished": 60.0, "print_cancelled": 60.0, "print_failure_pause": 60.0}  # each of these is news
+# The text of this one has a new score each time.
+_ALERTS_ABOUT_A_PRINTER = frozenset({"print_failure_alert"})
+# kind: (title, ntfy priority 1-5, ntfy tags; the first becomes a picture)
+_ALERT_LOOKS = {
+    "print_finished": ("Print finished", 3, "tada"),
+    "print_failed": ("Print failed", 5, "rotating_light"),
+    "print_cancelled": ("Print cancelled", 3, "stop_button"),
+    "print_failure_alert": ("Print may be failing", 5, "rotating_light"),
+    "print_failure_pause": ("Print paused: it may be failing", 5, "rotating_light"),
+    "printer_offline_while_printing": ("Printer not reachable while printing", 4, "warning"),
+    "service_due": ("Printer needs service", 3, "wrench"),
+    "batch_complete": ("All prints are done", 3, "checkered_flag"),
+}
+
+
+def _alert_channel(url: str) -> str:
+    """What answers at the address of ALERT_WEBHOOK_URL: "ntfy", "gotify", or "webhook" for anything else."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port, path = (parts.hostname or "").lower(), parts.port, parts.path.rstrip("/")
+    except ValueError:
+        return "webhook"
+    if path.endswith("/message") and ("gotify" in host or port == 8070 or "token=" in parts.query):
+        return "gotify"
+    if ("ntfy" in host or port == 8094) and re.fullmatch(r"/[-_A-Za-z0-9]{1,64}", path):  # 8094: apps/ntfy-alerts.json
+        return "ntfy"
+    return "webhook"
+
+
+def _header_text(text: str) -> str:
+    """Text for an HTTP header, which only holds ASCII. ntfy decodes this form (RFC 2047) again."""
+    line = " ".join(text.split())
+    return line if line.isascii() else f"=?UTF-8?B?{base64.b64encode(line.encode('utf-8')).decode('ascii')}?="
+
+
+def _alert_request(url: str, rec: dict[str, Any], printer_name: str = "", *, now: float | None = None) -> tuple[dict[str, str], bytes]:
+    """The headers and the body that tell the receiver at `url` about an alert."""
+    channel = _alert_channel(url)
+    if channel == "webhook":
+        return {"Content-Type": "application/json"}, json.dumps(rec).encode("utf-8")
+    kind = str(rec.get("kind") or "alert")
+    title, priority, tag = _ALERT_LOOKS.get(kind, (kind.replace("_", " ").capitalize(), 3, "printer"))
+    if kind == "print_failed" and rec.get("result") == "unknown":
+        title, priority, tag = "Print ended, please check it", 4, "question"
+    elif kind == "batch_complete" and rec.get("safe_to_enter") is None:
+        priority = 2  # without news about the air it only repeats "print finished": no sound
+    if printer_name:
+        title = f"{title}: {printer_name}"
+    text = str(rec.get("message") or title)[:1500]
+    ts = float(rec.get("ts") or 0)
+    if (time.time() if now is None else now) - ts > 120:
+        text += f"\n(From {time.strftime('%H:%M', time.localtime(ts))}. It could not be sent then.)"
+    if channel == "gotify":
+        answer = {"title": title, "message": text, "priority": {2: 2, 3: 5, 4: 7, 5: 9}[priority]}
+        return {"Content-Type": "application/json"}, json.dumps(answer).encode("utf-8")
+    return {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Title": _header_text(title[:120]),
+        "Priority": str(priority),
+        "Tags": f"{tag},printfarm",
+    }, text.encode("utf-8")
+
+
+class _AlertOutbox:
+    """Delivers alerts in a thread of its own, and tries again when that fails.
+
+    The thread is there only while something waits to be sent or written. Everything is guarded by the hub's
+    lock, since `add` may be called by somebody who holds it.
+    """
+
+    def __init__(self, hub: PrintFarmHub) -> None:
+        self._hub = hub
+        self._news = threading.Condition(hub._lock)
+        self._thread: threading.Thread | None = None
+        self._unsent: list[dict[str, Any]] = []
+        self._recent: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
+        self._failures = 0
+        self._next_try = 0.0
+        self._save_at: float | None = None
+        self._saved_at = -ALERT_SAVE_EVERY_SEC
+        self._writing = threading.Lock()
+        self.last_error = ""
+        self.ha_printers: frozenset[str] = frozenset()  # those that the MQTT broker has entities of
+        self._load()
+
+    def keep_ha_printers(self, printer_ids: frozenset[str]) -> None:
+        with self._news:
+            if printer_ids != self.ha_printers:
+                self.ha_printers = printer_ids
+                self._save_soon_locked()
+                self._start_locked()
+
+    def waiting(self) -> int:
+        return len(self._unsent)
+
+    def add(self, rec: dict[str, Any], url: str) -> bool:
+        """List an alert and send it. False: the same one was sent a moment ago."""
+        kind = str(rec.get("kind"))
+        about = str(rec.get("printer_id") or "")
+        if rec.get("print_id"):  # of one print: the message has the progress in it, which changes when the Wi-Fi comes and goes
+            key: tuple[str, ...] = (kind, about, str(rec["print_id"]))
+        elif about and kind in _ALERTS_ABOUT_A_PRINTER:
+            key = (kind, about)
+        else:
+            key = (kind, about, str(rec.get("message")))
+        now = time.monotonic()
+        with self._news:
+            self._recent = {k: v for k, v in self._recent.items() if now - v[0] < _ALERT_ONCE_SEC.get(k[0], ALERT_REPEAT_SEC)}
+            earlier = self._recent.get(key)
+            if earlier is not None:
+                told_at, old = earlier
+                rec["count"] = int(old.get("count", 1)) + 1
+                rec["first_ts"] = old.get("first_ts", old["ts"])
+                for place, listed in enumerate(self._hub.alerts):
+                    if listed is old:
+                        del self._hub.alerts[place]
+                        break
+                self._hub.alerts.appendleft(rec)
+                self._recent[key] = (told_at, rec)
+                for item in self._unsent:
+                    if item["rec"] is old:
+                        item["rec"] = rec
+                return False
+            self._recent[key] = (now, rec)
+            self._hub.alerts.appendleft(rec)
+            if url:
+                self._unsent.append({"rec": rec, "url": url, "since": now})
+                del self._unsent[:-MAX_UNSENT_ALERTS]
+            self._save_soon_locked()
+            self._start_locked()
+            return True
+
+    def start(self) -> None:
+        with self._news:
+            self._start_locked()
+
+    def stop(self) -> None:
+        """What is not written yet is written now; what is not sent yet is sent after the next start."""
+        with self._news:
+            self._news.notify_all()
+            unwritten = self._save_at is not None
+        if unwritten:
+            self._save(last=True)
+        with self._writing:  # a write that has begun is finished, and none begins after this
+            pass
+
+    def _save_soon_locked(self) -> None:
+        if self._hub.data_dir is not None and self._save_at is None:
+            self._save_at = max(time.monotonic() + 0.5, self._saved_at + ALERT_SAVE_EVERY_SEC)
+
+    def _start_locked(self) -> None:
+        if self._thread is not None:
+            self._news.notify_all()
+        elif self._unsent or self._save_at is not None:
+            thread = threading.Thread(target=self._run, name="printfarm-hub-alerts", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # the phone has no room for another thread now: the next alert tries again
+                return
+            self._thread = thread
+
+    def _run(self) -> None:
+        while True:
+            item = None
+            with self._news:
+                now = time.monotonic()
+                if self._hub._stop.is_set() or not (self._unsent or self._save_at is not None):
+                    self._thread = None
+                    return
+                if self._unsent and self._next_try <= now:
+                    item = self._unsent[0]
+                elif self._save_at is None or self._save_at > now:
+                    waits = [self._next_try] if self._unsent else []
+                    waits += [self._save_at] if self._save_at is not None else []
+                    self._news.wait(min(waits) - now)
+                    continue
+            if item is None:
+                self._save()
+            else:
+                self._send(item)
+
+    def _send(self, item: dict[str, Any]) -> None:
+        rec = item["rec"]
+        with self._hub._lock:
+            printer = self._hub.printers.get(str(rec.get("printer_id") or "")) or {}
+            name = str(printer.get("name") or rec.get("printer_id") or "")
+        # The clock of a phone may jump when it finds the network: it only counts for alerts from before a restart.
+        age = time.monotonic() - item["since"] if "since" in item else time.time() - rec["ts"]
+        old = age > ALERT_GIVE_UP_SEC
+        ok, code, text = False, 0, "it could not be sent for 12 hours"
+        if not old:
+            try:
+                headers, body = _alert_request(item["url"], rec, name)
+                ok, code, text = self._hub._http_call(item["url"], method="POST", headers=headers, body=body, timeout=8.0)
+            except Exception as exc:  # one odd alert must not end this thread, and with it all later ones
+                code, text = 400, f"{type(exc).__name__}: {exc}"
+        refused = 400 <= code < 500 and code not in {408, 425, 429}  # trying again would not change that
+        with self._news:
+            self.last_error = "" if ok else redact_url(f"HTTP {code}: {text}" if code else text)[:200]
+            if ok or old or refused:
+                self._unsent = [x for x in self._unsent if x is not item]
+                self._failures = 0
+                self._next_try = 0.0
+                self._save_soon_locked()
+            else:
+                self._next_try = time.monotonic() + ALERT_RETRY_SEC[min(self._failures, len(ALERT_RETRY_SEC) - 1)]
+                self._failures += 1
+
+    def _path(self) -> Path | None:
+        return None if self._hub.data_dir is None else self._hub.data_dir / "server_state.json"
+
+    def _save(self, *, last: bool = False) -> None:
+        path = self._path()
+        with self._writing:
+            with self._news:
+                if self._hub._stop.is_set() and not last:
+                    return
+                self._save_at = None
+                self._saved_at = time.monotonic()
+                state = {
+                    "alerts": list(self._hub.alerts)[:ALERTS_KEPT],
+                    "unsent": [x["rec"] for x in self._unsent if x["url"] == self._hub.alert_webhook_url],
+                    "ha_printers": sorted(self.ha_printers),
+                }
+            if path is not None:
+                try:
+                    _atomic_write_json(path, state, mode=0o600)
+                except (OSError, ValueError, TypeError) as exc:
+                    print(f"WARN: {path.name} could not be written: {type(exc).__name__}", flush=True)
+
+    def _load(self) -> None:
+        path = self._path()
+        if path is None or not path.is_file():
+            return
+
+        def usable(alerts: Any) -> list[dict[str, Any]]:
+            return [
+                a for a in (alerts if isinstance(alerts, list) else [])
+                if isinstance(a, dict) and type(a.get("ts")) is int and isinstance(a.get("kind"), str) and isinstance(a.get("message"), str)
+            ]
+
+        def no_number(text: str) -> None:
+            raise ValueError(f"{text} is no number")
+
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"), parse_constant=no_number)
+            if not isinstance(state, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError, RecursionError) as exc:
+            _keep_damaged(path, exc)
+            return
+        self._hub.alerts.extend(usable(state.get("alerts"))[:ALERTS_KEPT])
+        shown = state.get("ha_printers")
+        self.ha_printers = frozenset(x for x in (shown if isinstance(shown, list) else []) if isinstance(x, str) and _PRINTER_ID_RE.fullmatch(x))
+        if self._hub.alert_webhook_url:
+            self._unsent = [
+                {"rec": a, "url": self._hub.alert_webhook_url} for a in usable(state.get("unsent"))[-MAX_UNSENT_ALERTS:]
+            ]
+
+
+# ---------------------------------------------------------------------------
+# MQTT: Alerts, and the Printers as Home Assistant Devices (Read-Only)
+# ---------------------------------------------------------------------------
+
+MQTT_KEEPALIVE_SEC = 45.0
+MQTT_RETRY_SEC = (2.0, 300.0)  # the first and the longest wait before another try to connect
+MQTT_ALERT_MAX_AGE_SEC = 3600.0  # an automation should not act on something that is long over
+_HA_ONLINE_TOPIC = "phonecluster/printfarm/status"
+# (key, name, unit, device class, state class, icon)
+_HA_SENSORS = (
+    ("state", "State", None, None, None, "mdi:printer-3d"),
+    ("progress", "Progress", "%", None, "measurement", "mdi:progress-clock"),
+    ("time_left", "Time Left", "min", "duration", "measurement", "mdi:timer-sand"),
+    ("nozzle_temp", "Nozzle Temperature", "°C", "temperature", "measurement", "mdi:printer-3d-nozzle-heat"),
+    ("bed_temp", "Bed Temperature", "°C", "temperature", "measurement", "mdi:radiator"),
+    ("file", "File", None, None, None, "mdi:file-outline"),
+)
+
+
+def _ha_discovery(printer: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The Home Assistant MQTT Discovery topics and configs of one printer."""
+    pid = printer["id"]
+    node = f"phonecluster_printfarm_{pid}"
+    common = {
+        "state_topic": f"phonecluster/printfarm/{pid}/state",
+        "availability_topic": _HA_ONLINE_TOPIC,
+        "device": {
+            "identifiers": [node],
+            "name": str(printer.get("name") or pid),
+            "manufacturer": str(printer.get("brand") or "PhoneCluster"),
+            "model": str(printer.get("model") or "3D printer"),
+        },
+    }
+    configs: list[tuple[str, dict[str, Any]]] = []
+    for key, name, unit, device_class, state_class, icon in _HA_SENSORS:
+        extra = {"unit_of_measurement": unit, "device_class": device_class, "state_class": state_class}
+        configs.append((f"homeassistant/sensor/{node}/{key}/config", {
+            "name": name,
+            "unique_id": f"{node}_{key}",
+            "value_template": f"{{{{ value_json.{key} | default(none) }}}}",
+            "icon": icon,
+            **{k: v for k, v in extra.items() if v is not None},
+            **common,
+        }))
+    configs.append((f"homeassistant/binary_sensor/{node}/online/config", {
+        "name": "Online",
+        "unique_id": f"{node}_online",
+        "value_template": "{{ 'ON' if value_json.online else 'OFF' }}",
+        "device_class": "connectivity",
+        **common,
+    }))
+    return configs
+
+
+def _ha_state(printer: dict[str, Any], before: dict[str, Any], job: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What Home Assistant shows of a printer, so rounded that sensor noise is no change.
+
+    `job` is the print that the hub still follows on it. A printer that is out of reach, or idle during a tool change,
+    goes on "printing" then: somebody's automation may switch the power off when it no longer does.
+    """
+    telem = printer.get("telemetry") if isinstance(printer.get("telemetry"), dict) else {}
+    state = str(telem.get("state") or printer.get("state") or "offline").lower()
+    online = state != "offline" and bool(telem.get("online", True))
+    progress = _safe_float(telem.get("progress_pct"), 0.0) or 0.0
+    if job is not None and state in {"offline", "idle"}:
+        state = "paused" if before.get("state") == "paused" else "printing"
+        progress = max(progress, _safe_float(job.get("progress"), 0.0) or 0.0)
+    busy = state in {"printing", "paused"}
+
+    def degrees(source: str, key: str) -> int | None:
+        now, old = _safe_float(telem.get(source)), before.get(key)
+        if now is None or not online:
+            return None
+        return old if old is not None and abs(now - old) < 0.8 else round(now)
+
+    left = _safe_float(telem.get("remaining_sec", telem.get("time_remaining_sec")))
+    return {
+        "state": state,
+        "online": online,
+        "progress": int(progress) if online or busy else None,
+        "time_left": max(0, math.ceil(left / 60)) if busy and online and left is not None else None,
+        "nozzle_temp": degrees("nozzle_temp", "nozzle_temp"),
+        "bed_temp": degrees("bed_temp", "bed_temp"),
+        "file": str(telem.get("filename") or (job or {}).get("filename") or "")[:180] or None,
+    }
+
+
+class _MqttLink:
+    """The one connection to the MQTT broker. It only sends: nothing that arrives there can command a printer."""
+
+    def __init__(self, hub: PrintFarmHub, *, discovery: bool) -> None:
+        self._hub = hub
+        self._discovery = discovery
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._bell: socket.socket | None = None
+        self._alerts: collections.deque[tuple[float, dict[str, Any]]] = collections.deque(maxlen=MAX_UNSENT_ALERTS)
+        self._sent: dict[str, dict[str, Any]] = {}
+        self._announced: dict[str, str] = {}
+        self._client_id = f"pc-printfarm-hub-{secrets.token_hex(4)}"
+        self.connected = False
+        self.error = ""
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._hub.mqtt_host or self._hub._stop.is_set() or (self._thread is not None and self._thread.is_alive()):
+                return
+            thread = threading.Thread(target=self._run, name="printfarm-hub-mqtt", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # the phone has no room for another thread now: the next alert tries again
+                return
+            self._thread = thread
+
+    def stop(self) -> None:
+        self.wake()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(2.0)  # it says goodbye, so that Home Assistant shows the printers as unavailable
+
+    def alert(self, rec: dict[str, Any]) -> None:
+        if self._hub.mqtt_host:
+            self._alerts.append((time.monotonic(), rec))
+            self.start()
+            self.wake()
+
+    def wake(self) -> None:
+        with self._lock:
+            if self._bell is not None:
+                try:
+                    self._bell.send(b"x")
+                except OSError:  # full: it is about to wake up anyway
+                    pass
+
+    def look_at(self, printer_id: str) -> None:
+        """Wake the thread if Home Assistant should hear about this printer."""
+        if not (self.connected and self._discovery):
+            return
+        with self._hub._lock:
+            printer = self._hub.printers.get(printer_id)
+            before = self._sent.get(printer_id)
+            news = (printer is None) != (before is None) or (printer is not None and _ha_state(printer, before or {}, self._hub.prints.get(printer_id)) != before)
+        if news:
+            self.wake()
+
+    def _run(self) -> None:
+        stop = self._hub._stop
+        ear, bell = socket.socketpair()
+        bell.setblocking(False)
+        ear.setblocking(False)
+        with self._lock:
+            self._bell = bell
+        wait = MQTT_RETRY_SEC[0]
+        try:
+            while not stop.is_set():
+                started = time.monotonic()
+                try:
+                    with self._connect() as sock:
+                        self.connected, self.error = True, ""
+                        self._serve(sock, ear)
+                except Exception as exc:
+                    self.error = scrub_text(str(exc), (self._hub.mqtt_password,))[:200] or type(exc).__name__
+                finally:
+                    self.connected = False
+                if time.monotonic() - started > 60:
+                    wait = MQTT_RETRY_SEC[0]
+                stop.wait(wait)
+                wait = min(wait * 2, MQTT_RETRY_SEC[1])
+        finally:
+            with self._lock:
+                self._bell = None
+            bell.close()
+            ear.close()
+
+    def _connect(self) -> socket.socket:
+        hub = self._hub
+        ok, why = is_host_safe(hub.mqtt_host, hub.mqtt_port, allow_public=hub.allow_public_urls, allow_loopback=True)
+        if not ok:
+            raise OSError(why)
+        # Clean session; the last will, which the broker sends when this connection breaks, is kept there ("retained").
+        flags = 0x02 | 0x04 | 0x20
+        payload = _mqtt_str(self._client_id) + _mqtt_str(_HA_ONLINE_TOPIC) + _mqtt_str("offline")
+        if hub.mqtt_username:
+            flags |= 0x80
+            payload += _mqtt_str(hub.mqtt_username)
+            if hub.mqtt_password:
+                flags |= 0x40
+                payload += _mqtt_str(hub.mqtt_password)
+        body = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack("!H", int(MQTT_KEEPALIVE_SEC * 2)) + payload
+        sock = socket.create_connection((hub.mqtt_host.strip("[]"), hub.mqtt_port), timeout=5.0)
+        try:
+            sock.sendall(b"\x10" + mqtt_encode_remaining_length(len(body)) + body)
+            code = self._answer(sock, "CONNACK").get("return_code")
+            if code != 0:
+                raise OSError(f"the MQTT broker refused the login (code {code})")
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    @staticmethod
+    def _answer(sock: socket.socket, kind: str) -> dict[str, Any]:
+        """Wait for one kind of packet. The broker sends nothing else: there is no subscription."""
+        deadline = time.monotonic() + 10.0
+        buf = b""
+        while True:
+            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            packets, buf = mqtt_decode_packets(buf + chunk)
+            for packet in packets:
+                if packet["type"] == kind:
+                    return packet
+            if len(buf) > 65536 or time.monotonic() > deadline:
+                raise OSError("the MQTT broker sent no usable answer")
+
+    def _serve(self, sock: socket.socket, ear: socket.socket) -> None:
+        self._sent = {}  # a broker that was restarted may have lost everything: tell it all again
+        self._announced = {}
+        online = mqtt_encode_publish(_HA_ONLINE_TOPIC, "online", retain=True)
+        next_ping = 0.0
+        while not self._hub._stop.is_set():
+            if time.monotonic() >= next_ping:
+                # "online" each time: the will of an earlier connection may arrive after this one was made.
+                self._tell(sock, online)
+                next_ping = time.monotonic() + MQTT_KEEPALIVE_SEC
+            else:
+                self._tell(sock)
+            ready, _, _ = select.select([sock, ear], [], [], max(0.0, next_ping - time.monotonic()))
+            if ear in ready:
+                ear.recv(4096)
+            if sock in ready and not sock.recv(4096):
+                raise OSError("the MQTT broker closed the connection")
+        sock.settimeout(1.0)
+        sock.sendall(mqtt_encode_publish(_HA_ONLINE_TOPIC, "offline", retain=True) + mqtt_encode_disconnect())
+
+    def _tell(self, sock: socket.socket, first: bytes = b"") -> None:
+        """Send what is new, together with `first`."""
+        out = bytearray(first)
+        shown = self._hub._outbox.ha_printers
+        with self._hub._lock:
+            printers = {pid: dict(p) for pid, p in self._hub.printers.items()} if self._discovery else {}
+            states = {pid: _ha_state(p, self._sent.get(pid) or {}, self._hub.prints.get(pid)) for pid, p in printers.items()}
+        self._hub._outbox.keep_ha_printers(shown | frozenset(printers))
+        gone = shown - frozenset(printers)
+        for pid in sorted(gone):
+            self._announced.pop(pid, None)
+            for topic, _config in _ha_discovery({"id": pid}):
+                out += mqtt_encode_publish(topic, b"", retain=True)  # empty: Home Assistant removes it
+            out += mqtt_encode_publish(f"phonecluster/printfarm/{pid}/state", b"", retain=True)
+        for pid, printer in printers.items():
+            configs = _ha_discovery(printer)
+            about = json.dumps(configs[0][1]["device"])
+            if self._announced.get(pid) != about:
+                for topic, config in configs:
+                    out += mqtt_encode_publish(topic, json.dumps(config), retain=True)
+                self._announced[pid] = about
+            if states[pid] != self._sent.get(pid):
+                out += mqtt_encode_publish(f"phonecluster/printfarm/{pid}/state", json.dumps(states[pid]), retain=True)
+        oldest = time.monotonic() - MQTT_ALERT_MAX_AGE_SEC
+        alerts = list(self._alerts)
+        for made_at, rec in alerts:
+            if made_at >= oldest:
+                out += mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0)
+        # The answer to a ping shows that the broker has got everything before it.
+        confirm = bool(first or alerts or gone)
+        if confirm:
+            out += MQTT_PINGREQ
+        if out:
+            sock.settimeout(10.0)
+            sock.sendall(bytes(out))
+        if confirm:
+            self._answer(sock, "PINGRESP")
+            self._hub._outbox.keep_ha_printers(frozenset(printers))
+            for item in alerts:
+                try:
+                    self._alerts.remove(item)
+                except ValueError:
+                    pass
+        self._sent = states
 
 
 # ---------------------------------------------------------------------------
@@ -9581,9 +10250,88 @@ main{padding-top:16px;}
 # ---------------------------------------------------------------------------
 
 
+MAX_CONNECTIONS = 64  # each has a thread
+BUSY_CONNECTIONS = 32  # from here on a connection is closed after its answer
+CLIENT_STALL_SEC = 30.0  # without a byte, or for the head of a request
+KEEP_ALIVE_SEC = 15.0  # the page asks every 5 seconds
+SLOWEST_BYTES_PER_SEC = 20_000  # a body that arrives more slowly than this for long is given up
+
+
+def _is_client_gone(exc: BaseException | None) -> bool:
+    """Whether an error only says that somebody closed the page, or that the Wi-Fi went away."""
+    gone = {errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN}
+    return isinstance(exc, (ConnectionError, socket.timeout)) or (isinstance(exc, OSError) and exc.errno in gone)
+
+
 class _HardenedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64  # a page with many cameras opens several connections at the same moment
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._places = threading.Lock()
+        self.connections = 0
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._places:
+            full = self.connections >= MAX_CONNECTIONS
+            self.connections += not full
+        if full:
+            try:
+                request.settimeout(1.0)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no thread for it
+            self._left()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._left()
+
+    def _left(self) -> None:
+        with self._places:
+            self.connections -= 1
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not _is_client_gone(sys.exc_info()[1]):
+            super().handle_error(request, client_address)
+
+
+class _PatientReader(io.RawIOBase):
+    """Reads from a client until a set time: one byte now and then must not hold a thread for ever."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        super().__init__()
+        self._sock = sock
+        self.until = 0.0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buf: Any) -> int:
+        left = self.until - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("the client is too slow")
+        self._sock.settimeout(min(left, CLIENT_STALL_SEC))
+        try:
+            return self._sock.recv_into(buf)
+        finally:
+            self._sock.settimeout(CLIENT_STALL_SEC)
+
+
+@functools.lru_cache(maxsize=4)
+def _pack_once(raw: bytes) -> bytes:
+    """For the page and the presets, which stay the same until the hub is updated."""
+    return gzip.compress(raw, 6)
 
 
 def _truthy_flag(val: Any) -> bool:
@@ -9594,9 +10342,54 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
     write_token = resolve_api_token(api_token, env_key="APP_API_TOKEN")
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
         def setup(self) -> None:
-            self.request.settimeout(30.0)
+            self.request.settimeout(CLIENT_STALL_SEC)
             super().setup()
+            self.rfile.close()
+            self._incoming = _PatientReader(self.connection)
+            self.rfile = io.BufferedReader(self._incoming, 65536)
+            self._patience = CLIENT_STALL_SEC
+
+        def handle_one_request(self) -> None:
+            self._incoming.until = time.monotonic() + self._patience
+            self._patience = KEEP_ALIVE_SEC
+            self._body_read = False
+            self.headers = None  # type: ignore[assignment]
+            super().handle_one_request()
+            if self._body_is_left():
+                self.close_connection = True
+                self._drop_body()
+
+        def _body_is_left(self) -> bool:
+            if self._body_read or self.headers is None:
+                return False
+            return bool(self.headers.get("Transfer-Encoding")) or str(self.headers.get("Content-Length") or "0").strip() != "0"
+
+        def _drop_body(self) -> None:
+            """Closing while the client still sends would destroy the answer ("wrong token") before it is read."""
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self._incoming.until = time.monotonic() + 10.0
+                left = MAX_UPLOAD_BYTES
+                while left > 0:
+                    got = self.rfile.read1(65536)
+                    if not got:
+                        break
+                    left -= len(got)
+            except (OSError, ValueError):
+                pass
+
+        def handle_expect_100(self) -> bool:
+            return True  # the body is asked for in _read_body, after the token was checked
+
+        def end_headers(self) -> None:
+            crowded = getattr(self.server, "connections", 0) > BUSY_CONNECTIONS
+            if self.close_connection or crowded or self._body_is_left():
+                self.send_header("Connection", "close")
+            super().end_headers()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -9611,12 +10404,13 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(raw)
+            if self.command != "HEAD":
+                self.wfile.write(raw)
 
-        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
-            """What browsers ask for again and again: compressed, or only "not modified"."""
+        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None, same_as: bytes = b"") -> None:
+            """What browsers ask for again and again: compressed, or only "not modified" (while `same_as` is the same)."""
             headers = {
-                "ETag": f'W/"{hashlib.sha256(raw).hexdigest()[:24]}"',
+                "ETag": f'W/"{hashlib.sha256(same_as or raw).hexdigest()[:24]}"',
                 "Cache-Control": "no-cache",
                 "Vary": "Accept-Encoding",
                 **(extra_headers or {}),
@@ -9628,7 +10422,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self.end_headers()
                 return
             if re.search(r"\bgzip\b(?!\s*;\s*q=0(?:\.0*)?\s*(?:,|$))", str(self.headers.get("Accept-Encoding") or "")):
-                raw = gzip.compress(raw, 1)
+                raw = gzip.compress(raw, 1) if same_as else _pack_once(raw)
                 headers["Content-Encoding"] = "gzip"
             self._send(HTTPStatus.OK, ctype, raw, extra_headers=headers)
 
@@ -9660,81 +10454,71 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
         def _read_body(self, max_bytes: int, sink: _UploadToDisk | None = None) -> bytes | None:
             """The body of a request, or b"" if it went to `sink`; None if an error was already answered."""
-            te = str(self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in te:
+            collected = bytearray()
+            store = collected.extend if sink is None else sink.write
+            self._body_started, self._body_bytes = time.monotonic(), 0
+            if "chunked" in str(self.headers.get("Transfer-Encoding") or "").lower():
                 self._send_continue_if_expected()
-                out = bytearray()
-                total = 0
-                while True:
-                    size_line = self.rfile.readline(64)
-                    if not size_line:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated chunked stream"})
-                        return None
-                    size_str = size_line.split(b";", 1)[0].strip()
-                    try:
-                        chunk_len = int(size_str, 16)
-                    except ValueError:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunked encoding"})
-                        return None
-                    if chunk_len < 0:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunk size"})
-                        return None
-                    if chunk_len == 0:
-                        for _ in range(64):
-                            trailer = self.rfile.readline(4096)
-                            if not trailer or trailer in (b"\r\n", b"\n"):
-                                break
-                        break
-                    total += chunk_len
-                    if total > max_bytes:
-                        self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
-                        return None
-                    if sink is not None:
-                        whole = self._read_to(sink, chunk_len)
-                    else:
-                        chunk = self.rfile.read(chunk_len)
-                        whole = len(chunk) == chunk_len
-                        out.extend(chunk)
-                    if not whole:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated chunked body"})
-                        return None
-                    crlf = self.rfile.read(2)
-                    if crlf != b"\r\n":
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunk terminator"})
-                        return None
-                return bytes(out)
+                error = self._read_chunks(store, max_bytes)
+            else:
+                try:
+                    clen = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    clen = -1
+                error = None
+                if clen < 0:
+                    error = HTTPStatus.BAD_REQUEST, "invalid Content-Length"
+                elif clen > max_bytes:
+                    error = HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"payload exceeds {max_bytes} bytes"
+                elif clen > 0:
+                    self._send_continue_if_expected()
+                    if not self._read_to(store, clen):  # the sender is gone: half a G-code file must not be printed
+                        error = HTTPStatus.BAD_REQUEST, "truncated body"
+            if error:
+                self._send_json(error[0], {"error": error[1]})
+                return None
+            self._body_read = True
+            return bytes(collected)
 
-            raw_clen = self.headers.get("Content-Length")
-            if raw_clen is None:
-                return b""
-            try:
-                clen = int(raw_clen)
-            except ValueError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
-                return None
-            if clen < 0:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
-                return None
-            if clen > max_bytes:
-                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
-                return None
-            if clen > 0:
-                self._send_continue_if_expected()
-                body = self.rfile.read(clen) if sink is None else b""
-                if len(body) != clen if sink is None else not self._read_to(sink, clen):  # the sender is gone: half a G-code file must not be printed
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated body"})
+        def _read_chunks(self, store: Callable[[bytes], Any], max_bytes: int) -> tuple[int, str] | None:
+            total = 0
+            while True:
+                self._allow_time()
+                size_line = self.rfile.readline(64)
+                if not size_line:
+                    return HTTPStatus.BAD_REQUEST, "truncated chunked stream"
+                try:
+                    chunk_len = int(size_line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    return HTTPStatus.BAD_REQUEST, "invalid chunked encoding"
+                if chunk_len < 0:
+                    return HTTPStatus.BAD_REQUEST, "invalid chunk size"
+                if chunk_len == 0:
+                    for _ in range(64):
+                        if self.rfile.readline(4096) in (b"", b"\r\n", b"\n"):
+                            break
                     return None
-                return body
-            return b""
+                total += chunk_len
+                if total > max_bytes:
+                    return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"payload exceeds {max_bytes} bytes"
+                if not self._read_to(store, chunk_len):
+                    return HTTPStatus.BAD_REQUEST, "truncated chunked body"
+                if self.rfile.read(2) != b"\r\n":
+                    return HTTPStatus.BAD_REQUEST, "malformed chunk terminator"
 
-        def _read_to(self, sink: _UploadToDisk, size: int) -> bool:
+        def _read_to(self, store: Callable[[bytes], Any], size: int) -> bool:
             while size > 0:
+                self._allow_time()
                 piece = self.rfile.read(min(size, ARRIVING_PIECE_BYTES))
                 if not piece:
                     return False
-                sink.write(piece)
+                store(piece)
                 size -= len(piece)
+                self._body_bytes += len(piece)
             return True
+
+        def _allow_time(self) -> None:
+            self._incoming.until = self._body_started + 2 * CLIENT_STALL_SEC + self._body_bytes / SLOWEST_BYTES_PER_SEC
 
         def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:
             raw_path, _, raw_query = str(self.path or "/").partition("?")
@@ -9748,6 +10532,9 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
         # --------------------------------------------------------------
         # GET Routes
         # --------------------------------------------------------------
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.do_GET()
 
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
@@ -9764,7 +10551,19 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
                 return
             if path == "/api/status":
-                self._send_page("application/json", json.dumps(hub.status()).encode("utf-8"))
+                hub.page_in_use()
+                if _truthy_flag(qs.get("full")):
+                    self._send_json(HTTPStatus.OK, hub.status())
+                    return
+                raw, seen = _status_answer(hub.status(brief=True))
+                self._send_page("application/json", raw, same_as=seen)
+                return
+            if path in {"/api/alerts", "/api/ai/history"}:
+                name = "alerts" if path == "/api/alerts" else "ai_history"
+                with hub._lock:
+                    listed = list(getattr(hub, name))
+                raw = json.dumps({name: listed}).encode("utf-8")
+                self._send_page("application/json", raw, same_as=raw)
                 return
             if path == "/api/presets":
                 brand_f = qs.get("brand", "").strip().lower()
@@ -10041,6 +10840,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
             except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            finally:
+                self._look_again(path)
 
         def _do_upload(self, path: str, qs: dict[str, str]) -> None:
             """A sliced file from OrcaSlicer (as if to OctoPrint or Moonraker), or from the page of the hub."""
@@ -10099,10 +10900,20 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             finally:
                 if incoming is not None:
                     incoming.discard()
+                self._look_again(path)
 
         # --------------------------------------------------------------
         # PUT & DELETE Routes
         # --------------------------------------------------------------
+
+        def _look_again(self, path: str) -> None:
+            """After a command, an upload or a change: ask the printer soon, and tell Home Assistant."""
+            found = re.match(r"/(?:api/printers|slicer)/([a-z0-9][a-z0-9_-]{0,47})(?:/|$)", path)
+            if found and found.group(1) in hub.printers:
+                hub.poll_soon(found.group(1))
+            elif path == "/api/printers" or path.startswith("/api/queue/"):
+                hub.poll_soon()
+            hub._mqtt.wake()
 
         def do_PUT(self) -> None:  # noqa: N802
             path, _qs = self._parse_path_and_query()
@@ -10118,6 +10929,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             try:
                 obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                 view = hub.upsert_printer(obj, explicit_id=m_pr.group(1))
+                self._look_again(path)
                 self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
@@ -10129,6 +10941,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
             if m_pr:
                 if hub.delete_printer(m_pr.group(1)):
+                    self._look_again(path)
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted": m_pr.group(1)})
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "printer not found"})
@@ -10153,8 +10966,10 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
 
 def main() -> None:
-    # In a container this is process 1, which ignores SIGTERM without a handler: stopping took 10 seconds.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Blocked in every thread, and awaited below. With a handler, a signal that another thread happened to get
+    # did not wake the main thread, which waits for connections: now and then stopping took 10 seconds.
+    stop_signals = {signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
     hub = PrintFarmHub(
@@ -10182,6 +10997,7 @@ def main() -> None:
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883"),
         mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
         mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+        ha_mqtt_discovery=os.environ.get("HA_MQTT_DISCOVERY", "TRUE").strip().upper() in {"1", "TRUE", "YES"},
     )
     hub.start_background_threads()
     if not resolve_api_token():
@@ -10193,13 +11009,10 @@ def main() -> None:
         f"ai_workers={len(hub.ai_workers)}, AUTO_PAUSE={hub.auto_pause})",
         flush=True,
     )
-    try:
-        srv.serve_forever(poll_interval=3600)  # requests wake it; the default wakes the phone twice a second
-    except KeyboardInterrupt:
-        pass
-    finally:
-        hub.stop_background_threads()
-        srv.server_close()
+    # Requests wake it; the default interval wakes the phone twice a second.
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 3600}, name="printfarm-hub-http", daemon=True).start()
+    signal.sigwait(stop_signals)
+    hub.stop_background_threads()
 
 
 if __name__ == "__main__":

@@ -397,6 +397,7 @@ class TestUploads(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.data_dir = Path(folder.name)
         self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, data_dir=self.data_dir)
+        self.addCleanup(self.hub.stop_background_threads)
         self.hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
         self.driver = RecordingDriver()
         self.hub.drivers["moonraker"] = self.driver
