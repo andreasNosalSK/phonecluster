@@ -7,6 +7,7 @@ and bidirectional Home Assistant MQTT Discovery bridge.
 
 Endpoints (`:8182`):
 - `GET /`                             — Offline XSS-safe live control dashboard
+- `GET /api/view`                     — What the dashboard shows (small, asked for every 5 s while the page is visible)
 - `GET /api/status`                   — Full JSON telemetry, fusion, hysteresis & device state
 - `GET /api/events`                   — Server-Sent Events (`text/event-stream`) live stream
 - `GET /metrics`                      — Prometheus text exposition metrics
@@ -36,6 +37,7 @@ from __future__ import annotations
 import collections
 import hmac
 import csv
+import functools
 import html
 import http.client
 import io
@@ -70,6 +72,9 @@ MAX_DEVICES = 128
 RETENTION_SEC = 7 * 86400
 ANALYTICS_ROWS = 120  # readings behind the averages, the forecast and the graph
 DB_FLUSH_SEC = 300.0  # readings go to the database in one write per 5 minutes, to spare the phone's flash
+DB_ROW_SEC = 60.0  # one row per sensor and minute, more only while the air changes: a reading per second made 160 MB a week
+FILTER_SAVE_HOURS = 6.0
+TREND_MINUTES = 180
 HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this long (the broker may have restarted)
 HA_STATE_RETRY_SEC = 10.0
 HA_STATE_MIN_SEC = 10.0  # mere measurements go to Home Assistant at most this often; decisions and alarms go at once
@@ -334,6 +339,7 @@ def is_lan_url_safe(raw_url: str, *, allow_public: bool = False) -> tuple[bool, 
     return True, ""
 
 
+@functools.lru_cache(maxsize=512)
 def _is_sensitive_key(key: str) -> bool:
     lk = key.strip().lower().replace("-", "_")
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
@@ -859,6 +865,187 @@ def stepped_fan_level_for_pct(target_pct: int) -> str:
     return "HIGH"
 
 
+# What the page shows of the measurements: name, unit, decimals, and the rating that belongs to it.
+PAGE_METRICS: tuple[tuple[str, str, str, int, str], ...] = (
+    ("tvoc_ppb", "TVOC (fumes)", "ppb", 0, "tvoc_ppb"),
+    ("voc_index", "VOC index (fumes)", "", 0, "voc_index"),
+    ("voc_aqi_1_5", "VOC rating (fumes)", "of 5", 1, "voc_aqi"),
+    ("hcho_ppb", "Formaldehyde", "ppb", 0, "hcho_ppb"),
+    ("pm2_5", "Fine dust PM2.5", "\u00b5g/m\u00b3", 1, "pm2_5"),
+    ("pm10_0", "Dust PM10", "\u00b5g/m\u00b3", 1, "pm10_0"),
+    ("ozone_ppb", "Ozone", "ppb", 0, "ozone_ppb"),
+    ("co_ppm", "Carbon monoxide", "ppm", 1, "co_ppm"),
+    ("co2_ppm", "CO2", "ppm", 0, "co2_ppm"),
+    ("temp_c", "Room temperature", "\u00b0C", 1, ""),
+    ("humidity_pct", "Humidity", "%", 0, ""),
+    ("enclosure_temp_c", "Enclosure temperature", "\u00b0C", 1, ""),
+)
+
+_PAGE_CSP = (
+    "default-src 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'"
+)
+_PAGE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Print room air</title>
+<link rel="icon" href="data:,">
+<noscript><meta http-equiv="refresh" content="30"></noscript>
+<style>
+:root{--bg:#0b0f14;--panel:#131922;--line:#3b4a61;--text:#e6edf3;--muted:#a3adb8;--link:#79c0ff;--ok:#7ee787;--warn:#f2cc60;--bad:#ff9a92;--fan:#79c0ff;}
+*{box-sizing:border-box;}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px;line-height:1.45;background:var(--bg);color:var(--text);}
+main{max-width:860px;margin:0 auto;padding:12px;display:grid;gap:12px;grid-template-columns:minmax(0,1fr);}
+h1{font-size:1rem;margin:4px 0 0;color:var(--muted);font-weight:600;}
+h2{font-size:1.05rem;margin:0 0 8px;}
+p{margin:0;overflow-wrap:anywhere;}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;}
+#answer{border-width:2px;border-left-width:8px;}
+#answer.yes{border-color:var(--ok);}#answer.no{border-color:var(--bad);}#answer.unknown{border-color:var(--warn);}
+#word{font-size:clamp(1.5rem,7vw,2.2rem);font-weight:750;line-height:1.2;}
+.yes #word{color:var(--ok);}.no #word{color:var(--bad);}.unknown #word{color:var(--warn);}
+#why{margin-top:4px;}
+.small{color:var(--muted);font-size:.875rem;}
+.big{font-size:1.5rem;font-weight:700;}
+ul{list-style:none;margin:0;padding:0;}
+li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;padding:8px 0;border-top:1px solid var(--line);}
+li:first-child{border-top:0;padding-top:0;}
+li>*{overflow-wrap:anywhere;}
+.val{font-weight:650;text-align:right;}
+.note{grid-column:1/-1;}
+.bar{grid-column:1/-1;height:8px;border-radius:4px;border:1px solid var(--line);overflow:hidden;}
+.bar i{display:block;height:100%;width:0;background:var(--ok);}
+.bar i.warn{background:var(--warn);}.bar i.bad{background:var(--bad);}
+.badtext{color:var(--bad);}.warntext{color:var(--warn);}
+svg{display:block;width:100%;height:120px;margin:6px 0;}
+svg text{fill:var(--muted);font-size:12px;}
+.key{display:inline-block;width:18px;height:0;border-top:3px solid var(--ok);vertical-align:middle;margin-right:6px;}
+.key.fan{border-top-style:dashed;border-color:var(--fan);}
+.keys span{margin-right:16px;white-space:nowrap;}
+summary{cursor:pointer;padding:10px 0;min-height:44px;}
+a{color:var(--link);display:inline-block;padding:11px 12px 11px 0;}
+summary:focus-visible,a:focus-visible{outline:3px solid var(--link);outline-offset:2px;border-radius:4px;}
+[hidden]{display:none!important;}
+@media (min-width:700px){main{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;}h1,#answer,#trend,#more{grid-column:1/-1;}}
+@media (prefers-reduced-motion:no-preference){.bar i{transition:width .4s;}}
+@media (forced-colors:active){.bar i{background:CanvasText;forced-color-adjust:none;}}
+</style>
+</head>
+<body>
+<main>
+<h1>Print room air</h1>
+<section id="answer" class="%%ANSWER%%" role="status"><p id="word">%%WORD%%</p><p id="why">%%WHY%%</p></section>
+<section><h2>Exhaust fan</h2><p class="big" id="fan">%%FAN%%</p><p id="advice">%%ADVICE%%</p><p class="small" id="prints"></p></section>
+<section><h2>Measurements</h2><ul id="values"></ul><p class="small" id="novalues" hidden>No sensor reports now.</p><p class="warntext" id="moisture" hidden>The air is damp: keep filament in a dry box.</p></section>
+<section id="trend"><h2>The last three hours</h2>
+<svg viewBox="0 0 600 120" preserveAspectRatio="none" role="img" aria-labelledby="trendtext">
+<line x1="0" x2="600" y1="24" y2="24" stroke="#ff9a92" stroke-width="1" vector-effect="non-scaling-stroke"/>
+<polyline id="airline" fill="none" stroke="#7ee787" stroke-width="2" vector-effect="non-scaling-stroke"/>
+<polyline id="fanline" fill="none" stroke="#79c0ff" stroke-width="2" stroke-dasharray="6 4" vector-effect="non-scaling-stroke"/></svg>
+<p class="small keys"><span><i class="key"></i>Air, compared to the limit (red line)</span> <span><i class="key fan"></i>Fan</span></p>
+<p class="small" id="trendtext"></p></section>
+<section id="sensorbox" hidden><h2>Sensors</h2><ul id="sensors"></ul></section>
+<section id="devicebox" hidden><h2>Devices</h2><ul id="devices"></ul></section>
+<section id="more"><details><summary>For other programs</summary>
+<p class="small">Readings come in with <code>POST /api/ingest</code>, limits are changed with <code>POST /api/thresholds</code>, devices are added with <code>POST /api/devices</code>, and the fan is set by hand with <code>POST /api/override</code>. These need the token of this app.</p>
+<a href="api/status">Everything as JSON</a><a href="api/report?format=md">Report</a><a href="metrics">Prometheus</a></details></section>
+</main>
+<script>
+"use strict";
+(function () {
+  var WORDS = {yes: "\u2713 Safe to enter", no: "\u2715 Do not enter", unknown: "? Not known if it is safe"};
+  var byId = function (id) { return document.getElementById(id); };
+  var last = 0, timer = 0, busy = false;
+  function text(node, value) { if (node.textContent !== value) node.textContent = value; }
+  function cls(node, value) { if (node.className !== value) node.className = value; }
+  function show(node, on) { if (node.hidden === on) node.hidden = !on; }
+  function el(tag, name) { var n = document.createElement(tag); if (name) n.className = name; return n; }
+  function ago(sec) { return sec < 60 ? Math.round(sec) + " s ago" : sec < 7200 ? Math.round(sec / 60) + " min ago" : Math.round(sec / 3600) + " h ago"; }
+  // Keeps the rows that are there: only what differs is written.
+  function rows(list, items, bar) {
+    items.forEach(function (it, i) {
+      var li = list.children[i];
+      if (!li) {
+        li = el("li"); li.append(el("span"), el("span", "val"));
+        if (bar) { var b = el("span", "bar"); b.setAttribute("aria-hidden", "true"); b.append(el("i")); li.append(b); }
+        li.append(el("span", "small note")); list.append(li);
+      }
+      text(li.children[0], it.name); text(li.children[1], it.value);
+      cls(li.children[1], "val" + (it.tone ? " " + it.tone : ""));
+      if (bar) {
+        show(li.children[2], it.part !== null);
+        if (it.part !== null) {
+          var w = Math.min(100, it.part) + "%", inner = li.children[2].firstChild;
+          if (inner.style.width !== w) inner.style.width = w;
+          cls(inner, it.part >= 100 ? "bad" : it.part >= 60 ? "warn" : "");
+        }
+      }
+      var note = li.lastChild; text(note, it.note || ""); show(note, !!it.note);
+    });
+    while (list.children.length > items.length) list.lastChild.remove();
+  }
+  function answer(word, why) { cls(byId("answer"), word); text(byId("word"), WORDS[word]); text(byId("why"), why); }
+  function line(id, points, at) {
+    var end = points.length ? points[points.length - 1][0] : 0;
+    var value = points.map(function (p) { return (600 - (end - p[0]) * 600 / 180).toFixed(1) + "," + (120 - Math.min(125, p[at]) * 0.96).toFixed(1); }).join(" ");
+    if (byId(id).getAttribute("points") !== value) byId(id).setAttribute("points", value);
+  }
+  function draw(s) {
+    answer(s.entry.answer, s.entry.why);
+    text(byId("fan"), s.fan.pct ? s.fan.pct + "%" : "Off");
+    text(byId("advice"), s.fan.why);
+    var p = [];
+    if (s.printing.count) p.push(s.printing.count + (s.printing.count === 1 ? " printer is" : " printers are") + " printing" + (s.printing.materials.length ? ": " + s.printing.materials.join(", ") : "") + ".");
+    if (s.printing.hub_silent) p.push("The print hub has not reported lately; the fan goes on as if the print did.");
+    text(byId("prints"), p.join(" "));
+    rows(byId("values"), s.values.map(function (v) {
+      return {name: v.name, value: v.value + (v.unit ? " " + v.unit : ""), part: v.part, note: v.part === null ? "" : v.part + "% of the limit"};
+    }), true);
+    show(byId("novalues"), !s.values.length);
+    show(byId("moisture"), s.moisture);
+    line("airline", s.trend, 1); line("fanline", s.trend, 2);
+    var worst = 0, top = 0; s.trend.forEach(function (t) { worst = Math.max(worst, t[1]); top = Math.max(top, t[2]); });
+    text(byId("trendtext"), s.trend.length > 1 ? "The air reached at most " + worst + "% of the limit, and the fan at most " + top + "%." : "Nothing to show yet.");
+    rows(byId("sensors"), s.sensors.map(function (z) {
+      return {name: z.name, value: z.state === "online" ? ago(z.age) : z.state === "warming_up" ? "warming up" : "silent", tone: z.state === "unavailable" ? "badtext" : "", note: z.state === "unavailable" ? "Last reading " + ago(z.age) : ""};
+    }));
+    show(byId("sensorbox"), !!s.sensors.length);
+    rows(byId("devices"), s.devices.map(function (d) {
+      return {name: d.name, value: !d.enabled ? "switched off here" : d.answered === false ? "does not answer" : d.state, tone: d.enabled && d.answered === false ? "badtext" : "", note: d.kind};
+    }));
+    show(byId("devicebox"), !!s.devices.length);
+  }
+  function lost() {
+    if (Date.now() - last > 30000) answer("unknown", "This page gets no answer from the air hub" + (last ? "; the values below are old." : "."));
+  }
+  function poll() {
+    if (busy || document.hidden) return;
+    busy = true; clearTimeout(timer);
+    var stop = new AbortController(), limit = setTimeout(function () { stop.abort(); }, 10000);
+    fetch("api/view", {signal: stop.signal, cache: "no-store"}).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (s) { last = Date.now(); draw(s); }).catch(lost).then(function () {
+      clearTimeout(limit); busy = false; if (!document.hidden) timer = setTimeout(poll, 5000);
+    });
+  }
+  document.addEventListener("visibilitychange", function () { if (document.hidden) clearTimeout(timer); else { lost(); poll(); } });
+  last = Date.now(); poll();
+})();
+</script>
+</body>
+</html>
+"""
+_ENTRY_WORDS = {"yes": "\u2713 Safe to enter", "no": "\u2715 Do not enter", "unknown": "? Not known if it is safe"}
+_DEVICE_KINDS = {
+    "pwm_fan": "Fan", "slow_pwm_fan": "Fan (slow pulses)", "air_purifier": "Air purifier", "air_sanitizer": "Air sanitizer",
+    "wled_hud": "Status light",
+}
+
+
 class AirQualityHub:
     """Universal Smart Print-Lab & Air-Quality Hub engine."""
 
@@ -923,6 +1110,11 @@ class AirQualityHub:
         # The newest readings: (ts, source, voc_index, pm25, co2_ppm, temp_c, humidity_pct, aqi)
         self._recent_rows: collections.deque[tuple[Any, ...]] = collections.deque(maxlen=ANALYTICS_ROWS)
         self._unsaved_rows: list[tuple[Any, ...]] = []
+        self._analytics: tuple[Any, dict[str, Any]] | None = None
+        self._last_row: dict[str, tuple[float, int]] = {}  # sensor: time and AQI of its newest row for the database
+        self._trend: collections.deque[list[int]] = collections.deque(maxlen=TREND_MINUTES)  # [minute, % of the limit, fan %]
+        self._filter_hours_unsaved = 0.0
+        self._device_answers: dict[str, bool] = {}  # did the newest command arrive?
         self._last_flush = 0.0
         self._last_ha_state = ""
         self._last_ha_decision = ""
@@ -1248,6 +1440,13 @@ class AirQualityHub:
     def _save_devices(self) -> None:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
 
+    def _save_filter_hours_locked(self) -> None:
+        self._filter_hours_unsaved = 0.0
+        try:
+            self._save_devices()
+        except OSError:
+            pass
+
     def close(self) -> None:
         self._stop.set()
         with self._dispatch_cond:
@@ -1255,6 +1454,8 @@ class AirQualityHub:
         if self._mqtt_link is not None:
             self._mqtt_link.close()
         with self._lock:
+            if self._filter_hours_unsaved > 0.01:
+                self._save_filter_hours_locked()
             self._flush_readings_locked()
             if self._conn is not None:
                 try:
@@ -1569,6 +1770,7 @@ class AirQualityHub:
             self._last_dispatched_sig.pop(clean, None)
             self._command_retry.pop(clean, None)
             self._sent_at.pop(clean, None)
+            self._device_answers.pop(clean, None)
             self._sanitizer_state.pop(clean, None)
             self._save_devices()
             self._save_sanitizer_state_locked()
@@ -1914,6 +2116,7 @@ class AirQualityHub:
         }
         with self._lock:
             self.dispatch_log.appendleft(entry)
+            self._device_answers[dev_id] = ok
             if dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False:
                 self._note_sanitizer_off_locked(dev_id, ok)
             if ok:
@@ -2141,7 +2344,9 @@ class AirQualityHub:
 
             row = (ts, source, voc_val, pm25_val, co2_val, temp_val, hum_val, aqi)
             self._recent_rows.append(row)
-            if self._conn is not None:
+            last_ts, last_aqi = self._last_row.get(source, (float("-inf"), 0))
+            if self._conn is not None and (abs(ts - last_ts) >= DB_ROW_SEC or abs(aqi - last_aqi) >= 10):
+                self._last_row[source] = (ts, aqi)
                 self._unsaved_rows.append((*row, json.dumps(parsed_metrics)))
                 self._flush_if_due_locked()
 
@@ -2178,6 +2383,8 @@ class AirQualityHub:
             limit = self._stale_after(z)
             ages = {k: now - float(z["metric_received_at"].get(k, 0.0)) for k in z["metrics"]}
             old = {k: v for k, v in z["metrics"].items() if ages[k] > limit}
+            if not old:
+                continue
             derived = compute_derived_metrics(old)
             old.pop("co2_ppm", None)  # tells about the people in the room, not about the print
             severity, hcho, dominant, ratios = compute_severity_and_dominant(old, derived, self.thresholds)
@@ -2220,6 +2427,13 @@ class AirQualityHub:
             }
         return fused, zones_view, stale_sources
 
+    def _legacy_analytics_locked(self) -> dict[str, Any]:
+        """Worked out once per reading, not once per question."""
+        newest = self._recent_rows[-1] if self._recent_rows else None
+        if self._analytics is None or self._analytics[0] is not newest:
+            self._analytics = (newest, self._compute_legacy_analytics_locked())
+        return self._analytics[1]
+
     def _compute_legacy_analytics_locked(self) -> dict[str, Any]:
         rows = list(self._recent_rows)
         if not rows:
@@ -2250,8 +2464,8 @@ class AirQualityHub:
         base_pms = pms[:-1] if len(pms) > 1 else pms
         mean_v = sum(base_vocs) / len(base_vocs)
         mean_p = sum(base_pms) / len(base_pms)
-        std_v = math.sqrt(sum((x - mean_v) ** 2 for x in base_vocs) / len(base_vocs))
-        std_p = math.sqrt(sum((x - mean_p) ** 2 for x in base_pms) / len(base_pms))
+        std_v = math.sqrt(sum([(x - mean_v) ** 2 for x in base_vocs]) / len(base_vocs))
+        std_p = math.sqrt(sum([(x - mean_p) ** 2 for x in base_pms]) / len(base_pms))
 
         cur_v = vocs[-1]
         cur_p = pms[-1]
@@ -2418,7 +2632,15 @@ class AirQualityHub:
             if target_pct > 0 and elapsed_h > 0.0:
                 for dev in self.devices.values():
                     if dev.get("type") == "air_purifier" and dev.get("enabled", True):
-                        dev["filter_hours_used"] = round(float(dev.get("filter_hours_used") or 0.0) + elapsed_h, 4)
+                        dev["filter_hours_used"] = round(float(dev.get("filter_hours_used") or 0.0) + elapsed_h, 6)
+                        self._filter_hours_unsaved += elapsed_h
+                if self._filter_hours_unsaved >= FILTER_SAVE_HOURS:
+                    self._save_filter_hours_locked()
+            minute = int(now_clock // 60)
+            if self._trend and self._trend[-1][0] == minute:
+                self._trend[-1][1:] = [max(self._trend[-1][1], int(severity * 100)), target_pct]
+            else:
+                self._trend.append([minute, int(severity * 100), target_pct])
 
         # Filament Moisture Guard (worst-case across active zones)
         rh_thr = float(self.thresholds.get("moisture_rh_pct", 55.0))
@@ -2472,7 +2694,7 @@ class AirQualityHub:
         if dispatch:
             self._dispatch_all_actuators_locked(target_pct, severity, hcho_ratio, safe_to_enter, advisory)
 
-        legacy = self._compute_legacy_analytics_locked()
+        legacy = self._legacy_analytics_locked()
         return {
             "service": "air-quality-hub",
             **legacy,
@@ -2859,70 +3081,52 @@ class AirQualityHub:
             return "text/markdown; charset=utf-8", "\n".join(lines) + "\n"
         return "application/json", json.dumps(st, indent=2)
 
+    def view(self) -> dict[str, Any]:
+        """What the page shows, and nothing else: a fraction of `/api/status`."""
+        with self._lock:
+            now = self._clock()
+            st = self._evaluate_locked(now, dispatch=False)
+            count, materials = self._prints_locked(now)
+            answers = dict(self._device_answers)
+            trend = [list(t) for t in self._trend]
+        fused, ratios = st["fused_metrics"], st["pollutant_ratios"]
+        values = [
+            {"name": name, "value": f"{fused[key]:.{digits}f}", "unit": unit, "part": round(ratios[rating] * 100) if rating in ratios else None}
+            for key, name, unit, digits, rating in PAGE_METRICS if key in fused
+        ]
+        devices = []
+        for dev in st["devices"]:
+            sanitizer = st["sanitizers"].get(dev["id"]) or {}
+            if dev["type"] == "air_sanitizer":
+                state = {"running": "running", "purging": "off, airing"}.get(str(sanitizer.get("state")), "armed" if sanitizer.get("armed") else "off")
+            elif dev["type"] == "wled_hud":
+                state = "on"
+            else:
+                state = f"{st['target_pct']}%" if st["target_pct"] else "off"
+            devices.append({
+                "name": str(dev.get("name") or dev["id"]), "kind": _DEVICE_KINDS.get(dev["type"], dev["type"]), "state": state,
+                "enabled": bool(dev.get("enabled", True)), "answered": answers.get(dev["id"]),
+            })
+        return {
+            "entry": st["entry"],
+            "fan": {"pct": st["target_pct"], "why": st["advisory"]},
+            "printing": {"count": count, "materials": sorted(set(materials)), "hub_silent": bool(count) and st["print_hub_silent"]},
+            "values": values,
+            "moisture": st["filament_moisture_alert"],
+            "sensors": [{"name": z["source"], "state": z["status"], "age": round(z["age_sec"])} for z in st["zones"].values()],
+            "devices": devices,
+            "trend": trend,
+        }
+
     def render_html(self) -> str:
+        """The page with the answer already in it; its script fills in the rest and keeps it up to date."""
         st = self.status()
-        recent = st["recent"]
-        pts = ""
-        if len(recent) >= 2:
-            max_v = max(100.0, max(float(r["voc_index"]) for r in recent))
-            step = 400.0 / max(1, len(recent) - 1)
-            coords = [
-                f"{i * step:.1f},{90.0 - (float(r['voc_index']) / max_v) * 80.0:.1f}"
-                for i, r in enumerate(recent)
-            ]
-            pts = " ".join(coords)
-        latest = st["latest"] or {}
-        svg = (
-            "<svg viewBox='0 0 420 100' width='420' height='100' style='background:#161b22;border-radius:8px;'>"
-            + (f"<polyline fill='none' stroke='#58a6ff' stroke-width='2.5' points='{pts}'/>" if pts else "")
-            + "</svg>"
-        )
-        derived = st["derived"]
-        metric_rows = "".join(
-            f"<tr><td>{html.escape(k)}</td><td><strong>{html.escape(str(v))}</strong></td></tr>"
-            for k, v in sorted(st["fused_metrics"].items())
-        )
-        dev_rows = "".join(
-            f"<tr><td>{html.escape(d['id'])}</td><td>{html.escape(d['type'])}</td>"
-            f"<td>{html.escape(d['transport'])}</td><td>{'ON' if d.get('enabled') else 'OFF'}</td></tr>"
-            for d in st["devices"]
-        )
-        no_metrics = "<tr><td colspan='2'>No active sensor metrics yet.</td></tr>"
-        no_devices = "<tr><td colspan='4'>No actuators registered yet.</td></tr>"
-        safe_badge = "SAFE TO ENTER" if st["safe_to_enter"] else "DO NOT ENTER / PURGING"
-        return (
-            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
-            "<title>PhoneCluster Air Quality AI Guardian &amp; Device Hub</title>"
-            "<style>body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;}"
-            ".card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px;max-width:820px;margin-bottom:14px;}"
-            "table{border-collapse:collapse;width:100%;margin-top:8px;}th,td{border:1px solid #30363d;padding:5px 8px;text-align:left;}"
-            ".pill{display:inline-block;padding:2px 8px;border-radius:999px;background:#1f6feb;font-size:12px;font-weight:700;}</style></head><body>"
-            "<div class='card'><h1>Air Quality AI Guardian &amp; Smart Device Hub "
-            f"<span class='pill'>{html.escape(safe_badge)}</span></h1>"
-            f"<p><strong>Advisory:</strong> {html.escape(st['advisory'])}</p>"
-            f"<p>Severity: <strong>{st['severity']}</strong> ({html.escape(st['dominant_pollutant'])}) · "
-            f"Exhaust Fan Duty: <strong>{int(st['target_pct'])}%</strong> · "
-            f"AQI: <strong>{html.escape(str(latest.get('aqi', '-')))}</strong> · "
-            f"Occupancy: <strong>{html.escape(st['occupancy'])}</strong></p>"
-            f"<p>Derived — Chemical Fume: <strong>{html.escape(str(derived['chemical_fume_anomaly_ppm']))} ppm</strong> · "
-            f"Dew Point: <strong>{html.escape(str(derived['dew_point_c']))} °C</strong> · "
-            f"Abs Humidity: <strong>{html.escape(str(derived['absolute_humidity_gm3']))} g/m³</strong> "
-            f"({'MOISTURE GUARD' if st['filament_moisture_alert'] else 'OK'}) · "
-            f"PCB Delta: <strong>{html.escape(str(derived['pcb_thermal_delta_c']))} °C</strong> "
-            f"({'HEAT SOAK' if st['pcb_heat_soak_warning'] else 'OK'})</p>"
-            f"<p>Anomaly Detected: <strong>{'YES' if st['anomaly_detected'] else 'No'}</strong> "
-            f"(Z_voc={st['zscore_voc']}, Z_pm25={st['zscore_pm25']}) · "
-            f"10m Forecast VOC: {st['forecast_10m']['voc_index']} · PM2.5: {st['forecast_10m']['pm25']}</p>"
-            f"{svg}"
-            "<p><small>API: <code>POST /api/ingest</code> · <code>GET /api/status</code> · <code>GET /api/events</code> · "
-            "<code>GET /metrics</code> · <code>POST /api/thresholds</code> · <code>POST /api/devices</code> · "
-            "<code>POST /api/override</code> · <code>GET /api/report?format=md</code></small></p></div>"
-            "<div class='card'><h2>Fused Sensors</h2><table><thead><tr><th>Metric</th><th>Value</th></tr></thead>"
-            f"<tbody>{metric_rows or no_metrics}</tbody></table></div>"
-            "<div class='card'><h2>Registered Actuators &amp; Devices</h2>"
-            "<table><thead><tr><th>ID</th><th>Type</th><th>Transport</th><th>Enabled</th></tr></thead>"
-            f"<tbody>{dev_rows or no_devices}</tbody></table></div></body></html>"
-        )
+        entry = st["entry"]
+        parts = {
+            "ANSWER": entry["answer"], "WORD": _ENTRY_WORDS[entry["answer"]], "WHY": entry["why"],
+            "FAN": f"{st['target_pct']}%" if st["target_pct"] else "Off", "ADVICE": st["advisory"],
+        }
+        return re.sub(r"%%([A-Z]+)%%", lambda m: html.escape(parts[m.group(1)]), _PAGE_HTML)
 
 
 # Backward-compatible class alias
@@ -2965,11 +3169,14 @@ def make_handler(hub: AirQualityHub, api_token: str | None = None) -> type[BaseH
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send(self, code: int, ctype: str, raw: bytes) -> None:
+        def _send(self, code: int, ctype: str, raw: bytes, *, csp: str = "") -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")  # an old "safe to enter" must not come out of a cache
+            if csp:
+                self.send_header("Content-Security-Policy", csp)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -3022,7 +3229,9 @@ def make_handler(hub: AirQualityHub, api_token: str | None = None) -> type[BaseH
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             if path == "/":
-                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hub.render_html().encode("utf-8"))
+                self._send(HTTPStatus.OK, "text/html; charset=utf-8", hub.render_html().encode("utf-8"), csp=_PAGE_CSP)
+            elif path == "/api/view":
+                self._send(HTTPStatus.OK, "application/json", json.dumps(hub.view(), separators=(",", ":")).encode("utf-8"))
             elif path == "/api/status":
                 self._send(HTTPStatus.OK, "application/json", json.dumps(hub.status()).encode("utf-8"))
             elif path == "/metrics":

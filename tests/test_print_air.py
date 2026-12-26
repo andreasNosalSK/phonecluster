@@ -6,11 +6,14 @@ import importlib.util
 import json
 import random
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -519,6 +522,86 @@ class TestMayAPersonGoIn(_HubCase):
             snap = self._later(hub, 15, **fresh)
             self.assertFalse(snap["entry"]["answer"] == "yes" and not snap["safe_to_enter"])
         self.assertEqual(self._answer(hub), "yes")
+
+
+class TestPage(_HubCase):
+    def _get(self, hub: Any, path: str) -> tuple[Any, str]:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AIR.make_handler(hub, api_token="t"))
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}{path}", timeout=10) as answer:
+                return answer.headers, answer.read().decode()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_the_answer_comes_first_and_without_a_script(self) -> None:
+        hub = self._hub()
+        headers, page = self._get(hub, "/")
+        self.assertIn("Not known if it is safe", page.split("<script>")[0])
+        self.assertIn("no-store", headers["Cache-Control"])
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        hub.ingest({"tvoc_ppb": 900})
+        self.assertIn("Do not enter", self._get(hub, "/")[1].split("<script>")[0])
+
+    def test_the_page_brings_everything_itself_and_builds_no_html_from_text(self) -> None:
+        page = AIR._PAGE_HTML
+        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://", "eval("):
+            self.assertNotIn(forbidden, page)
+        hub = self._hub(http_dispatch_fn=lambda *_a: (200, ""))
+        hub.register_device({"id": "oz", "name": "<img src=x>", "type": "air_sanitizer", "sanitizer_type": "ozone_open",
+                             "transport": "http_rest", "url": "http://127.0.0.1:9/x"})
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("oz", "arm")
+        self.assertIn("&lt;img src=x&gt; is armed", hub.render_html())
+        self.assertNotIn("<img", hub.render_html())
+
+    def test_what_the_page_asks_for_is_small_and_complete(self) -> None:
+        hub = self._hub(http_dispatch_fn=lambda *_a: (503, ""))
+        hub.register_device({**TestCommandsToDevices.FAN, "ha_token": "secret"})
+        self._print(hub, "ABS")
+        self._later(hub, 4 * HOUR, tvoc_ppb=400, temp_c=24, humidity_pct=70)
+        raw = self._get(hub, "/api/view")[1]
+        view = json.loads(raw)
+        self.assertLess(len(raw), 4000)
+        self.assertNotIn("secret", raw)
+        self.assertEqual(view["entry"]["answer"], "yes")
+        self.assertEqual(view["printing"], {"count": 1, "materials": ["ABS"], "hub_silent": False})
+        self.assertEqual([(v["value"], v["part"]) for v in view["values"]], [("400", 80), ("24.0", None), ("70", None)])
+        self.assertEqual((view["devices"][0]["answered"], view["devices"][0]["kind"]), (False, "Fan"))
+        self.assertTrue(view["moisture"])
+        self.assertEqual(len(view["trend"]), AIR.TREND_MINUTES)
+        self.assertEqual(view["trend"][-1][1:], [80, 80])
+
+
+class TestStorage(_HubCase):
+    def test_a_reading_per_second_does_not_fill_the_phone(self) -> None:
+        hub = AIR.AirQualityHub(self.folder / "air.db", clock=lambda: self.now)
+        self.addCleanup(hub.close)
+        for i in range(600):
+            self.now += 1
+            hub.ingest({"zone": "a" if i % 2 else "b", "pm2_5": 5 + i % 3 / 10})
+        hub.ingest({"zone": "a", "pm2_5": 60})  # a jump is kept at once
+        with sqlite3.connect(self.folder / "air.db") as conn, hub._lock:
+            hub._flush_readings_locked()
+            rows = conn.execute("SELECT source, pm25 FROM readings").fetchall()
+        conn.close()
+        self.assertLessEqual(len(rows), 23)
+        self.assertEqual(rows[-1], ("a", 60.0))
+
+    def test_filter_hours_survive_a_restart_and_are_counted_right(self) -> None:
+        hub = self._hub(http_dispatch_fn=lambda *_a: (200, ""))
+        hub.register_device({"id": "purifier", "type": "air_purifier", "transport": "http_rest", "url": "http://127.0.0.1:9/p"})
+        self._print(hub, "ABS")
+        with mock.patch.object(hub, "_save_devices", wraps=hub._save_devices) as save:
+            for _ in range(2 * 3600 * 2):
+                self.now += 0.5
+                hub.tick()
+            self.assertEqual(save.call_count, 0)
+            self._later(hub, 5 * HOUR)
+            self.assertEqual(save.call_count, 1)
+        hub.close()
+        self.assertAlmostEqual(self._hub().devices["purifier"]["filter_hours_used"], 7.0, delta=0.02)
 
 
 if __name__ == "__main__":

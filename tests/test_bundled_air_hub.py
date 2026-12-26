@@ -102,6 +102,7 @@ class TestAirHub(unittest.TestCase):
         with mock.patch.object(self.mod.time, "monotonic", return_value=10_000.0) as clock:
             for pm in range(1, 6):
                 snap = hub.ingest({"pm2_5": pm, "ts": self.now})
+                self.now += 60
             self.assertEqual(snap["count"], 5)
             self.assertEqual(self._saved(), [1.0])  # the first at once, the others wait
             clock.return_value += self.mod.DB_FLUSH_SEC
