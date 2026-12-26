@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from fake_verdicts import failure_is
 from phonecluster.apps import AppCatalog, AppManager, select_node_for_app, validate_profile
 from phonecluster.cli import main as cli_main
 from phonecluster.config import (
@@ -791,6 +792,7 @@ class TestEdgeServicesHardening(unittest.TestCase):
             # 3. Auto-pause latches ONCE per failure episode until calm frame resets
             chaos = bytes((i * 73 + 19) % 256 for i in range(4096))
             calm = bytes([128, 129] * 2048)
+            fleet._watch.look = failure_is(chaos)
             fleet.evaluate_frame(chaos)
             r2 = fleet.evaluate_frame(chaos)
             r3 = fleet.evaluate_frame(chaos)

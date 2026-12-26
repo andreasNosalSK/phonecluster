@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from fake_verdicts import failure_is
 from phonecluster.apps import AppCatalog, analyze_profile_security, validate_profile
 from phonecluster.appsecrets import BUNDLED_APP_TOKEN_LABELS, SECRET_REF_RE
 from phonecluster.state_vault import collect_code_only_files, is_code_only_relpath
@@ -208,24 +209,17 @@ class TestPrintFarmAINode(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_script("printfarm_ai_node_test", EDGE_DIR / "printfarm_ai_node.py")
 
-    def test_zero_innerhtml_and_calm_vs_spaghetti_scoring(self) -> None:
+    def test_zero_innerhtml_and_bytes_that_are_no_picture(self) -> None:
         src = (EDGE_DIR / "printfarm_ai_node.py").read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", src)
         with tempfile.TemporaryDirectory() as td:
             eng = self.mod.PrintVisionEngine(data_dir=Path(td))
-            calm = bytes([120, 121, 120, 121] * 2048)
-            r_calm = eng.infer_bytes(calm, printer_id="snapmaker-u1")
-            self.assertFalse(r_calm["is_failure"])
-            self.assertEqual(r_calm["label"], "ok")
-            self.assertLess(r_calm["score"], 0.35)
-            self.assertEqual(r_calm["backend"], "stdlib-vision-cv")
-
             rng = random.Random(7)
-            chaos = bytes(rng.randrange(0, 256) for _ in range(8192))
-            r_fail = eng.infer_bytes(chaos, printer_id="snapmaker-u1")
-            self.assertTrue(r_fail["is_failure"])
-            self.assertGreaterEqual(r_fail["score"], 0.65)
-            self.assertTrue(len(r_fail["hotspots"]) > 0)
+            noise = bytes(rng.randrange(0, 256) for _ in range(8192))
+            for no_picture in (bytes([120, 121, 120, 121] * 2048), noise):
+                seen = eng.infer_bytes(no_picture, printer_id="snapmaker-u1")
+                self.assertEqual((seen["is_failure"], seen["label"], seen["score"]), (False, "not_checked", 0.0))
+                self.assertEqual(seen["backend"], "stdlib-picture-watch")
 
             reset = eng.reset_baseline("snapmaker-u1")
             self.assertTrue(reset["ok"])
@@ -606,7 +600,9 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
 
                 # 3. Distributed AI inference: send 2 chaotic frames -> offloaded to Phone #2 -> triggers native pause on streak 2!
                 rng = random.Random(99)
-                chaos_b64 = base64.b64encode(bytes(rng.randrange(0, 256) for _ in range(8192))).decode("ascii")
+                chaos = bytes(rng.randrange(0, 256) for _ in range(8192))
+                chaos_b64 = base64.b64encode(chaos).decode("ascii")
+                ai_engine._watch.look = failure_is(chaos)
                 for expected_streak in (1, 2):
                     c_ai, b_ai, _ = _http_req(
                         f"http://127.0.0.1:{hub_port}/api/printers/snapmaker-u1/ai-check",

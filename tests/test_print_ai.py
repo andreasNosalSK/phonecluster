@@ -26,6 +26,8 @@ def _load(name: str) -> Any:
 
 
 hub_mod = _load("printfarm_hub")
+node_mod = _load("printfarm_ai_node")
+fleet_mod = _load("printfarm_fleet_ai")
 
 
 # ---------------------------------------------------------------------------
@@ -635,6 +637,189 @@ class TestAiPhones(unittest.TestCase):
     def test_a_model_is_not_asked_about_a_black_picture(self) -> None:
         hub = self._farm(mock.Mock(side_effect=AssertionError("must not be asked")), "one", kind="openai-vlm")
         self.assertEqual(hub.run_ai_check("a", image_bytes=_jpeg(40, 30, lambda x, y: (3, 1)))["label"], "dark")
+
+
+class TestSameTextInAllPrograms(unittest.TestCase):
+    def test_the_copies_do_not_drift_apart(self) -> None:
+        """Each program is copied alone to a phone, so they cannot share a module."""
+        blocks = []
+        for name in ("printfarm_hub", "printfarm_ai_node", "printfarm_fleet_ai"):
+            text = (REPO / "scripts" / "apps" / f"{name}.py").read_text(encoding="utf-8")
+            blocks.append(text[text.index("# --- picture watch: the same text"):text.index("# --- picture watch: end")])
+        self.assertGreater(len(blocks[0]), 5000)
+        self.assertEqual(blocks[0], blocks[1])
+        self.assertEqual(blocks[0], blocks[2])
+        for name in ("VISION_QUESTION", "VISION_ANSWER", "VISION_LABELS"):
+            self.assertEqual(getattr(hub_mod, name), getattr(node_mod, name))
+
+
+class TestAiNode(unittest.TestCase):
+    PICTURE = Scene().picture()
+
+    def _node(self, answer: Callable[..., Any], url: str = "http://127.0.0.1:11434") -> Any:
+        return node_mod.PrintVisionEngine(enable_vlm=True, vlm_url=url, allow_loopback_urls=True, http_client_fn=answer)
+
+    def test_only_complete_answers_that_agree_with_themselves_count(self) -> None:
+        good = '{"label": "spaghetti", "score": 0.9, "is_failure": true, "reason": "loose strands"}'
+        for text, failed in (
+            (good, True), (f"Sure! ```json\n{good}\n```", True), ('{"label": "ok", "score": 0.1, "is_failure": false}', False),
+        ):
+            for wrapped in ({"response": text}, {"choices": [{"message": {"content": text}}]}):
+                seen = self._node(lambda *_args: (200, json.dumps(wrapped))).infer_bytes(self.PICTURE)
+                self.assertEqual((seen["is_failure"], seen["backend"]), (failed, "vlm-ollama"))
+        for text in (
+            "spaghetti!", '{"score": 0.9}', '{"score": 95, "is_failure": true, "label": "spaghetti"}',
+            '{"score": 0.9, "is_failure": "true", "label": "spaghetti"}', '{"score": 0.0, "is_failure": true, "label": "spaghetti"}',
+            '{"score": 0.9, "is_failure": true, "label": "ok"}', '{"score": 0.9, "is_failure": true, "label": "cat"}',
+            '{"score": 0.9, "is_failure": false, "label": "spaghetti"}', '{"score": NaN, "is_failure": true, "label": "blob"}',
+        ):
+            with self.subTest(text=text):
+                seen = self._node(lambda *_args: (200, json.dumps({"response": text}))).infer_bytes(self.PICTURE)
+                self.assertEqual((seen["is_failure"], seen["backend"]), (False, "stdlib-picture-watch"))
+                self.assertTrue(seen["vlm_fallback_reason"])
+
+    def test_the_model_is_bound_to_the_answer_format_if_it_can_be(self) -> None:
+        for url, key in (("http://127.0.0.1:11434", "format"), ("http://127.0.0.1:8081", "response_format")):
+            asked: list[Any] = []
+
+            def answer(*args: Any) -> tuple[int, str]:
+                asked.append(json.loads(args[3]).get(key))
+                return (400, "") if isinstance(asked[-1], dict) else (200, '{"response": "{}"}')
+
+            node = self._node(answer, url)
+            node.infer_bytes(self.PICTURE), node.infer_bytes(self.PICTURE)
+            self.assertEqual([isinstance(a, dict) for a in asked], [True, False, False])
+
+    def test_a_model_server_that_is_off_is_not_asked_every_time(self) -> None:
+        calls: list[int] = []
+
+        def answer(*_args: Any) -> tuple[int, str]:
+            calls.append(1)
+            raise OSError("no route")
+
+        node = self._node(answer)
+        rests = []
+        for _ in range(7):
+            node.infer_bytes(self.PICTURE), node.infer_bytes(self.PICTURE)
+            rests.append(round(node._vlm_rest_until - time.monotonic()))
+            node._vlm_rest_until = 0.0
+        self.assertEqual((rests, len(calls)), ([30, 60, 120, 240, 480, 600, 600], 7))
+
+    def test_a_black_picture_is_dark_and_the_model_is_not_asked(self) -> None:
+        node = self._node(mock.Mock(side_effect=AssertionError("must not be asked")))
+        seen = node.infer_bytes(_jpeg(40, 30, lambda x, y: (3, 1)))
+        self.assertEqual((seen["label"], seen["is_failure"]), ("dark", False))
+
+    def test_a_detector_with_boxes_is_not_taken_for_a_classifier(self) -> None:
+        """The first two numbers of a list of boxes are places in the picture, not chances."""
+        class Array(list):
+            size = property(len)
+
+        class Session:
+            output: list[float] = []
+
+            def __init__(self, *_args: Any, **_kw: Any) -> None:
+                pass
+
+            def get_inputs(self) -> list[Any]:
+                return [mock.Mock(shape=[4])]
+
+            def run(self, *_args: Any) -> list[Any]:
+                return [Array(self.output)]
+
+        numpy = mock.MagicMock(prod=lambda _shape: 4, ravel=lambda values: values)
+        engine = node_mod.PrintVisionEngine(model_path=__file__)
+        with mock.patch.dict("sys.modules", {"numpy": numpy, "onnxruntime": mock.Mock(InferenceSession=Session)}):
+            for output, score in (([0.9], 0.9), ([0.2, 0.8], 0.8), ([3.0], None), ([0.1, 0.9, 0.5], None), ([300.0, 310.0] * 40, None)):
+                with self.subTest(output=output[:3]):
+                    Session.output = output
+                    found = engine._try_onnx_infer(b"\0\1\2\3", 0.65)
+                    self.assertEqual(found and found["score"], score)
+
+
+class TestFleetWatcher(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = "printing"
+        self.pictures = 0
+        self.picture: Any = None
+        self.watcher = fleet_mod.PrintFarmFleetAI(
+            camera_url="http://127.0.0.1:9/cam", moonraker_url="http://127.0.0.1:9", http_client_fn=self._printer
+        )
+        self.watcher._fetch_picture = self._camera
+
+    def _printer(self, _method: str, url: str, *_args: Any) -> tuple[int, str]:
+        return (200, json.dumps({"result": {"status": {"print_stats": {"state": self.state}}}})) if "print_stats" in url else (200, "{}")
+
+    def _camera(self, _url: str) -> bytes:
+        self.pictures += 1
+        if isinstance(self.picture, Exception):
+            raise self.picture
+        return self.picture or b"\xff\xd8%d" % self.pictures
+
+    def _told(self) -> list[str]:
+        return [a["kind"] for a in reversed(self.watcher.alerts)]
+
+    def test_no_picture_is_fetched_while_nothing_is_printed(self) -> None:
+        self.state = "standby"
+        self.assertEqual({self.watcher.check_camera() for _ in range(5)}, {30.0})
+        self.assertEqual(self.pictures, 0)
+        self.state = "printing"
+        self.watcher.check_camera()
+        self.assertEqual(self.pictures, 1)
+
+    def test_less_often_while_calm(self) -> None:
+        looks = {"score": 0.0, "is_failure": False, "label": "ok", "reason": ""}
+        self.watcher._watch.look = lambda *_args, **_kw: dict(looks)
+        waits = [self.watcher.check_camera() for _ in range(30)]
+        self.assertEqual((waits[0], waits[15], waits[-1]), (15.0, 30.0, 60.0))
+        looks["score"] = 0.5
+        self.assertEqual(self.watcher.check_camera(), 15.0)
+
+    def test_a_dark_frozen_or_missing_camera_is_told_once_and_only_while_printing(self) -> None:
+        for name, picture in (("dark", None), ("frozen", b"\xff\xd8same"), ("no_answer", OSError("timed out"))):
+            for state, told in (("printing", ["camera_problem"]), ("standby", [])):
+                with self.subTest(name=name, state=state):
+                    self.setUp()
+                    self.state, self.picture = state, picture
+                    if name == "dark":
+                        self.watcher._watch.look = lambda *_args, **_kw: {"score": 0.0, "is_failure": False, "label": "dark", "reason": ""}
+                    for _ in range(3):
+                        self.watcher.check_camera()
+                    self.watcher._same_since -= fleet_mod.FROZEN_AFTER_SEC
+                    for _ in range(4):
+                        self.watcher.check_camera()
+                    self.assertEqual(self._told(), told)
+                    self.assertEqual(self.watcher.failure_streak, 0)
+                    if told:
+                        self.assertEqual(self.watcher.status()["camera"], name)
+
+    def test_a_detection_is_told_even_if_nothing_is_paused(self) -> None:
+        self.watcher._watch.look = lambda *_args, **_kw: {
+            "score": 0.9, "is_failure": True, "label": "looks_different", "reason": "9% of the picture changed"
+        }
+        for _ in range(5):
+            self.watcher.check_camera()
+        self.assertEqual((self._told(), self.watcher.pause_triggered_count), (["print_failure_alert"], 0))
+        self.assertIn("cannot tell whether the print failed", self.watcher.alerts[0]["message"])
+
+    def test_a_picture_from_the_hub_never_pauses_the_printer_of_the_watcher(self) -> None:
+        self.watcher.auto_pause = True
+        with mock.patch.object(fleet_mod.PictureWatch, "look", return_value={"score": 0.9, "is_failure": True, "label": "looks_different"}):
+            for _ in range(5):
+                self.assertTrue(self.watcher.judge_picture(b"x", printer_id="another")["is_failure"])
+        self.assertEqual((self.watcher.pause_triggered_count, self._told(), self.watcher.failure_streak), (0, [], 0))
+
+    def test_one_picture_of_a_live_stream_is_enough(self) -> None:
+        class Stream:
+            sent = 0
+
+            def read(self, count: int) -> bytes:
+                self.sent += 1
+                return (b"--frame\r\n\xff\xd8" + b"a" * 9000 + b"\xff" if self.sent == 1 else b"\xd9\r\n--frame" + b"b" * count)
+
+        stream = Stream()
+        self.assertEqual(self.watcher._first_picture(stream), b"\xff\xd8" + b"a" * 9000 + b"\xff\xd9")
+        self.assertEqual(stream.sent, 2)
 
 
 if __name__ == "__main__":
