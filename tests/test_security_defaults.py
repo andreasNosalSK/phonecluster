@@ -553,6 +553,16 @@ int main(int argc, char **argv) {
     def test_guard_exits_with_rpc_server_and_loopback_mode_skips_it(self) -> None:
         self.assertEqual(self._helper("llama-rpc-start", str(self.tmp / "llama"), str(self.port)).returncode, 0)
         fields = (self.logs / f"llama-rpc-{self.port}.pid").read_text().split()
+        guard_status = Path(f"/proc/{fields[3]}/status")
+
+        def wakeups() -> str:
+            return next(line for line in guard_status.read_text().splitlines() if line.startswith("voluntary_ctxt"))
+
+        deadline, seen, now = time.monotonic() + 15.0, "", wakeups()
+        while seen != now and time.monotonic() < deadline:  # just after the start it may still be busy
+            time.sleep(2.2)
+            seen, now = now, wakeups()
+        self.assertEqual(seen, now, "an idle guard must sleep, not look around every second")
         os.kill(int(fields[0]), 9)
         deadline = time.monotonic() + 5.0
         while self._alive(int(fields[3])) and time.monotonic() < deadline:
