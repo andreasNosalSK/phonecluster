@@ -37,6 +37,7 @@ import operator
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -3950,6 +3951,7 @@ class PrintFarmHub:
         mqtt_port: int = 1883,
         mqtt_username: str = "",
         mqtt_password: str = "",
+        ha_mqtt_discovery: bool = True,
         services_env: str | None = None,
         http_client_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
         http_bytes_fn: Callable[[str, str, dict[str, str], bytes, float], tuple[int, bytes, str]] | None = None,
@@ -4027,6 +4029,7 @@ class PrintFarmHub:
 
         self._load_state()
         self._outbox = _AlertOutbox(self)
+        self._mqtt = _MqttLink(self, discovery=ha_mqtt_discovery)
         for entry in discover_service_entries(ai_vision_workers, _AI_WORKER_SERVICE_KEYS, services_env=services_env):
             try:
                 worker_payload: dict[str, Any] = {
@@ -4297,37 +4300,9 @@ class PrintFarmHub:
             "message": redact_url(message),
             **redact_secrets(extra or {}),
         }
-        if self._outbox.add(rec, webhook_url or self.alert_webhook_url) and self.mqtt_host:
-            self._send_mqtt_alert(rec)
+        if self._outbox.add(rec, webhook_url or self.alert_webhook_url):
+            self._mqtt.alert(rec)
         return rec
-
-    def _send_mqtt_alert(self, rec: dict[str, Any]) -> None:
-        ok_mh, _err_mh = is_host_safe(
-            self.mqtt_host,
-            self.mqtt_port,
-            allow_public=self.allow_public_urls,
-            allow_loopback=True,
-        )
-        if ok_mh:
-            # Not through mosquitto_pub: its command line would show the password to every process.
-            try:
-                sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
-                try:
-                    sock.sendall(
-                        mqtt_encode_connect(
-                            f"pc-hub-pub-{secrets.token_hex(3)}",
-                            username=self.mqtt_username,
-                            password=self.mqtt_password,
-                            keepalive=15,
-                        )
-                    )
-                    sock.recv(16)
-                    sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
-                    sock.sendall(mqtt_encode_disconnect())
-                finally:
-                    sock.close()
-            except OSError:
-                pass
 
     # ------------------------------------------------------------------
     # Fleet Summary, Air Quality Hub Sync & Batch Safe-To-Enter
@@ -5604,6 +5579,7 @@ class PrintFarmHub:
     def start_background_threads(self) -> None:
         self._stop.clear()
         self._outbox.start()
+        self._mqtt.start()
         if self._poll_thread is None or not self._poll_thread.is_alive():
             self._poll_thread = threading.Thread(target=self._poll_loop, name="printfarm-hub-poll", daemon=True)
             self._poll_thread.start()
@@ -5614,6 +5590,13 @@ class PrintFarmHub:
     def stop_background_threads(self) -> None:
         self._stop.set()
         self._outbox.stop()
+        self._mqtt.stop()
+
+    def _poll_and_tell(self, printer_id: str) -> None:
+        try:
+            self.poll_printer(printer_id)
+        finally:
+            self._mqtt.look_at(printer_id)
 
     def _in_background(
         self, printer_ids: list[str], busy: set[str], slots: threading.BoundedSemaphore, check: Callable[[str], Any]
@@ -5649,7 +5632,7 @@ class PrintFarmHub:
         while not self._stop.is_set():
             with self._lock:
                 pids = list(self.printers.keys())
-            self._in_background(pids, busy, self._poll_slots, self.poll_printer)
+            self._in_background(pids, busy, self._poll_slots, self._poll_and_tell)
             self._stop.wait(self.poll_interval_sec)
 
     def _scheduled_ai_check(self, printer_id: str) -> None:
@@ -5693,6 +5676,8 @@ class PrintFarmHub:
                     "go2rtc": redact_url(self.go2rtc_url) if self.go2rtc_url else "",
                     "ai_supervisor": redact_url(self.ai_supervisor_url) if self.ai_supervisor_url else "",
                     "mqtt_configured": bool(self.mqtt_host),
+                    "mqtt_connected": self._mqtt.connected,
+                    "mqtt_error": self._mqtt.error,
                     "alert_webhook_configured": bool(self.alert_webhook_url),
                     "alert_channel": _alert_channel(self.alert_webhook_url) if self.alert_webhook_url else "",
                     "alerts_waiting": self._outbox.waiting(),
@@ -5796,7 +5781,15 @@ class _AlertOutbox:
         self._saved_at = -ALERT_SAVE_EVERY_SEC
         self._writing = threading.Lock()
         self.last_error = ""
+        self.ha_printers: frozenset[str] = frozenset()  # those that the MQTT broker has entities of
         self._load()
+
+    def keep_ha_printers(self, printer_ids: frozenset[str]) -> None:
+        with self._news:
+            if printer_ids != self.ha_printers:
+                self.ha_printers = printer_ids
+                self._save_soon_locked()
+                self._start_locked()
 
     def waiting(self) -> int:
         return len(self._unsent)
@@ -5919,6 +5912,7 @@ class _AlertOutbox:
                 state = {
                     "alerts": list(self._hub.alerts)[:ALERTS_KEPT],
                     "unsent": [x["rec"] for x in self._unsent if x["url"] == self._hub.alert_webhook_url],
+                    "ha_printers": sorted(self.ha_printers),
                 }
             if path is not None:
                 try:
@@ -5948,10 +5942,287 @@ class _AlertOutbox:
             _keep_damaged(path, exc)
             return
         self._hub.alerts.extend(usable(state.get("alerts"))[:ALERTS_KEPT])
+        shown = state.get("ha_printers")
+        self.ha_printers = frozenset(x for x in (shown if isinstance(shown, list) else []) if isinstance(x, str) and _PRINTER_ID_RE.fullmatch(x))
         if self._hub.alert_webhook_url:
             self._unsent = [
                 {"rec": a, "url": self._hub.alert_webhook_url} for a in usable(state.get("unsent"))[-MAX_UNSENT_ALERTS:]
             ]
+
+
+# ---------------------------------------------------------------------------
+# MQTT: Alerts, and the Printers as Home Assistant Devices (Read-Only)
+# ---------------------------------------------------------------------------
+
+MQTT_KEEPALIVE_SEC = 45.0
+MQTT_RETRY_SEC = (2.0, 300.0)  # the first and the longest wait before another try to connect
+MQTT_ALERT_MAX_AGE_SEC = 3600.0  # an automation should not act on something that is long over
+_HA_ONLINE_TOPIC = "phonecluster/printfarm/status"
+# (key, name, unit, device class, state class, icon)
+_HA_SENSORS = (
+    ("state", "State", None, None, None, "mdi:printer-3d"),
+    ("progress", "Progress", "%", None, "measurement", "mdi:progress-clock"),
+    ("time_left", "Time Left", "min", "duration", "measurement", "mdi:timer-sand"),
+    ("nozzle_temp", "Nozzle Temperature", "°C", "temperature", "measurement", "mdi:printer-3d-nozzle-heat"),
+    ("bed_temp", "Bed Temperature", "°C", "temperature", "measurement", "mdi:radiator"),
+    ("file", "File", None, None, None, "mdi:file-outline"),
+)
+
+
+def _ha_discovery(printer: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The Home Assistant MQTT Discovery topics and configs of one printer."""
+    pid = printer["id"]
+    node = f"phonecluster_printfarm_{pid}"
+    common = {
+        "state_topic": f"phonecluster/printfarm/{pid}/state",
+        "availability_topic": _HA_ONLINE_TOPIC,
+        "device": {
+            "identifiers": [node],
+            "name": str(printer.get("name") or pid),
+            "manufacturer": str(printer.get("brand") or "PhoneCluster"),
+            "model": str(printer.get("model") or "3D printer"),
+        },
+    }
+    configs: list[tuple[str, dict[str, Any]]] = []
+    for key, name, unit, device_class, state_class, icon in _HA_SENSORS:
+        extra = {"unit_of_measurement": unit, "device_class": device_class, "state_class": state_class}
+        configs.append((f"homeassistant/sensor/{node}/{key}/config", {
+            "name": name,
+            "unique_id": f"{node}_{key}",
+            "value_template": f"{{{{ value_json.{key} | default(none) }}}}",
+            "icon": icon,
+            **{k: v for k, v in extra.items() if v is not None},
+            **common,
+        }))
+    configs.append((f"homeassistant/binary_sensor/{node}/online/config", {
+        "name": "Online",
+        "unique_id": f"{node}_online",
+        "value_template": "{{ 'ON' if value_json.online else 'OFF' }}",
+        "device_class": "connectivity",
+        **common,
+    }))
+    return configs
+
+
+def _ha_state(printer: dict[str, Any], before: dict[str, Any]) -> dict[str, Any]:
+    """What Home Assistant shows of a printer, so rounded that sensor noise is no change."""
+    telem = printer.get("telemetry") if isinstance(printer.get("telemetry"), dict) else {}
+    state = str(telem.get("state") or printer.get("state") or "offline").lower()
+    online = state != "offline" and bool(telem.get("online", True))
+    busy = state in {"printing", "paused"}
+
+    def degrees(source: str, key: str) -> int | None:
+        now, old = _safe_float(telem.get(source)), before.get(key)
+        if now is None or not online:
+            return None
+        return old if old is not None and abs(now - old) < 0.8 else round(now)
+
+    left = _safe_float(telem.get("remaining_sec", telem.get("time_remaining_sec")))
+    return {
+        "state": state,
+        "online": online,
+        "progress": int(_safe_float(telem.get("progress_pct"), 0.0) or 0.0) if online else None,
+        "time_left": max(0, math.ceil(left / 60)) if busy and left is not None else None,
+        "nozzle_temp": degrees("nozzle_temp", "nozzle_temp"),
+        "bed_temp": degrees("bed_temp", "bed_temp"),
+        "file": str(telem.get("filename") or "")[:180] or None,
+    }
+
+
+class _MqttLink:
+    """The one connection to the MQTT broker. It only sends: nothing that arrives there can command a printer."""
+
+    def __init__(self, hub: PrintFarmHub, *, discovery: bool) -> None:
+        self._hub = hub
+        self._discovery = discovery
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._bell: socket.socket | None = None
+        self._alerts: collections.deque[tuple[float, dict[str, Any]]] = collections.deque(maxlen=MAX_UNSENT_ALERTS)
+        self._sent: dict[str, dict[str, Any]] = {}
+        self._announced: dict[str, str] = {}
+        self._client_id = f"pc-printfarm-hub-{secrets.token_hex(4)}"
+        self.connected = False
+        self.error = ""
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._hub.mqtt_host or self._hub._stop.is_set() or (self._thread is not None and self._thread.is_alive()):
+                return
+            thread = threading.Thread(target=self._run, name="printfarm-hub-mqtt", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # the phone has no room for another thread now: the next alert tries again
+                return
+            self._thread = thread
+
+    def stop(self) -> None:
+        self.wake()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(2.0)  # it says goodbye, so that Home Assistant shows the printers as unavailable
+
+    def alert(self, rec: dict[str, Any]) -> None:
+        if self._hub.mqtt_host:
+            self._alerts.append((time.monotonic(), rec))
+            self.start()
+            self.wake()
+
+    def wake(self) -> None:
+        with self._lock:
+            if self._bell is not None:
+                try:
+                    self._bell.send(b"x")
+                except OSError:  # full: it is about to wake up anyway
+                    pass
+
+    def look_at(self, printer_id: str) -> None:
+        """Wake the thread if Home Assistant should hear about this printer."""
+        if not (self.connected and self._discovery):
+            return
+        with self._hub._lock:
+            printer = self._hub.printers.get(printer_id)
+            before = self._sent.get(printer_id)
+            news = (printer is None) != (before is None) or (printer is not None and _ha_state(printer, before or {}) != before)
+        if news:
+            self.wake()
+
+    def _run(self) -> None:
+        stop = self._hub._stop
+        ear, bell = socket.socketpair()
+        bell.setblocking(False)
+        ear.setblocking(False)
+        with self._lock:
+            self._bell = bell
+        wait = MQTT_RETRY_SEC[0]
+        try:
+            while not stop.is_set():
+                started = time.monotonic()
+                try:
+                    with self._connect() as sock:
+                        self.connected, self.error = True, ""
+                        self._serve(sock, ear)
+                except Exception as exc:
+                    self.error = scrub_text(str(exc), (self._hub.mqtt_password,))[:200] or type(exc).__name__
+                finally:
+                    self.connected = False
+                if time.monotonic() - started > 60:
+                    wait = MQTT_RETRY_SEC[0]
+                stop.wait(wait)
+                wait = min(wait * 2, MQTT_RETRY_SEC[1])
+        finally:
+            with self._lock:
+                self._bell = None
+            bell.close()
+            ear.close()
+
+    def _connect(self) -> socket.socket:
+        hub = self._hub
+        ok, why = is_host_safe(hub.mqtt_host, hub.mqtt_port, allow_public=hub.allow_public_urls, allow_loopback=True)
+        if not ok:
+            raise OSError(why)
+        # Clean session; the last will, which the broker sends when this connection breaks, is kept there ("retained").
+        flags = 0x02 | 0x04 | 0x20
+        payload = _mqtt_str(self._client_id) + _mqtt_str(_HA_ONLINE_TOPIC) + _mqtt_str("offline")
+        if hub.mqtt_username:
+            flags |= 0x80
+            payload += _mqtt_str(hub.mqtt_username)
+            if hub.mqtt_password:
+                flags |= 0x40
+                payload += _mqtt_str(hub.mqtt_password)
+        body = b"\x00\x04MQTT\x04" + bytes([flags]) + struct.pack("!H", int(MQTT_KEEPALIVE_SEC * 2)) + payload
+        sock = socket.create_connection((hub.mqtt_host.strip("[]"), hub.mqtt_port), timeout=5.0)
+        try:
+            sock.sendall(b"\x10" + mqtt_encode_remaining_length(len(body)) + body)
+            code = self._answer(sock, "CONNACK").get("return_code")
+            if code != 0:
+                raise OSError(f"the MQTT broker refused the login (code {code})")
+        except BaseException:
+            sock.close()
+            raise
+        return sock
+
+    @staticmethod
+    def _answer(sock: socket.socket, kind: str) -> dict[str, Any]:
+        """Wait for one kind of packet. The broker sends nothing else: there is no subscription."""
+        deadline = time.monotonic() + 10.0
+        buf = b""
+        while True:
+            sock.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            packets, buf = mqtt_decode_packets(buf + chunk)
+            for packet in packets:
+                if packet["type"] == kind:
+                    return packet
+            if len(buf) > 65536 or time.monotonic() > deadline:
+                raise OSError("the MQTT broker sent no usable answer")
+
+    def _serve(self, sock: socket.socket, ear: socket.socket) -> None:
+        self._sent = {}  # a broker that was restarted may have lost everything: tell it all again
+        self._announced = {}
+        online = mqtt_encode_publish(_HA_ONLINE_TOPIC, "online", retain=True)
+        next_ping = 0.0
+        while not self._hub._stop.is_set():
+            if time.monotonic() >= next_ping:
+                # "online" each time: the will of an earlier connection may arrive after this one was made.
+                self._tell(sock, online)
+                next_ping = time.monotonic() + MQTT_KEEPALIVE_SEC
+            else:
+                self._tell(sock)
+            ready, _, _ = select.select([sock, ear], [], [], max(0.0, next_ping - time.monotonic()))
+            if ear in ready:
+                ear.recv(4096)
+            if sock in ready and not sock.recv(4096):
+                raise OSError("the MQTT broker closed the connection")
+        sock.settimeout(1.0)
+        sock.sendall(mqtt_encode_publish(_HA_ONLINE_TOPIC, "offline", retain=True) + mqtt_encode_disconnect())
+
+    def _tell(self, sock: socket.socket, first: bytes = b"") -> None:
+        """Send what is new, together with `first`."""
+        out = bytearray(first)
+        shown = self._hub._outbox.ha_printers
+        with self._hub._lock:
+            printers = {pid: dict(p) for pid, p in self._hub.printers.items()} if self._discovery else {}
+            states = {pid: _ha_state(p, self._sent.get(pid) or {}) for pid, p in printers.items()}
+        self._hub._outbox.keep_ha_printers(shown | frozenset(printers))
+        gone = shown - frozenset(printers)
+        for pid in sorted(gone):
+            self._announced.pop(pid, None)
+            for topic, _config in _ha_discovery({"id": pid}):
+                out += mqtt_encode_publish(topic, b"", retain=True)  # empty: Home Assistant removes it
+            out += mqtt_encode_publish(f"phonecluster/printfarm/{pid}/state", b"", retain=True)
+        for pid, printer in printers.items():
+            configs = _ha_discovery(printer)
+            about = json.dumps(configs[0][1]["device"])
+            if self._announced.get(pid) != about:
+                for topic, config in configs:
+                    out += mqtt_encode_publish(topic, json.dumps(config), retain=True)
+                self._announced[pid] = about
+            if states[pid] != self._sent.get(pid):
+                out += mqtt_encode_publish(f"phonecluster/printfarm/{pid}/state", json.dumps(states[pid]), retain=True)
+        oldest = time.monotonic() - MQTT_ALERT_MAX_AGE_SEC
+        alerts = list(self._alerts)
+        for made_at, rec in alerts:
+            if made_at >= oldest:
+                out += mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0)
+        # The answer to a ping shows that the broker has got everything before it.
+        confirm = bool(first or alerts or gone)
+        if confirm:
+            out += MQTT_PINGREQ
+        if out:
+            sock.settimeout(10.0)
+            sock.sendall(bytes(out))
+        if confirm:
+            self._answer(sock, "PINGRESP")
+            self._hub._outbox.keep_ha_printers(frozenset(printers))
+            for item in alerts:
+                try:
+                    self._alerts.remove(item)
+                except ValueError:
+                    pass
+        self._sent = states
 
 
 # ---------------------------------------------------------------------------
@@ -7396,6 +7667,7 @@ def main() -> None:
         mqtt_port=int(os.environ.get("MQTT_PORT") or os.environ.get("PHONECLUSTER_MQTT_PORT") or "1883"),
         mqtt_username=os.environ.get("MQTT_USERNAME") or os.environ.get("PHONECLUSTER_MQTT_USERNAME", ""),
         mqtt_password=os.environ.get("MQTT_PASSWORD") or os.environ.get("PHONECLUSTER_MQTT_PASSWORD", ""),
+        ha_mqtt_discovery=os.environ.get("HA_MQTT_DISCOVERY", "TRUE").strip().upper() in {"1", "TRUE", "YES"},
     )
     hub.start_background_threads()
     if not resolve_api_token():

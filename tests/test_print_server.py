@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -218,6 +220,232 @@ class TestAlertDelivery(HubCase):
         hub._emit_alert("print_failed", "one")
         wait_for(lambda: hub._outbox.last_error, "the reason")
         self.assertIn("SSRF blocked", hub.status()["integrations"]["alert_error"])
+
+
+class Broker:
+    """A small MQTT broker on loopback that keeps retained messages, as a real one does."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.retained: dict[str, bytes] = {}
+        self.messages: list[tuple[str, bytes]] = []
+        self.logins: list[dict[str, Any]] = []
+        self.other_packets: list[int] = []
+        self.refuse = 0
+        self.silent = False
+        self._conns: list[socket.socket] = []
+        self._server = socket.create_server(("127.0.0.1", 0))
+        self.port = self._server.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+        test.addCleanup(self.close)
+
+    def close(self) -> None:
+        # shutdown() ends an accept() that waits; close() alone does not.
+        try:
+            self._server.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._server.close()
+        self.drop_all()
+
+    def drop_all(self) -> None:
+        for conn in self._conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def json(self, topic: str) -> Any:
+        return json.loads(self.retained[topic]) if topic in self.retained else None
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                return
+            self._conns.append(conn)
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        will: tuple[str, bytes] | None = None
+        with conn, conn.makefile("rb") as stream:
+            try:
+                while True:
+                    head = stream.read(1)
+                    if not head:
+                        break
+                    size, shift = 0, 0
+                    while True:
+                        byte = stream.read(1)[0]
+                        size |= (byte & 0x7F) << shift
+                        shift += 7
+                        if not byte & 0x80:
+                            break
+                    body = stream.read(size)
+                    kind = head[0] >> 4
+                    if kind == 1:
+                        texts, pos = [], 10
+                        while pos < len(body):
+                            length = struct.unpack("!H", body[pos:pos + 2])[0]
+                            texts.append(body[pos + 2:pos + 2 + length])
+                            pos += 2 + length
+                        will = (texts[1].decode(), texts[2])
+                        self.logins.append({"flags": body[7], "login": texts[3:]})
+                        conn.sendall(bytes([0x20, 2, 0, self.refuse]))
+                        if self.refuse:
+                            will = None
+                            break
+                    elif kind == 3:
+                        length = struct.unpack("!H", body[:2])[0]
+                        self._keep(body[2:2 + length].decode(), body[2 + length:], bool(head[0] & 1))
+                    elif kind == 12:
+                        if not self.silent:
+                            conn.sendall(b"\xd0\x00")
+                    elif kind == 14:
+                        will = None
+                        break
+                    else:
+                        self.other_packets.append(kind)
+            except (OSError, IndexError):
+                pass
+        if will is not None:
+            self._keep(will[0], will[1], True)
+
+    def _keep(self, topic: str, payload: bytes, retain: bool) -> None:
+        if retain and payload:
+            self.retained[topic] = payload
+        elif retain:
+            self.retained.pop(topic, None)
+        self.messages.append((topic, payload))
+
+
+class TestHomeAssistant(HubCase):
+    ONLINE = "phonecluster/printfarm/status"
+    STATE = "phonecluster/printfarm/a/state"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.broker = Broker(self)
+
+    def connected_hub(self, **settings: Any) -> Any:
+        hub = self.make_hub(mqtt_host="127.0.0.1", mqtt_port=self.broker.port, poll_interval_sec=3600, **settings)
+        hub._mqtt.start()
+        wait_for(lambda: hub._mqtt.connected, "the connection")
+        return hub
+
+    def report(self, hub: Any, printer_id: str = "a", **telemetry: Any) -> None:
+        with mock.patch.object(hub.drivers["moonraker"], "poll", lambda _printer: {"online": True, "state": "printing", **telemetry}):
+            hub._poll_and_tell(printer_id)
+
+    def test_a_printer_becomes_a_device_with_sensors(self) -> None:
+        hub = self.connected_hub(mqtt_username="phonecluster", mqtt_password="pw-very-secret")
+        self.add_printer(hub, name="Küche", api_key="printer-secret")
+        self.report(hub, nozzle_temp=209.6, bed_temp=60.1, progress_pct=41.7, remaining_sec=3601, filename="vase.gcode")
+        wait_for(lambda: (self.broker.json(self.STATE) or {}).get("progress") == 41, "the state")
+        self.assertEqual(self.broker.json(self.STATE), {
+            "state": "printing", "online": True, "progress": 41, "time_left": 61, "nozzle_temp": 210, "bed_temp": 60, "file": "vase.gcode",
+        })
+        self.assertEqual(self.broker.retained[self.ONLINE], b"online")
+        self.assertEqual(self.broker.logins[0]["login"], [b"phonecluster", b"pw-very-secret"])
+        sensors = [t for t in self.broker.retained if t.startswith("homeassistant/")]
+        self.assertEqual(sorted(t.split("/")[3] for t in sensors),
+                         ["bed_temp", "file", "nozzle_temp", "online", "progress", "state", "time_left"])
+        for topic in sensors:
+            config = self.broker.json(topic)
+            self.assertEqual((config["state_topic"], config["availability_topic"]), (self.STATE, self.ONLINE))
+            self.assertEqual(config["device"]["name"], "Küche")
+            self.assertNotIn("command_topic", config)
+        everything = b"".join(payload for _topic, payload in self.broker.messages)
+        self.assertNotIn(b"secret", everything)
+
+    def test_only_changes_are_sent_over_one_connection(self) -> None:
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        self.report(hub, nozzle_temp=209.6, progress_pct=10.0)
+        wait_for(lambda: self.broker.json(self.STATE), "the state")
+        before = len(self.broker.messages)
+        for noise in (209.9, 209.5, 210.2, 209.7):
+            self.report(hub, nozzle_temp=noise, progress_pct=10.4)
+        self.report(hub, nozzle_temp=215.0, progress_pct=10.4)
+        wait_for(lambda: self.broker.json(self.STATE)["nozzle_temp"] == 215, "the change")
+        self.assertEqual([t for t, _ in self.broker.messages[before:]], [self.STATE])
+        self.assertEqual(len(self.broker.logins), 1)
+
+    def test_a_removed_printer_disappears_also_when_the_broker_was_away(self) -> None:
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        self.add_printer(hub, "b")
+        hub._mqtt.wake()
+        wait_for(lambda: self.broker.json("phonecluster/printfarm/b/state"), "both printers")
+        hub.delete_printer("a")
+        hub._mqtt.wake()
+        wait_for(lambda: not [t for t in self.broker.retained if "/a/" in t or "farm_a/" in t], "the removal of a")
+        hub.stop_background_threads()
+        hub.delete_printer("b")
+        again = self.connected_hub()
+        wait_for(lambda: set(self.broker.retained) == {self.ONLINE}, "the removal of b")
+        self.add_printer(again)
+        again._mqtt.wake()
+        wait_for(lambda: "homeassistant/sensor/phonecluster_printfarm_a/state/config" in self.broker.retained, "a, added again")
+
+    def test_switched_off_it_only_sends_alerts_and_cleans_up(self) -> None:
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        hub._mqtt.wake()
+        wait_for(lambda: self.broker.json(self.STATE), "the printer")
+        hub.stop_background_threads()
+        again = self.connected_hub(ha_mqtt_discovery=False)
+        wait_for(lambda: set(self.broker.retained) == {self.ONLINE}, "the removal")
+        again._emit_alert("print_failed", "it broke")
+        wait_for(lambda: "printfarm/hub/alert" in [t for t, _ in self.broker.messages], "the alert")
+
+    def test_last_will_and_goodbye(self) -> None:
+        hub = self.connected_hub()
+        wait_for(lambda: self.broker.retained.get(self.ONLINE) == b"online", "online")
+        hub.stop_background_threads()
+        wait_for(lambda: self.broker.retained.get(self.ONLINE) == b"offline", "the goodbye")
+        self.assertEqual(self.broker.logins[0]["flags"] & 0x24, 0x24, "a will that the broker keeps")
+
+    def test_it_connects_again_and_loses_no_alert(self) -> None:
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        with mock.patch.object(hub_mod, "MQTT_RETRY_SEC", (0.05, 0.05)):
+            hub._mqtt.wake()
+            wait_for(lambda: self.broker.json(self.STATE), "the printer")
+            self.broker.retained.clear()
+            self.broker.silent = True  # takes messages and dies without having handled them
+            hub._emit_alert("print_failed", "it broke")
+            wait_for(lambda: "printfarm/hub/alert" in [t for t, _ in self.broker.messages], "the first try")
+            self.broker.messages.clear()
+            self.broker.silent = False
+            self.broker.drop_all()
+            wait_for(lambda: "printfarm/hub/alert" in [t for t, _ in self.broker.messages], "the alert again", 25)
+        wait_for(lambda: self.broker.json(self.STATE), "the state again")
+        wait_for(lambda: not hub._mqtt._alerts, "the confirmation")
+
+    def test_a_refused_login_is_shown_and_not_repeated_quickly(self) -> None:
+        self.broker.refuse = 5
+        hub = self.make_hub(mqtt_host="127.0.0.1", mqtt_port=self.broker.port)
+        with mock.patch.object(hub_mod, "MQTT_RETRY_SEC", (30.0, 30.0)):
+            hub._mqtt.start()
+            wait_for(lambda: hub._mqtt.error, "the reason")
+            for number in range(5):
+                hub._emit_alert("test", str(number))
+        self.assertIn("refused the login", hub.status()["integrations"]["mqtt_error"])
+        self.assertEqual(len(self.broker.logins), 1)
+
+    def test_nothing_runs_without_a_broker(self) -> None:
+        hub = self.make_hub()
+        hub.start_background_threads()
+        hub._emit_alert("test", "hello")
+        self.assertIsNone(hub._mqtt._thread)
+
+    def test_it_never_subscribes(self) -> None:
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        hub._emit_alert("test", "hello")
+        wait_for(lambda: not hub._mqtt._alerts, "the alert")
+        self.assertEqual(self.broker.other_packets, [])
 
 
 if __name__ == "__main__":
