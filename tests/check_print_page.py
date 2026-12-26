@@ -108,23 +108,32 @@ class PrintPage(unittest.TestCase):
                         self.assertEqual(self.page.evaluate(SMALL_TARGETS), [])
 
     def test_bed_is_clear_names_the_job_that_starts_and_tells_the_hub(self) -> None:
-        self.open(prepare=lambda hub: hub.printers[1].update(last_print_id="print-7"))
+        self.open()
         key = self.card("Prusa CORE One").locator(".bigkey")
         expect(key).to_contain_text("Bed is clear")
         expect(key).to_contain_text("Then starts: hinge_set_v3")
         key.click()
         expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3")
-        self.assertEqual(self.calls(), [("POST", "/api/printers/prusa-core-one/bed-clear", {"print_id": "print-7", "job_id": "job-a"})])
+        self.assertEqual(self.calls(), [("POST", "/api/printers/prusa-core-one/bed-clear", {"print_id": "print-1", "job_id": "job-a"})])
 
-    def test_a_printer_that_does_not_start_by_itself_says_so(self) -> None:
-        self.open(prepare=lambda hub: hub.printers[1].update(auto_next=False))
+    def test_a_page_left_open_since_an_older_print_starts_nothing(self) -> None:
+        self.open()
+        self.hub.printers[1]["last_print_id"] = "print-later"
+        self.card("Prusa CORE One").locator(".bigkey").click()
+        expect(self.page.locator("#toast")).to_contain_text("please look at the bed again")
+        self.assertFalse(self.hub.printers[1]["bed_clear"])
+
+    def test_where_nobody_confirmed_the_bed_the_page_asks_before_it_starts(self) -> None:
+        """Without auto_next the hub says bed_clear, but nobody has looked."""
+        self.open(prepare=lambda hub: hub.printers[1].update(auto_next=False, bed_clear=True))
         key = self.card("Prusa CORE One").locator(".bigkey")
-        expect(key).to_contain_text("you start it: hinge_set_v3")
-        key.click()
         expect(key).to_contain_text("Start hinge_set_v3")
-        key.click()  # the bed was just confirmed: no second question
-        expect(self.card("Prusa CORE One").locator(".bigkey")).not_to_contain_text("hinge_set_v3")
-        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/prusa-core-one/bed-clear", "/api/queue/job-a/start"])
+        key.click()
+        expect(self.card("Prusa CORE One").get_by_role("button", name="Not yet")).to_be_focused()
+        self.assertEqual(self.calls(), [])
+        self.card("Prusa CORE One").get_by_role("button", name="Yes, start").click()
+        expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3 starts on Prusa CORE One")
+        self.assertEqual([c[1] for c in self.calls()], ["/api/queue/job-a/start"])
 
     def test_the_hub_says_why_nothing_started(self) -> None:
         self.open()
@@ -245,15 +254,28 @@ class PrintPage(unittest.TestCase):
         expect(rows).to_have_text(["lamp_shade_vase_mode", "desk_hook_x6", "hinge_set_v3"])
         self.assertEqual([j["id"] for j in self.hub.queue if j["status"] == "queued"], ["job-c", "job-b", "job-a"])
 
-    def test_a_job_for_any_printer_starts_only_after_a_look_at_the_named_bed(self) -> None:
-        self.open(view="queue")
-        go = self.page.get_by_role("button", name="Start desk_hook_x6")
-        go.click()
-        expect(self.page.locator("#q-wait")).to_contain_text("Bed of Sovol SV08 is clear: start")
+    def test_a_job_for_any_printer_asks_which_bed_is_clear(self) -> None:
+        self.open(view="queue", prepare=lambda hub: hub.printers[1].update(material="PLA"))
+        self.page.get_by_role("button", name="Start desk_hook_x6").click()
+        row = self.page.locator("#q-wait .job", has_text="desk_hook_x6")
+        expect(row).to_contain_text("Which bed is clear?")
+        expect(row.get_by_role("button", name="Not now")).to_be_focused()
+        self.update()
+        self.assertEqual(row.locator("button.main").all_text_contents(), ["Prusa CORE One", "Sovol SV08"])
         self.assertEqual(self.calls(), [])
-        go.click()
+        row.get_by_role("button", name="Sovol SV08").click()
         expect(self.page.locator("#q-now")).to_contain_text("desk_hook_x6")
         self.assertEqual(self.calls(), [("POST", "/api/queue/job-b/start", {"printer_id": "sovol-sv08"})])
+
+    def test_a_file_that_was_sent_but_not_started_says_why(self) -> None:
+        self.open(view="queue")
+        self.page.route("**/upload?*", lambda route: route.fulfill(status=201, json={
+            "ok": True, "filename": "part.gcode", "print_started": False, "driver_result": {"detail": "The file was sent, but not started: the printer is printing"}}))
+        self.page.locator("#up-file").set_input_files({"name": "part.gcode", "mimeType": "text/plain", "buffer": b"G28"})
+        self.page.locator("#up-mode").select_option("print=1")
+        self.page.locator("#up-clear").check()
+        self.page.locator("#up-go").click()
+        expect(self.page.locator("#toast")).to_contain_text("not started: the printer is printing")
 
     def test_files_are_sent_with_progress(self) -> None:
         self.open(view="queue")

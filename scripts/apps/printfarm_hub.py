@@ -8128,15 +8128,20 @@ main{padding-top:16px;}
     // A file sliced for another printer of this workshop belongs there.
     return !made || isModel(p, made) || !S.status.printers.some(function(x){ return isModel(x, made); });
   }
+  // The hub only waits for a look at the bed where the next job starts by itself. Elsewhere its "clear" was never confirmed.
+  function sureClear(p) { return p.auto_next === true && p.bed_clear === true; }
   function plan(st) {
+    var by = {};
     S.next = {}; S.running = {};
     (st.queue || []).forEach(function(j){
+      by["k" + j.id] = j;
       if (j.status === "queued") {
         st.printers.forEach(function(p){ if (!S.next[p.id] && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j)))) { S.next[p.id] = j; } });
       } else if (j.status === "printing") { S.running[j.printer_id] = j; }
       // A hub that says itself which job is next knows better.
       st.printers.forEach(function(p){ if (p.next_job_id !== undefined && p.next_job_id === j.id) { S.next[p.id] = j; } });
     });
+    st.printers.forEach(function(p){ if (p.current_print !== undefined) { S.running[p.id] = p.current_print ? by["k" + p.current_print.job_id] : undefined; } });
   }
   function secondsOf(j) { return num((j.metadata || {}).estimated_time_sec); }
   function gramsOf(j) { return num((j.metadata || {}).filament_grams); }
@@ -8266,13 +8271,13 @@ main{padding-top:16px;}
       busy(p.auto_next && j ? "Starting, please wait" : "One moment");
       press(h.big, "POST", pUrl(p, "/bed-clear"), { print_id: p.last_print_id || "", job_id: j ? j.id : "" }, function(r){
         var is = (S.status.queue || []).filter(function(x){ return x.id === r.job_id; })[0] || j;
-        return !p.auto_next ? "Noted: the bed of " + p.name + " is clear" : r.started === false ? "Nothing starts on " + p.name + ": " + (r.reason || "no job fits") : is ? title(is.filename) + " starts on " + p.name : "Noted: the bed of " + p.name + " is clear";
+        return !p.auto_next ? "Noted: the bed of " + p.name + " is clear" : r.started === false ? (j || !/^no job/.test(r.reason) ? "Nothing starts on " + p.name + ": " + (/^nothing was waiting/.test(r.reason) ? "the bed was already noted as clear. Start the job yourself." : r.reason || "no job fits") : "Noted: the bed of " + p.name + " is clear") : is ? title(is.filename) + " starts on " + p.name : "Noted: the bed of " + p.name + " is clear";
       }).then(rested);
       return;
     }
     if (!j) { return; }
     var go = function(btn){ busy("Starting, please wait"); startJob(btn, j, p).then(rested); };
-    if (p.bed_clear === true) { go(h.big); return; }
+    if (sureClear(p)) { go(h.big); return; }
     sure(c, h.big, "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
   }
   function startJob(btn, j, p) {
@@ -8364,7 +8369,7 @@ main{padding-top:16px;}
       sub += hotBed;
     } else if (rest && next) {
       big = "start"; head = "Start " + title(next.filename);
-      sub = dots([secondsOf(next) ? span(secondsOf(next)) : "", p.bed_clear ? "the bed is clear" : "asks first if the bed is clear"]);
+      sub = dots([secondsOf(next) ? span(secondsOf(next)) : "", sureClear(p) ? "the bed is clear" : "asks first if the bed is clear"]);
     }
     c.big = big;
     show(h.act, !!big || c.asking || c.busy); show(h.big, (!!big || c.busy) && !c.asking); show(h.sure, !!c.asking);
@@ -8474,7 +8479,7 @@ main{padding-top:16px;}
       if (waits) {
         r.up = key("Up", "", function(){ moveJob(now(), -1, r.up); });
         r.down = key("Down", "", function(){ moveJob(now(), 1, r.down); });
-        r.go = key("Start", "", function(){ startFromQueue(now(), r.go); });
+        r.go = key("Start", "", function(){ startFromQueue(li, r.go); });
         add(r.acts, r.up, r.down, r.go);
       } else {
         r.again = key("Print again", "", function(){ press(r.again, "POST", jUrl(now(), "/again"), undefined, title(now().filename) + " waits at the end of the queue"); });
@@ -8508,18 +8513,24 @@ main{padding-top:16px;}
       attr(r.go, "aria-label", "Start " + title(j.filename));
     } else { show(r.again, S.modern && j.status !== "printing"); attr(r.again, "aria-label", "Print " + title(j.filename) + " again"); }
   }
-  function startFromQueue(j, btn) {
+  // Asks in the row itself which bed is clear: one key for each free printer that fits.
+  function startFromQueue(li, btn) {
+    var j = li.item, r = li.r;
     var fit = S.status.printers.filter(function(p){ var s = stateOf(p); return !LIVE[s] && s !== "offline" && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j))); });
+    function go(p, from) { from.textContent = "Starting"; startJob(from, j, p).then(function(){ from.textContent = from === btn ? "Start" : p.name; close(); }); }
+    function close() { if (r.ask) { var had = r.ask.contains(document.activeElement); li.removeChild(r.ask); r.ask = null; show(r.acts, true); if (had) { btn.focus(); } } }
     if (!fit.length) { toast(j.printer_id === "any" ? "No free printer fits this job" : printerName(j.printer_id) + " is busy or not reachable"); return; }
-    var p = fit.filter(function(x){ return x.bed_clear; })[0] || fit[0];
-    if (p.bed_clear || btn._sure) {
-      btn._sure = false; btn.className = ""; btn.textContent = "Starting";
-      startJob(btn, j, p).then(function(){ btn.textContent = "Start"; });
-      return;
-    }
-    btn._sure = true; btn.className = "main"; btn.textContent = "Bed of " + p.name + " is clear: start";
-    aloud(btn.textContent);
-    setTimeout(function(){ if (btn._sure) { btn._sure = false; btn.textContent = "Start"; btn.className = ""; } }, 8000);
+    if (fit.length === 1 && sureClear(fit[0])) { go(fit[0], btn); return; }
+    var one = fit.length === 1, text = one ? "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
+    r.ask = add(el("div", "acts"), el("p", "", text));
+    var keys = add(r.ask, el("div", "row")).lastChild, no = key("Not now", "", close);
+    keys.appendChild(no);
+    fit.forEach(function(p){ keys.appendChild(key(one ? "Yes, start" : p.name || p.id, "main", function(e){ go(p, e.currentTarget); })); });
+    r.ask.addEventListener("keydown", function(e){ if (e.key === "Escape") { close(); } });
+    show(r.acts, false);
+    li.appendChild(r.ask);
+    no.focus();
+    aloud(text);
   }
   function moveTo(j, place) {
     // `to` is a place in the whole list, which also holds jobs that are printing or done.
@@ -8683,7 +8694,7 @@ main{padding-top:16px;}
     $("h-say").textContent = "No prints yet. Every print that ends shows up here.";
     show($("h-say"), !items.length); show(box, items.length > 0);
     var tiles = [["prints", "Prints", t.prints], ["ok", "Finished", t.prints ? Math.round((t.finished || 0) / t.prints * 100) + " %" : ""], ["hours", "Hours", num(t.hours) !== null ? Math.round(t.hours) : ""],
-      ["fil", "Filament", num(t.filament_grams) !== null ? weight(t.filament_grams) : ""], ["cost", "Cost", num(t.cost) ? money(t.cost) : ""]];
+      ["fil", "Filament", num(t.filament_grams) ? weight(t.filament_grams) : ""], ["cost", "Cost", num(t.cost) ? money(t.cost) : ""]];
     sync(box, tiles.filter(function(x){ return x[2] !== "" && x[2] !== undefined; }).map(function(x){ return { id: x[0], n: x[1], v: x[2] }; }), function(){ return add(el("div"), el("b"), el("span", "soft")); },
       function(n, x){ put(n.children[0], x.v); put(n.children[1], x.n); });
     sync($("h-list"), items, function(){

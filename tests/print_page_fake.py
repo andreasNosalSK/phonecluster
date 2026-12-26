@@ -108,6 +108,8 @@ class FakeHub:
         ]
         if new:
             self.queue[2]["needs"] = {"material": "PLA", "model": ""}
+            for p in self.printers[:1]:
+                p["current_print"] = {"id": "print-now", "job_id": "job-now1", "filename": _FLEET[0][7], "source": "hub-upload", "started_at": now - 7300}
         self.settings = {"currency": "€", "price_per_kg": {"PLA": 21.9, "PETG": 24.5}, "price_per_kwh": 0.18}
         results = ["finished"] * 5 + ["failed", "finished", "cancelled"]
         self.history = [{
@@ -154,7 +156,7 @@ class FakeHub:
         if self.new:
             telemetry["remaining_sec"] = left * 60 if left else None
             telemetry["elapsed_sec"] = 7300 if live else None
-            printer.update(auto_next=i % 7 in (1, 4), bed_clear=False, stats={"prints": 41 + i, "hours": 312.5, "hours_since_service": 212.0 if i % 7 == 3 else 80.0},
+            printer.update(auto_next=i % 7 in (1, 4), bed_clear=live or i % 7 not in (1, 4), last_print_id=f"print-{i}", current_print=None, stats={"prints": 41 + i, "hours": 312.5, "hours_since_service": 212.0 if i % 7 == 3 else 80.0},
                            service_every_hours=200 if i % 7 in (0, 3) else 0, watts=120)
         elif live:
             telemetry["print_duration_sec"] = 7300
@@ -204,8 +206,14 @@ class FakeHub:
                 printer["telemetry"]["state"] = to
             return 200, {"ok": True, "detail": ""}
         if printer and self.new and last == "bed-clear":
+            if body.get("print_id") and body["print_id"] != printer["last_print_id"]:
+                return 400, {"error": "Another print has ended since then: please look at the bed again"}
             printer["bed_clear"] = True
-            return 200, {"ok": True}
+            queued = next((j for j in self.queue if j["status"] == "queued" and j["printer_id"] in (printer["id"], "any")), None)
+            if queued is None or not printer["auto_next"]:
+                return 200, {"ok": True, "started": False, "reason": "no job in the queue fits this printer", "job_id": "", "bed_clear": True}
+            queued["status"] = "printing"
+            return 200, {"ok": True, "started": True, "reason": "", "job_id": queued["id"], "bed_clear": True}
         if printer and self.new and last == "serviced":
             printer["stats"]["hours_since_service"] = 0.0
             return 200, {"ok": True}
