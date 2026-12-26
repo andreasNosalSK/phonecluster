@@ -2594,9 +2594,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         return "PhoneCluster"
 
     def log_request(self, code: Any = "-", size: Any = "-") -> None:
-        # The Master asks for these every few seconds, for as long as the phone lives: thousands of equal
-        # lines a day that would only wear out its flash. Anything but a plain 200 is still logged.
-        if code == HTTPStatus.OK and self.path in ("/health", "/health-jobs") and not LOG.isEnabledFor(logging.DEBUG):
+        # The Master asks for these every few seconds, for as long as the phone lives or an app list is open: thousands
+        # of equal lines a day that would only wear out its flash. Anything but a plain 200 is still logged.
+        if (code == HTTPStatus.OK and self.command == "GET" and not LOG.isEnabledFor(logging.DEBUG)
+                and self.path in ("/health", "/health-jobs", "/services", "/storage/volumes")):
             return
         super().log_request(code, size)
 

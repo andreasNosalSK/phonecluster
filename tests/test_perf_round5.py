@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from phonecluster import storage_guard, worker
+from phonecluster import dashboard, storage_guard, worker
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig
 from phonecluster.master import MasterController
 
@@ -121,6 +121,42 @@ class VolumeScanTests(unittest.TestCase):
                              [("immich", 60, age), ("nextcloud", 5, age)])
             self.now += 90.0
         self.assertEqual(len(self.scans), 1)
+
+
+class QuietLogTests(unittest.TestCase):
+    """The companion app asks for these every 3 or 10 seconds; each line would go to the SD card or the phone's flash."""
+
+    def logged(self, handler_class: type, log: Any, path: str, code: int, command: str = "GET") -> bool:
+        handler = object.__new__(handler_class)
+        handler.path, handler.command, handler.client_address = path, command, ("127.0.0.1", 1)
+        handler.requestline = f"{command} {path} HTTP/1.1"
+        with self.assertLogs(log, "INFO") as logs:
+            log.info("only this line")
+            handler.log_request(code)
+        return len(logs.output) == 2
+
+    def test_master(self) -> None:
+        def logged(*args: Any) -> bool:
+            return self.logged(dashboard.DashboardRequestHandler, dashboard.LOG, *args)
+
+        for path in ("/api/live?fresh=1", "/api/attention", "/api/power", "/api/apps/deployed", "/api/storage/volumes?quota_mb=5"):
+            with self.subTest(path):
+                self.assertFalse(logged(path, 200))
+                self.assertTrue(logged(path, 401))
+        self.assertTrue(logged("/api/selftest", 200, "POST"))
+        self.assertTrue(logged("/api/secrets", 200))
+        self.assertTrue(logged("/api/logs/recent", 200))
+
+    def test_worker(self) -> None:
+        def logged(*args: Any) -> bool:
+            return self.logged(worker.WorkerRequestHandler, worker.LOG, *args)
+
+        for path in ("/health", "/services", "/storage/volumes"):
+            with self.subTest(path):
+                self.assertFalse(logged(path, 200))
+                self.assertTrue(logged(path, 401))
+        self.assertTrue(logged("/services", 200, "POST"))
+        self.assertTrue(logged("/services/db/logs", 200))
 
 
 if __name__ == "__main__":
