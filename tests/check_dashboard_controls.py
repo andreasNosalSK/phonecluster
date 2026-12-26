@@ -806,6 +806,7 @@ class DashboardControls(unittest.TestCase):
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Master)
         server.daemon_threads = True
+        server.handle_error = lambda *args: None  # the page hangs up, that is the point
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
