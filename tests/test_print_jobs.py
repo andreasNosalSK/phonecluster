@@ -180,6 +180,41 @@ class TestLifeOfAPrint(HubCase):
         self.says("idle", 41)
         self.assertEqual(self.results(), [("cube.gcode", "cancelled")])
 
+    def test_the_printers_own_word_for_its_state(self) -> None:
+        for driver, raw, away, result in (
+            ("moonraker", "cancelled", 0, "cancelled"), ("moonraker", "cancelled", 9000, "cancelled"),
+            ("prusalink", "stopped", 0, "cancelled"), ("octoprint", "operational", 0, "cancelled"),
+            ("snapmaker_v1", "stopped", 0, None), ("moonraker", "standby", 9000, None),
+        ):
+            with self.subTest(driver=driver, raw=raw, away=away):
+                self.hub.drivers[driver] = self.printer
+                self.hub.upsert_printer({"id": "a", "driver": driver, "host": "127.0.0.1", "port": 9})
+                self.says("printing", 98, raw_state="printing")
+                self.let_time_pass(away)
+                ended = len(self.results())
+                self.says("idle", 0, raw_state=raw)
+                self.assertEqual(self.results()[ended:], [("cube.gcode", result)] if result else [])
+                self.let_time_pass(10)
+                self.says("idle", 0, raw_state=raw)
+                self.assertEqual(len(self.results()), ended + 1)
+        self.assertEqual([result for _, result in self.results()][-2:], ["finished", "unknown"])
+
+    def test_a_printer_that_does_not_say_how_it_ended(self) -> None:
+        self.patch(IDLE_CONFIRM_SEC=0.0)
+        self.hub.drivers["duet_rrf"] = self.printer
+        self.hub.upsert_printer({"id": "a", "driver": "duet_rrf", "host": "127.0.0.1", "port": 9})
+        self.says("printing", 40, raw_state="processing")
+        for word in ("changingtool", "busy", "resuming"):
+            self.says("idle", 0, "", raw_state=word)
+        self.assertEqual(self.results(), [])
+        self.says("idle", 0, "", raw_state="idle")
+        self.assertEqual(self.results(), [("cube.gcode", "unknown")])
+
+    def test_an_offline_printer_shows_no_time_left(self) -> None:
+        self.says("printing", 40, remaining_sec=600, time_remaining_sec=600, raw_state="printing")
+        telemetry = self.says(None)["printer"]["telemetry"]
+        self.assertEqual((telemetry["remaining_sec"], telemetry["time_remaining_sec"], telemetry["progress_pct"]), (None, None, 40))
+
     def test_homing_is_no_print(self) -> None:
         self.patch(IDLE_CONFIRM_SEC=0.0)
         self.says("printing", 0, "")
@@ -554,7 +589,7 @@ class TestNextJob(HubCase):
 
     def test_nothing_starts_on_a_printer_that_is_not_free(self) -> None:
         self.print_first()
-        for telemetry in (None, {"state": "failed"}, {"state": "paused", "filename": "x.gcode"}, {"state": "printing", "filename": "x.gcode"}):
+        for telemetry in (None, {"state": "failed"}, {"state": "idle", "raw_state": "busy"}, {"state": "idle", "raw_state": "?"}, {"state": "paused", "filename": "x.gcode"}, {"state": "printing", "filename": "x.gcode"}):
             with self.subTest(telemetry=telemetry):
                 self.printer.telemetry = telemetry
                 answer = self.hub.confirm_bed_clear("a")

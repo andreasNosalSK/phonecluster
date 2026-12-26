@@ -26,6 +26,7 @@ import base64
 import collections
 import csv
 import ftplib
+import glob
 import gzip
 import hashlib
 import hmac
@@ -52,7 +53,6 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from glob import escape as glob_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3923,6 +3923,14 @@ def analyze_frame_local(
 
 _PRINTING_STATES = frozenset({"printing", "running", "heating", "active"})
 _ACTIVE_STATES = _PRINTING_STATES | {"paused"}
+# The printer's own word for its state (`raw_state`), where the driver gives it.
+_BUSY_WORDS = frozenset(
+    {"busy", "changingtool", "simulating", "starting", "resuming", "pausing", "held", "cancelling", "finishing", "stopping", "prepare", "slicing"}
+)
+_FREE_WORDS = frozenset(
+    {"", "idle", "standby", "ready", "operational", "complete", "finish", "finished", "building_completed", "cancelled", "stopped"}
+)
+_SILENT_DRIVERS = frozenset({"duet_rrf", "snapmaker_v1", "flashforge"})  # "idle" after a good and after a bad end
 OFFLINE_ALERT_SEC = 120.0  # a printer that prints and does not answer: Wi-Fi comes and goes, tell a person after this time
 OFFLINE_GIVE_UP_SEC = 24 * 3600.0  # on top of the time the print still needed
 START_GRACE_SEC = 180.0  # a printer may show its last print for a while after the hub started a new one
@@ -4004,7 +4012,7 @@ def _csv_cell(val: Any) -> Any:
 
 UPLOAD_PIECE_BYTES = 64 * 1024
 UPLOAD_HEAD_BYTES = 4 * 1024 * 1024  # slicers write pictures and settings at the start of a file
-UPLOAD_TAIL_BYTES = 128 * 1024  # or at its end
+UPLOAD_TAIL_BYTES = 256 * 1024  # or at its end
 MAX_THUMBNAILS = 300
 _THUMBNAIL_TYPES = {"image/png": ".png", "image/jpeg": ".jpg"}
 
@@ -5112,6 +5120,9 @@ class PrintFarmHub:
                     if err_msg:
                         telem = dict(cur.get("telemetry") or {})
                         telem.update({"online": False, "state": "offline", "error": err_msg, "updated_at": int(time.time())})
+                        for key in ("raw_state", "remaining_sec", "time_remaining_sec"):
+                            if key in telem:  # known no longer; the last progress and file name still help a person
+                                telem[key] = None
                     else:
                         cur["updated_at"] = int(time.time())
                     cur["telemetry"] = telem
@@ -5234,6 +5245,7 @@ class PrintFarmHub:
         """Compare what a printer says now with the print that the hub follows on it. Returns what is to be told."""
         pid = str(printer["id"])
         state = str(telem.get("state") or "idle").lower()
+        raw = str(telem.get("raw_state") or "").strip().lower()
         job = self.prints.get(pid)
         live = self._live.setdefault(pid, {})
         now, mono = time.time(), time.monotonic()
@@ -5249,6 +5261,9 @@ class PrintFarmHub:
         if state not in _ACTIVE_STATES:
             if job is None:
                 return []
+            if state == "idle" and raw in _BUSY_WORDS:
+                live.pop("idle_at", None)  # a tool change or a macro, not an end
+                return []
             asked = 0.0 <= now - job["cancel_at"] <= CANCEL_VALID_SEC
             if not job["confirmed"]:
                 if asked:
@@ -5256,8 +5271,8 @@ class PrintFarmHub:
                 if mono - live.get("began_at", mono) < START_GRACE_SEC:
                     return []
                 return self._end_print_locked(pid, "unknown" if job["was_away"] else "failed", note="did not start")
-            result = self._result_of(job, live, state, name, progress, asked)
-            if state not in {"complete", "failed"} and progress < 99.5 and not asked and not settle:
+            result, sure = self._result_of(printer, job, live, state, raw, name, progress, asked)
+            if not sure and not settle:
                 if mono - live.setdefault("idle_at", mono) < IDLE_CONFIRM_SEC:
                     return []
             if not job["seen_name"] and not job["job_id"] and not job["progress"] and not job["elapsed"]:
@@ -5272,7 +5287,8 @@ class PrintFarmHub:
         save = False
         live.pop("idle_at", None)
         if job is not None and job["confirmed"] and self._is_another_print(job, now, name, elapsed, progress):
-            result = self._result_of(job, live, "idle", job["seen_name"], 0.0, 0.0 <= now - job["cancel_at"] <= CANCEL_VALID_SEC)
+            asked = 0.0 <= now - job["cancel_at"] <= CANCEL_VALID_SEC
+            result, _sure = self._result_of(printer, job, live, "idle", "", job["seen_name"], 0.0, asked)
             events += self._end_print_locked(pid, result, replaced=True)
             job = None
         if job is None:
@@ -5339,25 +5355,35 @@ class PrintFarmHub:
             return max(0.0, time.monotonic() - live["seen_at"])
         return max(0.0, time.time() - job["seen_at"])
 
-    def _result_of(self, job: dict[str, Any], live: dict[str, float], state: str, name: str, progress: float, asked: bool) -> str:
-        """How a print ended that is no longer running. Some printers only say "idle" after both a good and a bad end."""
-        same = not name or not job["seen_name"] or _name_key(name) == _name_key(job["seen_name"])
+    def _result_of(
+        self, printer: dict[str, Any], job: dict[str, Any], live: dict[str, float], state: str, raw: str, name: str, progress: float, asked: bool
+    ) -> tuple[str, bool]:
+        """How a print ended that is no longer running, and whether one poll is enough to believe it."""
+        named = bool(name and job["seen_name"])
+        same = not named or _name_key(name) == _name_key(job["seen_name"])
+        driver = str(printer.get("driver") or "")
         if state == "complete":
-            return "finished" if same else "unknown"
+            return ("finished" if same else "unknown"), True
         if asked:
-            return "cancelled"  # some printers call this "failed"
+            return "cancelled", True  # some printers call this "failed"
         if state == "failed":
-            return "failed"
+            return "failed", True
         if same and progress >= 99.5:
-            return "finished"
-        away = self._away_sec(job, live)
-        if away > max(60.0, 4 * self.poll_interval_sec):
-            return "unknown"
-        if job["progress"] < 85.0:  # before that, no poll is so rare that it misses the rest
-            return "cancelled"
-        lasted = max(1.0, job["seen_at"] - job["started_at"])
-        nearly_done = job["remaining"] is not None and job["remaining"] <= away + 30.0
-        return "finished" if nearly_done or job["progress"] * (1.0 + 1.5 * away / lasted) >= 97.0 else "cancelled"
+            return "finished", True
+        away = self._away_sec(job, live) > max(60.0, 4 * self.poll_interval_sec)
+        if raw in {"cancelled", "stopped"} and driver not in _SILENT_DRIVERS:
+            return ("cancelled" if same else "unknown"), True
+        if raw == "operational" and driver == "octoprint":  # it says "complete" after a good end, until it is restarted
+            return ("cancelled" if same and (named or not away) else "unknown"), True
+        if away:
+            return "unknown", False
+        if job["progress"] >= 85.0:  # before that, no poll is so rare that it misses the rest
+            unseen = self._away_sec(job, live)
+            lasted = max(1.0, job["seen_at"] - job["started_at"])
+            nearly_done = job["remaining"] is not None and job["remaining"] <= unseen + 30.0
+            if nearly_done or job["progress"] * (1.0 + 1.5 * unseen / lasted) >= 97.0:
+                return "finished", False
+        return ("unknown" if driver in _SILENT_DRIVERS else "cancelled"), False
 
     def _end_print_locked(self, pid: str, result: str, *, note: str = "", replaced: bool = False) -> list[dict[str, Any]]:
         """Close the open print of a printer: history first, then everything that is booked for it in one write."""
@@ -5408,7 +5434,7 @@ class PrintFarmHub:
         if note:
             message = f"{what} {note} on {where}. Please look at the printer."
         elif result == "unknown":
-            message = f"{what} on {where} has ended while the hub could not see the printer: please check the result."
+            message = f"{what} on {where} has ended, but the hub cannot tell how: please check the result."
         else:
             message = f"{what} {result} on {where} after {_in_words(lasted)}."
             if result != "finished":
@@ -5832,7 +5858,7 @@ class PrintFarmHub:
         meta: dict[str, Any] = {}
         if self.data_dir is not None:
             uploads = (self.data_dir / "uploads").resolve()
-            found = [p for p in (uploads.glob(f"*/{glob_escape(safe_fn)}") if anywhere else [uploads / pid / safe_fn]) if p.is_file()]
+            found = [p for p in (uploads.glob(f"*/{glob.escape(safe_fn)}") if anywhere else [uploads / pid / safe_fn]) if p.is_file()]
             if found:
                 candidate = max(found, key=lambda p: p.stat().st_mtime)
                 archived_path = str(candidate)
@@ -6027,8 +6053,8 @@ class PrintFarmHub:
                     why = "the printer is printing"
                 elif must_be_free and (not res["ok"] or state == "offline" or not telem.get("online")):
                     why = "the printer does not answer"
-                elif must_be_free and state not in {"idle", "complete"}:
-                    why = f"the printer says '{state}'"
+                elif must_be_free and (state not in {"idle", "complete"} or str(telem.get("raw_state") or "").strip().lower() not in _FREE_WORDS):
+                    why = f"the printer says '{telem.get('raw_state') or state}'"
                 else:
                     why = ""
         finally:
