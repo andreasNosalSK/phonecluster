@@ -197,7 +197,7 @@ class WorkerTests(unittest.TestCase):
             t.start()
             self.assertFalse(supervisor._answers(port, 2.0))
             self.assertTrue(supervisor._answers(port, 0.2))
-            t.join(5)
+            t.join(20.0)
             for s in held:
                 s.close()
         self.assertFalse(supervisor._answers(port))
@@ -219,7 +219,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(ask(0, "web:9"), {"state": "downloading"})
         pull = self.sup._pulls["web:9"]
         self.eng.gate.set()
-        self.assertTrue(pull.done.wait(5))
+        self.assertTrue(pull.done.wait(20.0))
         pulls = len(self.eng.calls)
         self.assertEqual((ask(image="web:9")["state"], len(self.eng.calls)), ("error", pulls))
         self.eng.pull_error = ""
@@ -1093,7 +1093,7 @@ class ApiTests(MasterFixture):
                 return exc.code, json.loads(exc.read() or b"{}")
 
     def finished(self) -> dict:
-        end = time.monotonic() + 10
+        end = time.monotonic() + 60
         while True:
             job = self.req("/api/apps/upgrades")[1]["jobs"][0]
             if job["state"] != "running":

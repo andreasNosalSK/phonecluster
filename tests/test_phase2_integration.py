@@ -240,7 +240,7 @@ class Phase2CliAndDashboardIntegrationTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
-                th.join(timeout=3.0)
+                th.join(timeout=20.0)
 
 
 if __name__ == "__main__":

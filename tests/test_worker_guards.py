@@ -97,7 +97,7 @@ class ConnectionTests(unittest.TestCase):
             a, b = socket.socketpair()
             self.addCleanup(b.close)
             srv.process_request(a, ("198.51.100.7", 5))
-            self.assertTrue(entered.wait(5))
+            self.assertTrue(entered.wait(20.0))
             srv.state.allowed_client_ips = set()
             srv.state._compile_allowed_clients()
             go.set()

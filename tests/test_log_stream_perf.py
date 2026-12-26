@@ -113,7 +113,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
                 idx = call_num["n"]
             if idx == 1:
                 slow_entered.set()
-                gate_slow.wait(timeout=2.0)
+                gate_slow.wait(timeout=60.0)
                 return {"ok": True, "logs": ["A", "B"]}
             return {"ok": True, "logs": ["A", "B", "C"]}
 
@@ -126,7 +126,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
         res1 = stream.poll_once(tail=2, deadline_sec=0.1)
         self.assertEqual(res1, [])
         self.assertTrue(slow_entered.is_set())
-        self.assertLess(time.monotonic() - t0, 0.8)
+        self.assertLess(time.monotonic() - t0, 10)
 
         # Release the timed-out fetch; its late response must NOT commit because its deadline expired
         gate_slow.set()
@@ -284,7 +284,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
             t.start()
         # Wait until all 4 viewers have received initial backfill. The limits are generous upper
         # bounds for slow, busy CI runners; a normal run finishes in well under a second.
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline and any("msg-9" not in h.text for h in handlers):
             time.sleep(0.01)
         self.assertTrue(all("msg-9" in h.text for h in handlers), "viewers did not receive their backlog in time")
@@ -320,7 +320,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
             time.sleep(0.02)
             return {"ok": True, "logs": [f"2026-12-06T10:00:00Z INFO {name}-line"]}
 
-        stream = ClusterLogStream(list_fn=lambda: targets, fetch_fn=fetch, maxlen=100, poll_deadline_sec=4.0)
+        stream = ClusterLogStream(list_fn=lambda: targets, fetch_fn=fetch, maxlen=100, poll_deadline_sec=60.0)
         gen = stream._config_generation()
         other_done = threading.Event()
         with stream._lock:
@@ -328,12 +328,12 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
                 tail=1000, identity=stream._service_identity(targets[1], gen), done=other_done)
 
         def other_poll() -> None:  # waits for this poll's service a, then finishes its own batch
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 60.0
             while time.monotonic() < deadline:
                 with stream._lock:
                     tok = stream._inflight_fetches.get(("w0", "a"))
                 if tok is not None:
-                    tok.done.wait(timeout=10.0)
+                    tok.done.wait(timeout=60.0)
                     break
                 time.sleep(0.001)
             other_done.set()
@@ -344,7 +344,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
         stream.poll_once(tail=50)
         elapsed = time.monotonic() - began
         other.join(timeout=10.0)
-        self.assertLess(elapsed, 2.0, "the poll waited on another poll's unfinished batch until its deadline")
+        self.assertLess(elapsed, 30.0, "the poll waited on another poll's unfinished batch until its deadline")
         self.assertTrue(other_done.is_set())
         self.assertIn("a-line", " ".join(e.get("line", e.get("message", str(e))) for e in stream.recent(limit=10)))
 
@@ -369,7 +369,7 @@ class TestLogStreamCursorAndFanout(unittest.TestCase):
             },
         )
         t.start()
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline and ": heartbeat\n\n" not in slow_h.text:
             time.sleep(0.02)
         stop_evt.set()

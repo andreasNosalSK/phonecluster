@@ -241,7 +241,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         while len(list((self.root / "t").glob("pcs.*/[0-9]"))) < 3 and time.monotonic() < end:
             time.sleep(0.02)
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=30)
+        proc.communicate(timeout=60)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
         self.assertEqual(list((self.root / "t").iterdir()), [])

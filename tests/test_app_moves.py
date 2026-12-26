@@ -300,7 +300,7 @@ class MoveTests(unittest.TestCase):
         state.write_text(json.dumps({"legacy": {"node_id": "old"}}))
         gate = threading.Barrier(8)
         def record(i):
-            gate.wait(timeout=5)
+            gate.wait(timeout=60.0)
             self.apps._record_app_state(f"app-{i}", node_id="new", adapter="tier3_docker", tier=3,
                                         env_overrides={}, expose=False, config_path=self.path)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -343,7 +343,7 @@ class MoveTests(unittest.TestCase):
         probing, release, cancelling = threading.Event(), threading.Event(), threading.Event()
         def wait_for_finish(*args, **kwargs):
             probing.set()
-            self.assertTrue(release.wait(5))
+            self.assertTrue(release.wait(20.0))
             return {"reachable": True}
         def cancel():
             cancelling.set()
@@ -351,9 +351,9 @@ class MoveTests(unittest.TestCase):
         self.probe.side_effect = wait_for_finish
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             finish = pool.submit(self.move, finish=True)
-            self.assertTrue(probing.wait(5))
+            self.assertTrue(probing.wait(20.0))
             cancellation = pool.submit(cancel)
-            self.assertTrue(cancelling.wait(5))
+            self.assertTrue(cancelling.wait(20.0))
             release.set()
             self.assertTrue(finish.result(timeout=5)["ok"])
             with self.assertRaisesRegex(ValueError, "No matching"):
@@ -417,7 +417,7 @@ class MoveTests(unittest.TestCase):
                                 for _ in range(3)]
             for sock, host in ((old, "127.0.0.1"), (new, "127.0.0.2"), (client, "127.0.0.1")):
                 sock.bind((host, 0))
-                sock.settimeout(3)
+                sock.settimeout(20.0)
             public = free_port()
             route = IngressRouteConfig(listen_port=public, target_node="old", target_port=old.getsockname()[1],
                                        proto="udp", bind_host="127.0.0.1", app_name="example")
@@ -549,10 +549,10 @@ class LocalWorkerMoveTest(unittest.TestCase):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             url = f"http://127.0.0.1:{public}/state.txt"
             def get_public():
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 60
                 while True:
                     try:
-                        with opener.open(url, timeout=1) as response:
+                        with opener.open(url, timeout=20.0) as response:
                             return response.read()
                     except OSError:
                         if time.monotonic() >= deadline:

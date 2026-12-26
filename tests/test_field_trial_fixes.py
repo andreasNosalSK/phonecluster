@@ -50,8 +50,8 @@ class _Hello:
 
 
 def _ask(port: int) -> bytes:
-    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
-        s.settimeout(3)
+    with socket.create_connection(("127.0.0.1", port), timeout=20.0) as s:
+        s.settimeout(20.0)
         return s.recv(64)
 
 

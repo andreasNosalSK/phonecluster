@@ -316,7 +316,19 @@ def stop_phone(root: Path) -> bool:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
+    for pid in pids:  # their folders may be deleted next, so wait until they are gone
+        end = time.monotonic() + 30
+        while _runs(pid) and time.monotonic() < end:
+            time.sleep(0.01)
     return bool(pids)
+
+
+def _runs(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z"
+    except (OSError, IndexError):
+        return False
 
 
 if __name__ == "__main__":

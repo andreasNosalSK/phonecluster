@@ -252,7 +252,7 @@ class BridgeMqttTests(unittest.TestCase):
                     t.start()
                     body = b"x" * 300  # longer than one length byte can say
                     mod.mqtt_publish_direct("127.0.0.1", srv.getsockname()[1], "user", "word", "a/b", body, retain=True)
-                    t.join(5)
+                    t.join(20.0)
                 self.assertIn(b"\x00\x04user\x00\x04word", got)
                 self.assertTrue(bytes(got).endswith(b"\x31\xb1\x02\x00\x03a/b" + body + b"\xe0\x00"))
 

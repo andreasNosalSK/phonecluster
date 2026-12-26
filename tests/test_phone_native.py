@@ -645,7 +645,7 @@ class TestWanFailover(unittest.TestCase):
         script = generate_wan_failover_setup_script("phone-1", "pcusb1", "10.77.1.2", metric=600)
         self.assertTrue(script.startswith("#!/bin/sh\n"))
         self.assertNotIn("sudo", script)
-        res = subprocess.run(["sh", "-n"], input=script, shell=False, capture_output=True, text=True, timeout=5.0)
+        res = subprocess.run(["sh", "-n"], input=script, shell=False, capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         with self.assertRaises(ValueError):
             generate_wan_failover_setup_script("phone-1", "bad;iface", "10.77.1.2")
@@ -737,7 +737,7 @@ class TestPhoneSensors(unittest.TestCase):
             self.assertTrue(content.startswith("#!/bin/sh\n"))
             self.assertNotIn("curl | sh", content)
             self.assertNotIn("curl|sh", content)
-            chk = subprocess.run(["sh", "-n", str(sh_script)], shell=False, capture_output=True, text=True, timeout=5.0)
+            chk = subprocess.run(["sh", "-n", str(sh_script)], shell=False, capture_output=True, text=True, timeout=60)
             self.assertEqual(chk.returncode, 0, msg=chk.stderr)
 
         # Verify Python 3.9 AST compatibility on imu_bridge.py
@@ -1006,7 +1006,7 @@ class TestWave1Integration(unittest.TestCase):
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
             try:
-                with opener.open(req, timeout=5.0) as resp:
+                with opener.open(req, timeout=20.0) as resp:
                     return int(resp.status), json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 with exc:
@@ -1179,7 +1179,7 @@ class TestWave1Integration(unittest.TestCase):
                     headers["Content-Type"] = "application/json"
                 req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
                 try:
-                    with opener.open(req, timeout=5.0) as resp:
+                    with opener.open(req, timeout=20.0) as resp:
                         return int(resp.status), json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as exc:
                     with exc:

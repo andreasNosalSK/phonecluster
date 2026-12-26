@@ -1164,7 +1164,7 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
 
                     # Read-only status & previews work with Bearer token in both modes
                     req = urllib.request.Request(f"{base}/api/usb-hardening/status", headers=hdrs)
-                    with urllib.request.urlopen(req, timeout=5) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         self.assertEqual(resp.status, 200)
                         body = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(body["dashboard_require_auth"], req_auth)
@@ -1173,7 +1173,7 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
 
                     for kind in ("udev", "nft", "usbguard", "helper"):
                         req_p = urllib.request.Request(f"{base}/api/usb-hardening/preview?kind={kind}", headers=hdrs)
-                        with urllib.request.urlopen(req_p, timeout=5) as resp:
+                        with urllib.request.urlopen(req_p, timeout=20.0) as resp:
                             self.assertEqual(resp.status, 200)
                             pbody = json.loads(resp.read().decode("utf-8"))
                             self.assertTrue(len(pbody["text"]) > 20)
@@ -1187,11 +1187,11 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
                     )
                     if not req_auth:
                         with self.assertRaises(urllib.error.HTTPError) as ctx:
-                            urllib.request.urlopen(post_req, timeout=5)
+                            urllib.request.urlopen(post_req, timeout=20.0)
                         self.assertEqual(ctx.exception.code, 403)
                         ctx.exception.close()
                     else:
-                        with urllib.request.urlopen(post_req, timeout=5) as resp:
+                        with urllib.request.urlopen(post_req, timeout=20.0) as resp:
                             self.assertEqual(resp.status, 200)
                             sbody = json.loads(resp.read().decode("utf-8"))
                             self.assertTrue(sbody["saved"])
@@ -1205,13 +1205,13 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
                             method="POST",
                         )
                         with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
-                            urllib.request.urlopen(bad_origin_req, timeout=5)
+                            urllib.request.urlopen(bad_origin_req, timeout=20.0)
                         self.assertEqual(ctx_csrf.exception.code, 403)
                         ctx_csrf.exception.close()
                 finally:
                     srv.shutdown()
                     srv.server_close()
-                    t.join(timeout=3.0)
+                    t.join(timeout=20.0)
 
 
 class UsbGuardTestWindowTests(unittest.TestCase):

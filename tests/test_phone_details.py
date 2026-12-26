@@ -217,7 +217,7 @@ class PhoneDetailsEndpointTests(ClusterFixture):
         def get(suffix: str, auth: bool = True) -> tuple[int, dict]:
             headers = {"Authorization": "Bearer local-test-token-0123456789"} if auth else {}
             try:
-                resp = opener.open(urllib.request.Request(url + suffix, headers=headers), timeout=5)
+                resp = opener.open(urllib.request.Request(url + suffix, headers=headers), timeout=20.0)
             except urllib.error.HTTPError as error:
                 resp = error
             with resp:

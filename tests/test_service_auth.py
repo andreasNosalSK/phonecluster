@@ -112,9 +112,9 @@ class TestBundledServiceWriteAuth(_ServiceCase):
                 srv = mod.AirQualityTcpServer(hub, "127.0.0.1", 0, api_token=token)
                 srv.start()
                 self.addCleanup(srv.stop)
-                with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0) as conn:
+                with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=20.0) as conn:
                     conn.sendall(script)
-                    conn.settimeout(3.0)
+                    conn.settimeout(20.0)
                     raw = b""
                     while raw.count(b"\n") < script.count(b"\n"):
                         chunk = conn.recv(65536)
@@ -508,11 +508,11 @@ class TestForgejoLauncher(_LauncherCase):
         }
 
     def _wait_for(self, needle: str) -> str:
-        for _ in range(50):
+        for _ in range(3000):
             text = self.log.read_text(encoding="utf-8") if self.log.exists() else ""
             if needle in text:
                 return text
-            threading.Event().wait(0.1)
+            threading.Event().wait(0.02)
         self.fail(f"{needle!r} never appeared in {self.log}")
 
     def test_hands_over_to_the_image_and_creates_the_admin(self) -> None:

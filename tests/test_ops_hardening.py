@@ -70,7 +70,7 @@ def _serve_live_worker(
     finally:
         srv.shutdown()
         srv.server_close()
-        thread.join(timeout=3.0)
+        thread.join(timeout=20.0)
 
 
 @unittest.skipUnless(HAVE_OPENSSL, "openssl command not installed")
@@ -384,7 +384,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                     method="GET",
                     require_tls=True,
                 )
-                with mtls_opener.open(req_ok, timeout=5.0) as resp:
+                with mtls_opener.open(req_ok, timeout=20.0) as resp:
                     self.assertEqual(resp.status, 200)
                     body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body["node_id"], "node1")
@@ -402,7 +402,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                     require_tls=True,
                 )
                 with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
-                    no_cert_opener.open(req_no_cert, timeout=5.0)
+                    no_cert_opener.open(req_no_cert, timeout=20.0)
 
                 # 3. Client presenting ROGUE untrusted client cert is REJECTED
                 rogue_opener = workertls.build_worker_opener(
@@ -420,7 +420,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                     require_tls=True,
                 )
                 with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
-                    rogue_opener.open(req_rogue, timeout=5.0)
+                    rogue_opener.open(req_rogue, timeout=20.0)
 
                 # 4. enable_mtls_status reports active readiness cleanly
                 st = enable_mtls_status(cfg, tls_dir=master_tls_dir)
@@ -443,7 +443,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                     require_tls=True,
                 )
                 with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
-                    no_cert_opener.open(req_after, timeout=5.0)
+                    no_cert_opener.open(req_after, timeout=20.0)
 
     def test_require_mtls_alone_also_refuses_plain_http(self) -> None:
         # Plain HTTP never reaches the TLS layer, so allowing it would skip the client-certificate check.
@@ -474,7 +474,7 @@ class LiveMutualTLSTests(unittest.TestCase):
             )
             with _serve_live_worker(state, tls_context=srv_ctx, tls_dir=worker_tls_dir) as (srv, port):
                 self.assertFalse(srv.plain_http_allowed())
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20.0)
                 try:
                     conn.request("GET", "/health")
                     resp = conn.getresponse()
@@ -534,7 +534,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                 req = workertls.worker_request(
                     node, "127.0.0.1", port, "/tls/rotate", data=payload, headers=hdrs, method="POST", require_tls=True
                 )
-                with plain_tls_opener.open(req, timeout=5.0) as resp:
+                with plain_tls_opener.open(req, timeout=20.0) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["mtls_installed"])
@@ -546,7 +546,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                     node, "127.0.0.1", port, "/health", headers=ctrl._headers_for(node, "GET", "/health"), require_tls=True
                 )
                 with self.assertRaises((urllib.error.URLError, ssl.SSLError)):
-                    plain_tls_opener.open(req_no, timeout=5.0)
+                    plain_tls_opener.open(req_no, timeout=20.0)
 
                 mtls_opener = workertls.build_worker_opener(
                     allow_plaintext=False,
@@ -556,7 +556,7 @@ class LiveMutualTLSTests(unittest.TestCase):
                 req_yes = workertls.worker_request(
                     node, "127.0.0.1", port, "/health", headers=ctrl._headers_for(node, "GET", "/health"), require_tls=True
                 )
-                with mtls_opener.open(req_yes, timeout=5.0) as resp:
+                with mtls_opener.open(req_yes, timeout=20.0) as resp:
                     self.assertEqual(resp.status, 200)
                     h = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(h["tls"]["require_mtls"])

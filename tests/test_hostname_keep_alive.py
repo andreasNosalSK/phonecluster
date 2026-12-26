@@ -114,7 +114,7 @@ class KeepAliveTests(unittest.TestCase):
         return srv
 
     def _open(self, srv: mod.HostnameHTTPSServer) -> ssl.SSLSocket:
-        raw = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0)
+        raw = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=20.0)
         sock = self.ctx.wrap_socket(raw, server_hostname=HOST)
         self.addCleanup(sock.close)
         return sock
@@ -124,7 +124,7 @@ class KeepAliveTests(unittest.TestCase):
         return _read_response(sock)
 
     def _wait_idle(self, srv: mod.HostnameHTTPSServer) -> None:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual((srv.active_connections, srv._waiting), (0, set()))
@@ -247,7 +247,7 @@ class KeepAliveTests(unittest.TestCase):
         self._ask(gone)
         self._ask(stays)
         gone.close()
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections > 1 and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(srv.active_connections, 1)
@@ -260,7 +260,7 @@ class KeepAliveTests(unittest.TestCase):
         socks = [self._open(srv) for _ in range(3)]
         self.assertIn(b"Connection: close", self._ask(socks[0])[0])  # three of four are in use
         self._assert_closed(socks[0])
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections > 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertIn(b"Connection: keep-alive", self._ask(socks[1])[0])  # now half of them

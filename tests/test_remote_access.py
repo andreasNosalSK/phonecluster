@@ -7,6 +7,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,9 @@ from unittest import mock
 
 from phonecluster import remote_access as ra
 from phonecluster.config import ClusterConfig, NodeConfig, load_config, save_config
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from waiting import wait_until  # noqa: E402
 
 TOKEN = "local-test-token-0123456789"
 
@@ -250,7 +254,7 @@ class TestApplyAndSync(unittest.TestCase):
         t = threading.Thread(target=ra.follow, args=(self.state, cfg_path, stop),
                              kwargs={"interval": 0.01, "conf_path": self.conf, "status_path": status, "run": run, "log": log})
         t.start()
-        t.join(5)
+        t.join(20.0)
         self.assertFalse(t.is_alive())
         self.assertTrue(self.conf.exists())
         self.assertTrue(status.exists())
@@ -267,9 +271,10 @@ class TestApplyAndSync(unittest.TestCase):
                              kwargs={"interval": 0.01, "conf_path": self.conf, "status_path": self.root / "s.json",
                                      "run": run, "log": logs.append})
         t.start()
-        threading.Event().wait(0.2)
+        wait_until(lambda: logs, "the report")
+        threading.Event().wait(0.1)  # about ten more looks
         stop.set()
-        t.join(5)
+        t.join(20.0)
         self.assertEqual(len(logs), 1, logs)
         self.assertIn("not applied", logs[0])
         self.assertFalse(self.conf.exists())

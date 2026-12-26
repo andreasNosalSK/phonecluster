@@ -56,7 +56,7 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=5.0) as resp:
+        with opener.open(req, timeout=20.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -529,7 +529,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
                 )
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with self.assertRaises(urllib.error.HTTPError) as cm:
-                    opener.open(req, timeout=5.0)
+                    opener.open(req, timeout=20.0)
                 try:
                     self.assertEqual(cm.exception.code, 415)
                 finally:

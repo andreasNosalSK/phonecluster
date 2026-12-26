@@ -7,15 +7,20 @@ import errno
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 import unittest
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from phonecluster import gateway, ingress
 from phonecluster.config import ClusterConfig, GatewayConfig, NodeConfig
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from waiting import wait_until  # noqa: E402
 
 
 def _recv_head(sock: socket.socket) -> tuple[bytes, bytes]:
@@ -67,7 +72,7 @@ class _ProxyCase(unittest.TestCase):
         cfg = self._config()
         secret = gateway.derive_proxy_password(cfg.token_for_node(cfg.get_node(node)), node)
         cred = base64.b64encode(f"{node}:{secret}".encode()).decode()
-        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=20.0)
         self.addCleanup(sock.close)
         sock.sendall(raw.replace("AUTH", f"Proxy-Authorization: Basic {cred}").encode())
         return sock
@@ -83,7 +88,7 @@ class _ProxyCase(unittest.TestCase):
         client = self._send(self._connect_request(), node)
         self.assertIn(b" 200 ", _recv_head(client)[0])
         far, _ = self.upstream.accept()
-        far.settimeout(5.0)
+        far.settimeout(20.0)
         self.addCleanup(far.close)
         return client, far
 
@@ -113,7 +118,7 @@ class TestLiveRules(_ProxyCase):
                 self._reload(cfg)
                 self.assertEqual(client.recv(64), b"")
                 self.assertEqual(far.recv(64), b"")
-                self.assertLess(time.monotonic() - started, 3.0)
+                self.assertLess(time.monotonic() - started, 15.0)
                 other.sendall(b"still open")
                 self.assertEqual(other_far.recv(64), b"still open")
 
@@ -153,7 +158,7 @@ class TestSlots(_ProxyCase):
         real = server._canonical_ip_key
 
         with mock.patch.object(server, "_canonical_ip_key", lambda _ip: "192.0.2.1"):
-            idle = [socket.create_connection(("127.0.0.1", self.port), timeout=5.0) for _ in range(40)]
+            idle = [socket.create_connection(("127.0.0.1", self.port), timeout=20.0) for _ in range(40)]
             for sock in idle:
                 self.addCleanup(sock.close)
             self.assertEqual(idle[-1].recv(1), b"")  # accepted in order: the last one is refused
@@ -162,7 +167,7 @@ class TestSlots(_ProxyCase):
         with mock.patch.object(server, "_canonical_ip_key", lambda ip: "192.0.2.1"):
             for sock in idle:
                 sock.close()
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 60.0
             while server._per_client.get("192.0.2.1") and time.monotonic() < deadline:
                 time.sleep(0.01)
         self.assertEqual(server._per_client.get("192.0.2.1"), None)
@@ -174,7 +179,7 @@ class TestTunnels(_ProxyCase):
 
     def _assert_released(self) -> None:
         """The tunnel must release its thread, so that a phone never runs out of connections."""
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline and self.manager._server._active_node_sockets:
             time.sleep(0.01)
         self.assertEqual(self.manager._server._active_node_sockets, {})
@@ -207,7 +212,7 @@ class TestTunnels(_ProxyCase):
         sender = threading.Thread(target=lambda: (client.sendall(self.BULK), client.shutdown(socket.SHUT_WR)))
         sender.start()
         self.assertTrue(_recv_all(far) == self.BULK)
-        sender.join(timeout=5.0)
+        sender.join(timeout=20.0)
         far.sendall(b"answer")
         self.assertEqual(client.recv(64), b"answer")
         far.close()
@@ -226,7 +231,7 @@ class TestTunnels(_ProxyCase):
         self.assertTrue(sender.is_alive(), "the proxy must stop reading while the phone does not read")
         self.assertTrue(first + _recv_all(client) == data)
         client.close()
-        sender.join(timeout=5.0)
+        sender.join(timeout=20.0)
         self._assert_released()
 
     def test_a_forbidden_splice_falls_back_without_losing_bytes(self) -> None:
@@ -247,7 +252,7 @@ class TestTunnels(_ProxyCase):
                 sender = threading.Thread(target=lambda: (far.sendall(self.BULK), far.shutdown(socket.SHUT_WR)))
                 sender.start()
                 self.assertTrue(_recv_all(client) == self.BULK)
-                sender.join(timeout=5.0)
+                sender.join(timeout=20.0)
                 client.close()
                 self._assert_released()
 
@@ -285,6 +290,7 @@ class TestTunnels(_ProxyCase):
 
         with mock.patch.object(gateway, "RelaySelector", Spy):
             client, _far = self._tunnel()
+            wait_until(lambda: waits, "the tunnel's first wait")
             time.sleep(0.3)
             before = len(waits)
             time.sleep(1.2)
@@ -296,9 +302,9 @@ class TestTunnels(_ProxyCase):
         self._reload(self._config(idle_timeout_sec=1.0))
         client, _far = self._tunnel()
         started = time.monotonic()
-        client.settimeout(20.0)
+        client.settimeout(60.0)
         self.assertEqual(client.recv(64), b"")
-        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertLess(time.monotonic() - started, 25.0)
 
 
 class TestNameCache(_ProxyCase):

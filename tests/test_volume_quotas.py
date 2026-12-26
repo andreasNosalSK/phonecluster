@@ -261,7 +261,7 @@ class WorkerStorageVolumesEndpointTests(unittest.TestCase):
             try:
                 # 1. Missing auth -> 401
                 with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
-                    opener.open(urllib.request.Request(url, method="GET"), timeout=5)
+                    opener.open(urllib.request.Request(url, method="GET"), timeout=20.0)
                 self.assertEqual(ctx_unauth.exception.code, 401)
                 ctx_unauth.exception.close()
 
@@ -280,7 +280,7 @@ class WorkerStorageVolumesEndpointTests(unittest.TestCase):
 
                 # 3. Signed HMAC auth -> 200 with exact volumes across Tier 3, Tier 2, Tier 1
                 hdrs = build_signed_auth_headers(TOKEN, method="GET", path="/storage/volumes")
-                with opener.open(urllib.request.Request(url, headers=hdrs, method="GET"), timeout=5) as resp:
+                with opener.open(urllib.request.Request(url, headers=hdrs, method="GET"), timeout=20.0) as resp:
                     self.assertEqual(resp.status, 200)
                     body = json.loads(resp.read().decode("utf-8"))
 

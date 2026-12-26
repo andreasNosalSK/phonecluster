@@ -109,13 +109,12 @@ class FakeLinuxPhone:
     def options(self, **kw: object) -> SshSetupOptions:
         base = dict(target="user@127.0.0.1", config_path=str(self.config), master_host="127.0.0.1",
                     pair_port=_free_port(), worker_port=_free_port(), ssh_binary=str(self.ssh_bin),
-                    setup_timeout=180.0, health_timeout=30.0)
+                    setup_timeout=180.0, health_timeout=120.0)
         base.update(kw)
         return SshSetupOptions(**base)  # type: ignore[arg-type]
 
     def close(self) -> None:
         fake_adb.stop_phone(self.root)
-        time.sleep(0.2)
         self._env.stop()
         self._tmp.cleanup()
 

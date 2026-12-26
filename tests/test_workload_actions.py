@@ -29,7 +29,7 @@ def serve(server):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=2)
+        thread.join(timeout=20.0)
 
 
 def docker_probe(spec, docker):
@@ -153,7 +153,7 @@ class WorkloadActionTests(unittest.TestCase):
                     data=b'{"action":"llama-rpc-stop"}',
                     headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"},
                 )
-                with urllib.request.urlopen(request, timeout=3) as response:
+                with urllib.request.urlopen(request, timeout=20.0) as response:
                     row = json.load(response)["results"][0]
         self.assertTrue(row["ok"])
         self.assertEqual(row["node_id"], "phone")
@@ -174,4 +174,4 @@ class WorkloadActionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node is needed for dashboard JavaScript checks")
     def test_dashboard_browser_action_state(self):
         repo = Path(__file__).resolve().parents[1]
-        subprocess.run(["node", "tests/check_dashboard_actions.mjs"], cwd=repo, check=True, timeout=10)
+        subprocess.run(["node", "tests/check_dashboard_actions.mjs"], cwd=repo, check=True, timeout=60)

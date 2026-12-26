@@ -179,7 +179,7 @@ class TestHybridProfileUpgrades(unittest.TestCase):
         start_cmd = vw["adapters"]["tier2_debian"]["start_cmd"]
         for bad_tok in ("", "{{secret:vaultwarden-admin}}"):
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "ADMIN_TOKEN": bad_tok}
-            res = subprocess.run(["sh", "-c", start_cmd], env=env, capture_output=True, text=True, timeout=10)
+            res = subprocess.run(["sh", "-c", start_cmd], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(res.returncode, 1, (bad_tok, res.stdout, res.stderr))
             self.assertIn("ADMIN_TOKEN", res.stderr)
 
@@ -369,7 +369,7 @@ class TestTier2InstallScriptsIntegrity(unittest.TestCase):
                 self.assertTrue(is_code_only_relpath(f"scripts/apps/{script_name}"))
                 mode = stat.S_IMODE(path.stat().st_mode)
                 self.assertTrue(bool(mode & 0o100), f"{script_name} must be executable")
-                chk = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True, timeout=10)
+                chk = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(chk.returncode, 0, chk.stderr)
                 src = path.read_text(encoding="utf-8")
                 self.assertIn("sha256sum -c", src)

@@ -870,7 +870,7 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
                 ):
                     req = urllib.request.Request(base + ep, data=json.dumps(body).encode(), headers=hdrs, method="POST")
                     with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 403 on {ep}") as ctx:
-                        urllib.request.urlopen(req, timeout=5)
+                        urllib.request.urlopen(req, timeout=20.0)
                     self.assertEqual(ctx.exception.code, 403)
                     ctx.exception.close()
 
@@ -878,7 +878,7 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
                 with mock.patch.object(ctrl_off.apps, "list_deployed", return_value=[]):
                     for get_ep in ("/api/alerts", "/api/stack/export", "/api/stack/plan"):
                         req = urllib.request.Request(base + get_ep, headers={"Authorization": f"Bearer {cfg_off.auth_token}"})
-                        with urllib.request.urlopen(req, timeout=5) as resp:
+                        with urllib.request.urlopen(req, timeout=20.0) as resp:
                             self.assertEqual(resp.status, 200)
                             data = json.loads(resp.read().decode("utf-8"))
                             self.assertIsInstance(data, dict)
@@ -892,13 +892,13 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
                     headers=hdrs,
                     method="POST",
                 )
-                with urllib.request.urlopen(req_c, timeout=5) as resp:
+                with urllib.request.urlopen(req_c, timeout=20.0) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["cordoned"])
             finally:
                 srv_off.shutdown()
                 srv_off.server_close()
-                t.join(timeout=2.0)
+                t.join(timeout=20.0)
 
 
 if __name__ == "__main__":

@@ -116,7 +116,7 @@ class RunningMasterTests(_CaCase):
     def _shown_by(self, port: int, name: str) -> bytes:
         ctx = ssl.create_default_context(cafile=str(self.ca / tls_ca.CA_CERT_FILENAME))
         ctx.check_hostname = False
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw, ctx.wrap_socket(raw, server_hostname=name) as tls:
+        with socket.create_connection(("127.0.0.1", port), timeout=20.0) as raw, ctx.wrap_socket(raw, server_hostname=name) as tls:
             return tls.getpeercert(binary_form=True)
 
     def test_new_connections_get_the_renewed_certificate_without_a_restart(self) -> None:

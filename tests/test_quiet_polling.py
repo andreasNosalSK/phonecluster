@@ -47,7 +47,7 @@ class DashboardTests(unittest.TestCase):
                                               **{k.replace("_", "-"): v for k, v in headers.items()}})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with opener.open(req, timeout=5) as resp:
+            with opener.open(req, timeout=20.0) as resp:
                 return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as exc:
             with exc:

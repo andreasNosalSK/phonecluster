@@ -279,7 +279,7 @@ class TestSecurityPass13(TestCase):
         beacon.start()
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli_s:
-                cli_s.settimeout(1.5)
+                cli_s.settimeout(20.0)
                 cli_s.sendto(deep_json, ("127.0.0.1", beacon.bound_port))
                 cli_s.sendto(json.dumps({"type": PAIR_SEARCH_TYPE}).encode("utf-8"), ("127.0.0.1", beacon.bound_port))
                 reply_bytes, _ = cli_s.recvfrom(4096)
@@ -287,7 +287,7 @@ class TestSecurityPass13(TestCase):
             self.assertEqual(json.loads(reply_bytes.decode("utf-8"))["session_id"], "sid123")
         finally:
             beacon.stop()
-            beacon.join(timeout=2.0)
+            beacon.join(timeout=20.0)
 
         # 2. DiscoveryResponder survives single-packet RecursionError payload
         disc = DiscoveryResponder(
@@ -302,7 +302,7 @@ class TestSecurityPass13(TestCase):
         disc.start()
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli_s:
-                cli_s.settimeout(1.5)
+                cli_s.settimeout(20.0)
                 cli_s.sendto(deep_json, ("127.0.0.1", disc.bound_port))
                 cli_s.sendto(json.dumps({"type": PROBE_TYPE}).encode("utf-8"), ("127.0.0.1", disc.bound_port))
                 reply_bytes, _ = cli_s.recvfrom(4096)
@@ -310,7 +310,7 @@ class TestSecurityPass13(TestCase):
             self.assertEqual(json.loads(reply_bytes.decode("utf-8"))["node_id"], "node1")
         finally:
             disc.stop()
-            disc.join(timeout=2.0)
+            disc.join(timeout=20.0)
 
         # 3. decrypt_bundle enforces 16-byte nonce
         env = encrypt_bundle(b"k" * 32, b"m" * 32, {"x": 1}, "aad")
@@ -514,7 +514,7 @@ class TestSecurityPass13(TestCase):
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        with urllib.request.urlopen(req, timeout=20.0) as resp:
                             return resp.status, json.loads(resp.read().decode("utf-8"))
                     except urllib.error.HTTPError as exc:
                         try:
@@ -532,7 +532,7 @@ class TestSecurityPass13(TestCase):
             finally:
                 dash.shutdown()
                 dash.server_close()
-                th.join(timeout=2.0)
+                th.join(timeout=20.0)
 
     def test_usb_hub_airgap_firewall_quarantine_and_scripts_hardening(self) -> None:
         # 1. list_usb_net_interfaces skips host USB-Ethernet LAN NICs (r8152) and detects phone gadgets (rndis_host)

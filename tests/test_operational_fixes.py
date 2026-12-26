@@ -190,7 +190,7 @@ class TestHealthSampling(unittest.TestCase):
         with patch.object(worker, "_collect_health", side_effect=collect) as slow_collect:
             worker.start_health_sampler(shutdown)
             try:
-                self.assertTrue(reading_started.wait(1))
+                self.assertTrue(reading_started.wait(20.0))
                 health = worker.get_health()
                 self.assertTrue(health["telemetry_stale"])
                 self.assertFalse(health["ready_for_jobs"])

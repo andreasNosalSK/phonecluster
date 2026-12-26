@@ -64,7 +64,7 @@ class DownloadTests(unittest.TestCase):
         return self.sup.deploy_service({"name": "web", "adapter": "tier3_docker", "adapters": {"tier3_docker": {"image": image}}})
 
     def wait_for(self, check) -> None:
-        end = time.monotonic() + 5
+        end = time.monotonic() + 20.0
         while not check():
             self.assertLess(time.monotonic(), end, self.eng.calls)
             time.sleep(0.005)
@@ -80,7 +80,7 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(self.eng.calls, ["pull web:2"])  # nothing stopped yet
         self.assertEqual(self.sup._services["web"].status, "running")
         self.eng.gate.set()
-        t.join(5)
+        t.join(20.0)
         self.assertEqual(res[0][0], 200)
         self.assertEqual(self.eng.calls[0], "pull web:2")
         self.assertEqual(self.eng.calls[-1], "run")
@@ -121,7 +121,7 @@ class DownloadTests(unittest.TestCase):
         t = threading.Thread(target=lambda: res.append(self.deploy("web:1")))
         t.start()
         self.eng.gate.set()
-        t.join(5)
+        t.join(20.0)
         self.assertEqual(res[0][0], 200)
         self.wait_for(lambda: self.sup._prefetch_thread is None)
         self.assertEqual(self.eng.pulls(), ["web:1", "db:1"])

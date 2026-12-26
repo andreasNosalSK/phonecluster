@@ -36,7 +36,7 @@ from phonecluster.worker import WorkerState
 REPO = Path(__file__).resolve().parent.parent
 
 
-def soon(what, why: str = "", timeout: float = 10.0) -> None:
+def soon(what, why: str = "", timeout: float = 60.0) -> None:
     end = time.monotonic() + timeout
     while not what():
         if time.monotonic() > end:

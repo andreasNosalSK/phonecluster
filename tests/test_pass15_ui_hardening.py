@@ -26,7 +26,7 @@ from phonecluster.tui import (
 
 def _open_json(req: urllib.request.Request) -> tuple[int, dict, dict]:
     try:
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
             raw = resp.read().decode("utf-8")
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, json.loads(raw) if raw else {}
@@ -97,13 +97,13 @@ class TestPass15DashboardBackendHardening(TestCase):
     def tearDown(self) -> None:
         self.dash.shutdown()
         self.dash.server_close()
-        self.thread.join(timeout=2.0)
+        self.thread.join(timeout=20.0)
         self.poll_patcher.stop()
         self.jobs_patcher.stop()
 
     def test_security_headers_parity_across_get_head_and_unsupported_methods(self) -> None:
         # 1. GET / HTML has full headers including object-src 'none', COOP, CORP, Permissions-Policy, Cache-Control
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=3.0) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=20.0) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             self.assertEqual(hdrs.get("x-frame-options"), "DENY")
@@ -116,7 +116,7 @@ class TestPass15DashboardBackendHardening(TestCase):
 
         # 2. HEAD / mirrors CSP, COOP, CORP, Permissions-Policy; HEAD /missing also emits security headers
         for path, want_code in [("/", 200), ("/nonexistent", 404)]:
-            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20.0)
             try:
                 conn.request("HEAD", path)
                 res = conn.getresponse()
@@ -132,7 +132,7 @@ class TestPass15DashboardBackendHardening(TestCase):
                 conn.close()
 
         # 3. Unsupported method PUT returns JSON 501 with full security headers (not bare HTML)
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20.0)
         try:
             conn.request("PUT", "/api/exec", body=b"{}")
             res = conn.getresponse()
@@ -166,7 +166,7 @@ class TestPass15DashboardBackendHardening(TestCase):
         self.assertTrue(data.get("valid"))
 
         # Duplicate Sec-Fetch-Site / Origin headers rejected on POST
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3.0)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20.0)
         try:
             conn.putrequest("POST", "/api/gateway/logs/clear")
             conn.putheader("Host", f"127.0.0.1:{self.port}")

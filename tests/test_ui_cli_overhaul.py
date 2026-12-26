@@ -82,7 +82,7 @@ def _http(port: int, path: str, token: str = "", method: str = "GET", body: dict
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=5.0) as resp:
+        with opener.open(req, timeout=20.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
@@ -210,7 +210,7 @@ class TestDashboardLoginServer(unittest.TestCase):
         def _stop() -> None:
             self.dash.shutdown()
             self.dash.server_close()
-            thread.join(timeout=2.0)
+            thread.join(timeout=20.0)
 
         self.addCleanup(_stop)
 
@@ -877,7 +877,7 @@ class TestBtopRenderer(unittest.TestCase):
         poller = Poller(fetch, m, ui)
         poller.start()
         try:
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline and calls["n"] < 2:
                 poller.wake.set()
                 time.sleep(0.05)
@@ -885,7 +885,7 @@ class TestBtopRenderer(unittest.TestCase):
         finally:
             poller.stop_event.set()
             poller.wake.set()
-            poller.join(timeout=2.0)
+            poller.join(timeout=20.0)
         self.assertGreaterEqual(calls["n"], 2)
         self.assertEqual(m.error, "")
         self.assertIn("phone-a", m.cpu)

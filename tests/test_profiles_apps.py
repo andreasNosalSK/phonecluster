@@ -196,7 +196,7 @@ class TestObsidianLivesyncInitScript(unittest.TestCase):
         self.assertNotRegex(src, r"curl\b[^\n]*\|\s*tar\b")
         self.assertNotIn("[[", src)
 
-        chk = subprocess.run(["sh", "-n", str(OBSIDIAN_INIT_SCRIPT)], capture_output=True, text=True, timeout=10)
+        chk = subprocess.run(["sh", "-n", str(OBSIDIAN_INIT_SCRIPT)], capture_output=True, text=True, timeout=60)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
     def test_write_only_generates_single_node_and_obsidian_cors_ini(self) -> None:

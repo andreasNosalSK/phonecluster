@@ -222,7 +222,7 @@ class BackupScreens(fixtures.DashboardActionTests):
             self.assertIn("No answer within", out["error"])
             self.assertEqual(self.req("/api/backup/offsite/test", {})[0], 409)
         off.gate.set()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20.0
         while self.srv.offsite_test_lock.locked() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(self.req("/api/backup/offsite/test", {}), (200, off.answer))

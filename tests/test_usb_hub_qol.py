@@ -229,7 +229,7 @@ class TestUsbHubQolAndSetup(TestCase):
                     if data is not None:
                         hdrs["Content-Type"] = "application/json"
                     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 with (
@@ -257,7 +257,7 @@ class TestUsbHubQolAndSetup(TestCase):
             finally:
                 dash.shutdown()
                 dash.server_close()
-                th.join(timeout=2.0)
+                th.join(timeout=20.0)
 
     def test_cli_systemd_unit_verify_and_script_status(self) -> None:
         unit_adb = generate_usb_hub_systemd_unit("adb", config_path="/etc/pc/cluster.json", repo_dir="/opt/phonecluster")

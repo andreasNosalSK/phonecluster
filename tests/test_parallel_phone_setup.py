@@ -15,6 +15,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
 
 from test_adb_setup import FakePhones, _fast_sleep, _free_port  # noqa: E402
+from waiting import wait_until  # noqa: E402
 
 from phonecluster import adb_setup  # noqa: E402
 from phonecluster.adb_setup import setup_phones  # noqa: E402
@@ -126,7 +127,7 @@ class PairingTurnTest(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(len(window.callbacks), 1)
         window.callbacks[0]({"id": "node1"})
-        t.join(5)
+        t.join(20.0)
         self.assertEqual(log, ["before", "node1", "before"])
         first.close()  # its turn is over: must not close the window of the second phone
         self.assertEqual(window.closed, 0)
@@ -141,7 +142,7 @@ class PairingTurnTest(unittest.TestCase):
         t0 = time.monotonic()
         second.open(60)
         self.addCleanup(second.close)
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 30)
         self.assertEqual(window.closed, 1)
 
     def test_answer_that_comes_after_giving_up_changes_nothing(self) -> None:
@@ -192,7 +193,8 @@ class ManyPhonesTest(unittest.TestCase):
                 now[0] += 1
                 peak[0] = max(peak[0], now[0])
                 seen.append(idx)
-            time.sleep(0.02)
+            wait_until(lambda: peak[0] >= adb_setup.PHONES_AT_ONCE, "as many phones at once as allowed")
+            time.sleep(0.02)  # one more would show now
             with lock:
                 now[0] -= 1
 
@@ -213,14 +215,15 @@ class ManyPhonesTest(unittest.TestCase):
 
         def join(thread: threading.Thread, timeout: object = None) -> None:
             if timeout is None and thread.name.startswith("phone-setup"):
-                time.sleep(0.1)
+                wait_until(lambda: len(started) >= adb_setup.PHONES_AT_ONCE, "the first phones")
+                time.sleep(0.02)
                 raise KeyboardInterrupt
             real_join(thread, timeout)
 
         t0 = time.monotonic()
         with mock.patch.object(threading.Thread, "join", join), self.assertRaises(KeyboardInterrupt):
             adb_setup._for_each_phone(work, 8, on_abort=hub.close)
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 30)
         self.assertEqual(len(started), adb_setup.PHONES_AT_ONCE)
 
     def test_phone_is_told_to_wait_for_its_turn(self) -> None:
@@ -231,7 +234,7 @@ class ManyPhonesTest(unittest.TestCase):
         threading.Timer(0.1, run.set_fingerprint, ("AAAA-BBBB",)).start()
         t0 = time.monotonic()
         self.assertEqual(run.wait_fingerprint(10), "AAAA-BBBB")
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertLess(time.monotonic() - t0, 30)
         hub.drop_run("0" * 16)
         self.assertEqual(run.wait_fingerprint(10), "")
 

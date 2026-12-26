@@ -81,7 +81,7 @@ def _serve(state: WorkerState, identity: WorkerTLSIdentity | None = None) -> Ite
     finally:
         srv.shutdown()
         srv.server_close()
-        thread.join(timeout=2.0)
+        thread.join(timeout=20.0)
 
 
 def _controller(*nodes: NodeConfig) -> MasterController:
@@ -170,7 +170,7 @@ class TestTransportPolicy(unittest.TestCase):
         with mock.patch("socket.create_connection") as connect:
             for req in (unpinned, raw):
                 with self.assertRaises(urllib.error.URLError) as ctx:
-                    opener.open(req, timeout=2)
+                    opener.open(req, timeout=20.0)
                 self.assertIsInstance(ctx.exception.reason, WorkerTLSPolicyError)
                 self.assertIsInstance(ctx.exception.reason, ConnectionRefusedError)
                 messages.append(str(ctx.exception.reason))
@@ -367,7 +367,7 @@ class TestPinnedTLSEndToEnd(unittest.TestCase):
             self.assertIn("not found", body["apps"]["gone"]["error"])
             self.assertEqual(workertls.probe_worker_certificate("127.0.0.1", port), self.id_a.fingerprint)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=20.0)
             try:
                 self.assertEqual(ctx.exception.code, 426)
                 self.assertIn("TLS required", json.loads(ctx.exception.read())["error"])
@@ -391,7 +391,7 @@ class TestPinnedTLSEndToEnd(unittest.TestCase):
             self.assertIn("mismatch", err)
             opener = workertls.build_worker_opener()
             with self.assertRaises(urllib.error.URLError) as ctx:
-                opener.open(workertls.worker_request(node, "127.0.0.1", port, "/health"), timeout=5)
+                opener.open(workertls.worker_request(node, "127.0.0.1", port, "/health"), timeout=20.0)
             self.assertIsInstance(ctx.exception.reason, WorkerTLSPinMismatch)
             self.assertEqual(ctx.exception.reason.actual, self.id_a.fingerprint)
             self.assertEqual(_live_tls_checks([snap])[0].name, "TLS Certificate Pin Mismatch")

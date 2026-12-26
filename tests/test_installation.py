@@ -37,7 +37,7 @@ class MobileInstallationTests(unittest.TestCase):
             # A master named node1 exercises both custom IDs and worker ID allocation.
             answers = "\n127.0.0.1\nphablet\n22\nn\n192.0.2.15\n40\n\n"
             result = subprocess.run(install, env=env, input=answers, capture_output=True, text=True,
-                                    start_new_session=True, timeout=30)
+                                    start_new_session=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             config_path = checkout / "config/cluster.json"
             cfg = json.loads(config_path.read_text(encoding="utf-8"))
@@ -57,7 +57,7 @@ class MobileInstallationTests(unittest.TestCase):
 
             # Reinstall using the existing config without spelling out the ID again.
             subprocess.run(["bash", str(checkout / "install.sh"), "--master", "--non-interactive"],
-                           env=env, check=True, capture_output=True, timeout=30)
+                           env=env, check=True, capture_output=True, timeout=120)
             self.assertIn("--node-id node1", (unit_dir / "phonecluster-worker.service").read_text())
 
 
@@ -125,18 +125,18 @@ class SyncRolloutTests(unittest.TestCase):
             cmd = [sys.executable, str(REPO / "phonecluster_cli.py"), "--config", str(path), "sync"]
 
             preview = subprocess.run(cmd + ["--node-id", "node1", "--dry-run", "--setup-keys"],
-                                     env=env, capture_output=True, text=True, check=True, timeout=10)
+                                     env=env, capture_output=True, text=True, check=True, timeout=120)
             self.assertIn("Would transfer code", preview.stdout)
             self.assertIn("node1", preview.stdout)
             self.assertNotIn("node2", preview.stdout)
             self.assertFalse(trace.exists())
             missing = subprocess.run(cmd + ["--node-id", "bad", "--setup-keys"],
-                                     env=env, capture_output=True, text=True, timeout=10)
+                                     env=env, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("Unknown sync node ID", missing.stderr)
             self.assertFalse(trace.exists())
             subprocess.run(cmd + ["--node-id", "node1", "--node-id", "node1"], env=env,
-                           capture_output=True, text=True, check=True, timeout=10)
+                           capture_output=True, text=True, check=True, timeout=120)
             # One sync of node1: unpack code, read/create its TLS certificate, write config, restart.
             self.assertEqual([line.rsplit("@", 1)[-1] for line in trace.read_text().splitlines()], ["192.0.2.11"] * 4)
 
@@ -168,13 +168,13 @@ class SyncRolloutTests(unittest.TestCase):
             env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "PC_TEST_TRUNCATE": "1"}
             cmd = ["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(path),
                    "--node-id", "node1", "--remote-dir", str(remote)]
-            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("archive checksum mismatch", result.stderr)
             self.assertEqual(old_code.read_text(encoding="utf-8"), "# previous installed code\n")
             self.assertFalse(list(remote.glob(".phonecluster-sync.*")))
             env["PC_TEST_TRUNCATE"] = "0"
-            retry = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            retry = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual(old_code.read_bytes(), (REPO / "phonecluster" / "__init__.py").read_bytes())
             worker_cfg = json.loads((remote / "config" / "cluster.json").read_text(encoding="utf-8"))

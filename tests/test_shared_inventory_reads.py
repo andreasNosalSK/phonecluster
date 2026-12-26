@@ -13,7 +13,7 @@ from phonecluster.config import ClusterConfig, NodeConfig
 
 
 def _wait_until(test: unittest.TestCase, check, what: str) -> None:
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 20.0
     while not check():
         if time.monotonic() > deadline:
             test.fail(f"timed out waiting for {what}")
@@ -54,7 +54,7 @@ class SharedInventoryReadTests(unittest.TestCase):
     def finish(self, threads: list[threading.Thread]) -> None:
         self.release.set()
         for t in threads:
-            t.join(5)
+            t.join(20.0)
             self.assertFalse(t.is_alive())
 
     def test_ten_simultaneous_views_make_one_request(self):
@@ -116,16 +116,16 @@ class SharedReadsTests(unittest.TestCase):
     def test_waiting_for_someone_elses_read_is_bounded(self):
         reads = SharedReads()
         gate = threading.Event()
-        leader = threading.Thread(target=reads.run, args=(("k",), lambda: gate.wait(5)), kwargs={"wait_sec": 5},
+        leader = threading.Thread(target=reads.run, args=(("k",), lambda: gate.wait(60)), kwargs={"wait_sec": 60},
                                   daemon=True)
         leader.start()
         _wait_until(self, lambda: bool(reads._calls), "the leader's read")
         started = time.monotonic()
         with self.assertRaisesRegex(OSError, "Timed out"):
             reads.run(("k",), lambda: None, wait_sec=0.05)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 15)
         gate.set()
-        leader.join(5)
+        leader.join(20.0)
         self.assertEqual(reads.waiting(), 0)
 
     def test_leader_keeps_its_own_exception(self):

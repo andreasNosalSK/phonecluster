@@ -228,7 +228,7 @@ class TestCoreClusterHardening(unittest.TestCase):
         spoofer.bind(("127.0.0.1", 0))
         client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         client.bind(("127.0.0.1", 0))
-        client.settimeout(1.5)
+        client.settimeout(20.0)
 
         route = IngressRouteConfig(listen_port=1, target_node="w1", target_port=bport, proto="udp", bind_host="127.0.0.1")
         # Bind to ephemeral port 0 via manual socket attribute after instantiation
@@ -239,7 +239,7 @@ class TestCoreClusterHardening(unittest.TestCase):
         proxy.start()
         try:
             client.sendto(b"HELLO", ("127.0.0.1", listen_port))
-            backend.settimeout(2.0)
+            backend.settimeout(20.0)
             data, relay_addr = backend.recvfrom(1024)
             self.assertEqual(data, b"HELLO")
             # Attacker sends spoofed UDP reply directly to proxy's ephemeral upstream socket

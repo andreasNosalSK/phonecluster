@@ -77,7 +77,7 @@ class TestLateCertificates(unittest.TestCase):
                     opener = build()
                     for _ in range(2):
                         with self.assertRaises(urllib.error.URLError) as caught:
-                            opener.open(url, timeout=5.0)
+                            opener.open(url, timeout=20.0)
                         self.assertIsInstance(caught.exception.reason, ssl.SSLCertVerificationError)
                     with mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(info["ca_cert_path"])}):
                         trusting = build()

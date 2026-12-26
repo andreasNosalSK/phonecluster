@@ -183,7 +183,7 @@ class TestHomelabExpansion(unittest.TestCase):
                 script = cmd[1]
                 self.assertIn(expected_exec, script)
 
-                syntax = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=10)
+                syntax = subprocess.run(["sh", "-n", "-c", script], capture_output=True, text=True, timeout=60)
                 self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
                 for bad_value in ("", placeholder):
