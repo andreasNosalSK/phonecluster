@@ -25,6 +25,8 @@ same scenarios, so change their rules and messages together.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
 import shlex
@@ -32,6 +34,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import IO, Iterator
 
 REMOTE = "origin"
 FALLBACK_BRANCH = "main"
@@ -323,6 +326,81 @@ def _print_incoming(repo: Path, base: str, tip: str) -> None:
         print(clean(stat))
 
 
+@contextlib.contextmanager
+def _switch_note(repo: Path) -> Iterator[IO[str]]:
+    """The file that says which switch is under way. Only one `pc update` at a time may hold it."""
+    import fcntl
+
+    path = repo / _git(repo, "rev-parse", "--git-path", "phonecluster-switch").stdout.strip()
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise UpdateError(f"cannot write in this folder: {exc}") from exc
+    with open(fd, "r+", encoding="utf-8") as note:
+        try:
+            fcntl.flock(note, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise UpdateError("another pc update is running in this folder; try again when it is done.") from None
+        yield note
+
+
+def _finish_interrupted_switch(repo: Path, note: IO[str], head: str) -> None:
+    """Undo what a power cut left of an earlier `pc update`, so that the files match `head` again.
+
+    Only files that hold what that switch wrote are replaced: the new version, whole or cut off. Anything else is
+    the owner's work, and the check for local changes speaks up about it.
+    """
+    try:
+        switch = json.loads(note.read() or "{}")
+        old, new = str(switch.get("from")), str(switch.get("to"))
+    except (ValueError, AttributeError):
+        return
+    if head not in (old, new):
+        return  # none was interrupted, or somebody chose another version since then
+
+    def blob(rev: str, name: str) -> bytes | None:
+        res = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{rev}:{name}"], stdin=subprocess.DEVNULL, capture_output=True)
+        return res.stdout if res.returncode == 0 else None
+
+    names = [n for n in _git(repo, "diff", "--name-only", "--no-renames", "-z", old, new).stdout.split("\0") if n]
+    (repo / _git(repo, "rev-parse", "--git-path", "index.lock").stdout.strip()).unlink(missing_ok=True)
+    restore = []
+    for name in names:
+        path, wanted, written = repo / name, blob(head, name), blob(new, name)
+        there = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        if there == wanted or (there is None and (path.exists() or path.is_symlink())):
+            continue
+        if there is not None and not (written or b"").startswith(there):
+            continue
+        if wanted is None:
+            path.unlink()
+        else:
+            restore.append(name)
+    _git(repo, "reset", "--quiet", check=False)
+    for start in range(0, len(restore), 200):
+        _git(repo, "--literal-pathspecs", "checkout", "--quiet", head, "--", *restore[start:start + 200])
+    _rewrite(note, "")
+    print("An earlier update was interrupted; its files are repaired.")
+
+
+def _rewrite(note: IO[str], text: str) -> None:
+    note.seek(0)
+    note.truncate()
+    note.write(text)
+    note.flush()
+    os.fsync(note.fileno())
+
+
+def _switch(repo: Path, note: IO[str], old: str, new: str) -> None:
+    _rewrite(note, json.dumps({"from": old, "to": new}))
+    done = _git(repo, "checkout", "--quiet", "--detach", new, check=False)
+    if done.returncode == 0:
+        os.sync()  # git leaves the files it wrote in memory: a power cut soon after would leave them empty
+    _rewrite(note, "")
+    if done.returncode != 0:
+        raise UpdateError(f"git checkout failed.\n{_indented(done.stderr or done.stdout)}")
+
+
 def update_checkout(
     repo: Path,
     ref: str | None = None,
@@ -377,6 +455,9 @@ def update_checkout(
             _warn_untrusted(target)
 
     quoted_repo = shlex.quote(str(repo))
+    if not dry_run:
+        with _switch_note(repo) as note:
+            _finish_interrupted_switch(repo, note, head)
     if head == target.commit:
         print(f"Already at {target.name} ({head[:12]}).")
         if not dry_run:
@@ -411,7 +492,8 @@ def update_checkout(
     if dry_run:
         print("Dry run: the checkout was not changed.")
         return replace(target, verified=signed)
-    _git(repo, "checkout", "--quiet", "--detach", target.commit)
+    with _switch_note(repo) as note:
+        _switch(repo, note, head, target.commit)
     print(f"PhoneCluster is now at {target.name} ({target.commit[:12]}).")
     return replace(target, verified=signed)
 

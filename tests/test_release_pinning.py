@@ -8,8 +8,10 @@ updating an existing checkout, so the two implementations cannot drift apart.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import io
+import json
 import os
 import re
 import shutil
@@ -564,6 +566,49 @@ class PythonUpdaterTests(_UpdateScenarios, unittest.TestCase):
         fx.trust(phone, key)
         fx.git(fx.origin, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.0.0")  # needs no key
         self.assertRefused(self.update(phone, "v9.9.9", require_signed=True), "v9.9.9 was signed as 'v1.0.0'")
+
+    def interrupted(self) -> tuple[Path, str, str]:
+        """A phone whose switch from the first to the second version stopped before git recorded it."""
+        fx = self.fx
+        (fx.upstream / "kept.py").write_text("# kept\n", encoding="utf-8")
+        c1 = fx.commit("first")
+        (fx.upstream / "added.py").write_text("# a new file\n", encoding="utf-8")
+        c2 = fx.commit("second")
+        fx.tag("v0.2.0", c2)
+        fx.push()
+        phone = fx.clone(at=c1)
+        (phone / ".git" / "phonecluster-switch").write_text(json.dumps({"from": c1, "to": c2}), encoding="utf-8")
+        (phone / ".git" / "index.lock").touch()
+        (phone / "phonecluster_cli.py").write_text("", encoding="utf-8")  # git leaves empty and half files
+        (phone / "added.py").write_text("# a n", encoding="utf-8")
+        return phone, c1, c2
+
+    def test_an_update_that_a_power_cut_stopped_is_repaired_and_finished(self):
+        phone, _c1, c2 = self.interrupted()
+        outcome = self.update(phone)
+        self.assertTrue(outcome.ok, outcome.output)
+        self.assertIn("its files are repaired", outcome.output)
+        self.assertEqual(self.fx.head(phone), c2)
+        self.assertEqual(self.fx.git(phone, "status", "--porcelain"), "")
+        self.assertEqual((phone / "added.py").read_text(encoding="utf-8"), "# a new file\n")
+        self.assertNotIn("repaired", self.update(phone).output)
+
+    def test_the_repair_leaves_the_owners_changes_alone(self):
+        for name in ("phonecluster_cli.py", "kept.py"):
+            with self.subTest(name):
+                self.setUp()
+                phone, c1, _c2 = self.interrupted()
+                (phone / name).write_text("# my own work\n", encoding="utf-8")
+                self.assertRefused(self.update(phone), "has local changes")
+                self.assertEqual(self.fx.head(phone), c1)
+                self.assertEqual((phone / name).read_text(encoding="utf-8"), "# my own work\n")
+
+    def test_two_updates_at_once_do_not_mix(self):
+        phone, c1, _c2 = self.interrupted()
+        with open(phone / ".git" / "phonecluster-switch", "r+", encoding="utf-8") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertRefused(self.update(phone), "another pc update is running")
+        self.assertEqual(self.fx.head(phone), c1)
 
     def test_dry_run_verifies_and_lists_commits_without_switching(self):
         fx = self.fx
