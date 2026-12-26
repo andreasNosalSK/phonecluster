@@ -174,6 +174,25 @@ the price per kg and per kWh under Settings, and the watts of a printer in its o
 
 ---
 
+## Messages on Your Phone and Home Assistant
+
+**ntfy or Gotify.** Give the hub the address of your topic, and finished, failed and cancelled prints, a dark camera or a due
+service arrive as readable messages. While the receiver is off, up to 50 messages wait for as long as 12 hours.
+
+```bash
+pc apps deploy printfarm-hub --env ALERT_WEBHOOK_URL="http://:<ntfy-token>@<ntfy-ip>:8094/printfarm"
+```
+
+For Gotify the address is `http://<gotify-ip>:8070/message?token=<app-token>`. Any other address gets the alert as JSON. The public
+ntfy.sh also needs `ALLOW_PUBLIC_URLS=TRUE`.
+
+**Home Assistant.** With `MQTT_HOST` set (`printlab-complete-stack` does this), every printer appears by itself as a device with its
+state, progress, time left, temperatures and file. This is for looking only: nothing can command a printer over MQTT. A printer that
+loses its Wi-Fi in mid-print stays "printing", so an automation that switches the power off does not cut a print. Turn it off with
+`HA_MQTT_DISCOVERY=FALSE`.
+
+---
+
 ## Fumes and the Exhaust Fan (`air-quality-ai-guardian`)
 
 - **Its page** (`:8182`) starts with **Safe to enter**, **Do not enter** or **Not known**, and says why. "Not known" means

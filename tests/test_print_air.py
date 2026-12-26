@@ -308,8 +308,9 @@ class TestMqtt(_HubCase):
 
     def _live(self, **kwargs: Any) -> Any:
         hub = self._hub(mqtt_publish_fn=None, mqtt_port=self.broker.port, ha_mqtt_discovery=True, http_dispatch_fn=lambda *_a: (200, ""), **kwargs)
+        before = self.broker.conn  # of an earlier hub: its last messages may still arrive
         hub.start_mqtt_listener()
-        self.assertTrue(_wait_for(lambda: self.broker.got("phonecluster/aq/state")))
+        self.assertTrue(_wait_for(lambda: self.broker.conn not in (None, before) and self.broker.got("phonecluster/aq/state")))
         return hub
 
     def test_readings_and_commands_arrive_without_mosquitto_sub(self) -> None:

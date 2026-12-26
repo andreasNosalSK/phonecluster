@@ -472,6 +472,7 @@ class TestWhenToLook(unittest.TestCase):
             self._look()
         self.assertEqual(self._told(), ["print_failure_alert"])
         self.hub._ai_checks["a"].alerted_at -= hub_mod.ALERT_AGAIN_SEC
+        self.hub._outbox._recent.clear()  # that was half an hour ago
         self.verdict = _verdict(score=0.9, is_failure=True, label="spaghetti")
         self._look(), self._look(), self._look()
         self.assertEqual(self._told(), ["print_failure_alert"] * 2)

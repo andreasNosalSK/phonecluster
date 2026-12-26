@@ -7542,7 +7542,7 @@ class PrintFarmHub:
         self._emit_alert(
             "camera_problem",
             f"{name}: {text}. The print itself may be fine, but its pictures cannot be checked until this is solved.",
-            {"printer_id": pid, "camera": trouble},
+            {"printer_id": pid, "camera": trouble, "print_id": check.print_id},
         )
 
     def _same_picture_again(self, printer: dict[str, Any], check: _PrintCheck) -> dict[str, Any]:
@@ -7649,7 +7649,7 @@ class PrintFarmHub:
             else:
                 found = f"the AI model sees a failed print: {inf['label']} (score {inf['score']}, {streak} checks in a row). Please have a look"
             found = f"{printer.get('name') or pid}: {found}"
-            extra = {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]}
+            extra = {"printer_id": pid, "print_id": check.print_id, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]}
             if effective_auto_pause:
                 try:
                     cmd_res = self.command_printer(pid, "pause")
@@ -8099,6 +8099,7 @@ _ALERT_LOOKS = {
     "print_failure_alert": ("Print may be failing", 5, "rotating_light"),
     "print_failure_pause": ("Print paused: it may be failing", 5, "rotating_light"),
     "printer_offline_while_printing": ("Printer not reachable while printing", 4, "warning"),
+    "camera_problem": ("Camera shows nothing useful", 3, "camera"),
     "service_due": ("Printer needs service", 3, "wrench"),
     "batch_complete": ("All prints are done", 3, "checkered_flag"),
 }
@@ -8189,7 +8190,7 @@ class _AlertOutbox:
         kind = str(rec.get("kind"))
         about = str(rec.get("printer_id") or "")
         if rec.get("print_id"):  # of one print: the message has the progress in it, which changes when the Wi-Fi comes and goes
-            key: tuple[str, ...] = (kind, about, str(rec["print_id"]))
+            key: tuple[str, ...] = (kind, about, str(rec["print_id"]), str(rec.get("camera") or ""))
         elif about and kind in _ALERTS_ABOUT_A_PRINTER:
             key = (kind, about)
         else:

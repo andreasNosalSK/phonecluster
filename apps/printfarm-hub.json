@@ -103,8 +103,7 @@
     },
     "tier2_debian": {
       "apt": [
-        "python3",
-        "mosquitto-clients"
+        "python3"
       ],
       "install_script": "scripts/apps/printfarm_hub.py",
       "workdir": "/srv/phonecluster/printfarm-hub",
