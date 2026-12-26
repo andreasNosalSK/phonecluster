@@ -1596,11 +1596,11 @@ class AirQualityHub:
                 raise ValueError(f"repeat_sec must be between 0 and {MAX_REPORT_INTERVAL_SEC:.0f}")
             before = self.fleet_state
             gone = min(before["printing_count"] - printing, before["online_count"] - online)
-            if gone > 0:  # went offline while printing: it may well go on
+            if gone > 0 and not repeat:  # went offline while printing: it may well go on. A hub that repeats counts it itself.
                 self._lost_prints = {
                     "count": gone, "materials": [m for m in before["active_materials"] if m not in mats], "until": now + LOST_PRINTER_SEC,
                 }
-            elif online > before["online_count"] or printing > before["printing_count"]:
+            elif repeat or online > before["online_count"] or printing > before["printing_count"]:
                 self._lost_prints = {"count": 0, "materials": [], "until": 0.0}
             self._fleet_heard_at, self._fleet_repeat_sec, self._fleet_restored = now, repeat, False
             self.fleet_state = {

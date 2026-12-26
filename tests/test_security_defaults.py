@@ -755,7 +755,7 @@ class TestAirQualityHubAuthWiring(unittest.TestCase):
         bridge_calls = [e for e in http_events if "/device/purifier1/dps" in e[1]]
         self.assertTrue(bridge_calls, http_events)
         self.assertEqual(bridge_calls[-1][2].get("Authorization"), "Bearer bridge-token-xyz")
-        anon = mod.MqttLink("127.0.0.1", 1, "phonecluster", "", topics=(), will_topic="t", on_message=print, on_connect=print)
+        anon = mod.MqttLink("127.0.0.1", 1, "phonecluster", "", topics=(), will_topic="t", on_message=print, on_connect=print, on_lost=print)
         self.assertIsNone(anon._login)
 
 

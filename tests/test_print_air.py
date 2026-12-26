@@ -770,6 +770,82 @@ class TestPrintHubReports(unittest.TestCase):
         self.assertEqual(sent[-1]["repeat_sec"], 300)
 
 
+class TestBothHubsTogether(_HubCase):
+    """The real print hub reports to the real air hub, with one clock for both."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.air = self._hub()
+        self.reports = True
+        self.answer: dict[str, Any] | None = {"state": "idle"}
+        for name in ("time", "monotonic"):
+            patcher = mock.patch.object(time, name, lambda: self.now)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        hub_mod = _load("printfarm_hub")
+        case = self
+
+        class Printer:
+            default_port = 80
+
+            def forget(self, _pid: str) -> None:
+                pass
+
+            def poll(self, _printer: Any) -> dict[str, Any]:
+                if case.answer is None:
+                    raise OSError("no route to host")
+                return {"online": True, "progress_pct": 50.0, "filename": "case.gcode", **case.answer}
+
+        def http(_m: str, url: str, _h: Any, body: bytes, _t: float) -> tuple[int, str]:
+            if not case.reports:
+                return 503, ""
+            if url.endswith("/api/fleet"):
+                case.air.set_fleet_state(json.loads(body))
+                return 200, "{}"
+            return 200, json.dumps(case.air.status())
+
+        data = self.folder / "prints"
+        data.mkdir()
+        self.prints = hub_mod.PrintFarmHub(data_dir=data, allow_loopback_urls=True, air_quality_hub_url="http://127.0.0.1:9", http_client_fn=http)
+        self.prints.drivers["moonraker"] = Printer()
+        self.prints.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9, "material": "ABS"})
+
+    def _run_on(self, seconds: float, answer: dict[str, Any] | None) -> list[tuple[int, float]]:
+        """Fan speed and what is left of the airing, every 15 seconds."""
+        self.answer, seen = answer, []
+        for _ in range(int(seconds / 15)):
+            self.now += 15
+            self.prints.poll_printer("a")
+            snap = self.air.tick()
+            seen.append((snap["target_pct"], snap["airing_after_print_sec"]))
+        return seen
+
+    def test_a_print_that_ends_while_the_printer_is_offline_is_aired_once(self) -> None:
+        self._run_on(HOUR, {"state": "printing"})
+        self.assertEqual(set(self._run_on(5 * HOUR, None)), {(40, 0)})
+        seen = self._run_on(3 * HOUR, {"state": "idle"})
+        left = [sec for _speed, sec in seen]
+        self.assertGreaterEqual(left[0], 3585)
+        self.assertEqual(left, sorted(left, reverse=True))  # it never begins anew
+        aired = sum(speed > 0 for speed, _sec in seen) * 15
+        self.assertTrue(HOUR <= aired <= HOUR + 6 * MINUTE, aired)
+
+    def test_a_printer_that_is_switched_off_after_its_print_is_not_a_lost_one(self) -> None:
+        self._run_on(HOUR, {"state": "printing"})
+        self.reports = False
+        self._run_on(15, {"state": "complete"})
+        self.reports = True
+        seen = self._run_on(3 * HOUR, None)  # the air hub hears of the end and of the switched-off printer in one message
+        aired = sum(speed > 0 for speed, _sec in seen) * 15
+        self.assertTrue(HOUR <= aired <= HOUR + 7 * MINUTE, aired)
+
+    def test_a_printer_that_never_comes_back_does_not_keep_the_fan_on_for_ever(self) -> None:
+        self._run_on(HOUR, {"state": "printing", "remaining_sec": 7200})
+        seen = self._run_on(30 * HOUR, None)
+        aired = sum(speed > 0 for speed, _sec in seen) * 15
+        self.assertTrue(27 * HOUR <= aired <= 27 * HOUR + 7 * MINUTE, aired)  # 2 h that were left, 24 h of waiting, 1 h of airing
+
+
 class TestDustBridge(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = _load("usb_pm_sds011_bridge")
