@@ -293,6 +293,27 @@ class VaultTests(VaultFixture):
             self.vault.create_pre_update_snapshot()
         self.assertEqual(self.there(full), [False] * 3)
 
+    def test_failed_attempts_do_not_push_out_good_snapshots_on_a_storage_phone(self):
+        self.ctrl.config.auto_update.backup_target = "storage_node"
+        self.ctrl.config.auto_update.backup_storage_node = "w1"
+        key_file = self.root / "backup.key"
+        key_file.write_bytes(KEY)
+        key_file.chmod(0o600)
+        self.ctrl.config.auto_update.backup_key_file = str(key_file)
+        for encrypted in (False, True):
+            with self.subTest(encrypted=encrypted):
+                self.ctrl.config.auto_update.encrypt_backups = encrypted
+                first = self.vault.create_pre_update_snapshot()
+                self.offline = {"w2"}
+                for _ in range(3):
+                    with self.assertRaisesRegex(RuntimeError, "w2"):
+                        self.vault.create_pre_update_snapshot()
+                self.assertEqual(self.there(first), [True] * 3)
+                self.offline = set()
+                self.assertTrue(self.vault.restore_snapshot(first["snapshot_id"], restore_master=False)["ok"])
+                # The Master keeps only its own part, as before.
+                self.assertEqual([p.name for p in (self.root / "backups").iterdir() if "-master." not in p.name], [])
+
     def test_a_storage_phone_cannot_hand_out_another_archive(self):
         self.ctrl.config.auto_update.backup_target = "storage_node"
         self.ctrl.config.auto_update.backup_storage_node = "w1"

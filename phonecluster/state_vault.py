@@ -1759,28 +1759,9 @@ class StateVault:
         worker_results: dict[str, dict[str, Any]] = {}
         warnings: list[str] = []
 
-        # Also stream Master snapshot to dedicated storage_node if configured
-        if target_mode == "storage_node" and storage_node_obj is not None:
-            m_b64 = base64.b64encode(Path(master_meta["archive_path"]).read_bytes()).decode("ascii")
-            sc, sresp = self._call_worker(
-                storage_node_obj,
-                "/backup/receive",
-                {
-                    "snapshot_id": snap_id,
-                    "filename": f"{snap_id}-master{ext}",
-                    "archive_b64": m_b64,
-                    "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
-                    "min_free_disk_mb": au.min_free_disk_mb,
-                    "keep_backups": au.keep_backups,
-                    "tier": int(storage_node_obj.tier or 0),
-                },
-                timeout_sec=60.0,
-            )
-            if sc != 200 or not sresp.get("stored"):
-                raise RuntimeError(
-                    f"Storage node '{storage_node_obj.id}' failed storing Master snapshot: {sresp.get('error', f'HTTP {sc}')}"
-                )
-            locations.append(f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}")
+        # For a storage phone, the archives wait here until every phone has delivered. It deletes its oldest snapshot
+        # with each one it receives, so half snapshots would cost it the whole ones.
+        to_storage: list[tuple[str, Path, list[str]]] = [("Master", Path(master_meta["archive_path"]), [])]
 
         # 3. Capture Worker snapshots according to `backup_target`
         # When encryption is enabled, NEVER leave an unencrypted plaintext `.tar.gz` on the worker's disk:
@@ -1871,28 +1852,11 @@ class StateVault:
                     locations.append(loc)
                     node_locs.append(loc)
 
-                if target_mode == "storage_node" and storage_node_obj is not None:
-                    sc, sresp = self._call_worker(
-                        storage_node_obj,
-                        "/backup/receive",
-                        {
-                            "snapshot_id": snap_id,
-                            "filename": f"{snap_id}-{node.id}{ext}",
-                            "archive_b64": send_b64,
-                            "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
-                            "min_free_disk_mb": au.min_free_disk_mb,
-                            "keep_backups": au.keep_backups,
-                            "tier": int(storage_node_obj.tier or 0),
-                        },
-                        timeout_sec=60.0,
-                    )
-                    if sc != 200 or not sresp.get("stored"):
-                        raise RuntimeError(
-                            f"Storage node '{storage_node_obj.id}' failed storing '{node.id}' snapshot: {sresp.get('error', f'HTTP {sc}')}"
-                        )
-                    loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
-                    locations.append(loc)
-                    node_locs.append(loc)
+                if storage_node_obj is not None:
+                    waiting = master_dir / f"{snap_id}-{node.id}{ext}"
+                    unrecorded.append(waiting)
+                    _atomic_write_bytes(waiting, raw_arc, mode=0o600)
+                    to_storage.append((f"'{node.id}'", waiting, node_locs))
 
             worker_results[node.id] = {
                 "ok": True,
@@ -1902,6 +1866,32 @@ class StateVault:
                 "encrypted": enc_key_bytes is not None,
                 "locations": node_locs,
             }
+
+        if storage_node_obj is not None:
+            for owner, path, locs in to_storage:
+                sc, sresp = self._call_worker(
+                    storage_node_obj,
+                    "/backup/receive",
+                    {
+                        "snapshot_id": snap_id,
+                        "filename": path.name,
+                        "archive_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+                        "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
+                        "min_free_disk_mb": au.min_free_disk_mb,
+                        "keep_backups": au.keep_backups,
+                        "tier": int(storage_node_obj.tier or 0),
+                    },
+                    timeout_sec=60.0,
+                )
+                if sc != 200 or not sresp.get("stored"):
+                    raise RuntimeError(
+                        f"Storage node '{storage_node_obj.id}' failed storing {owner} snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                    )
+                loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
+                locations.append(loc)
+                locs.append(loc)
+            for _owner, path, _locs in to_storage[1:]:
+                path.unlink()
 
         record = {
             "snapshot_id": snap_id,
