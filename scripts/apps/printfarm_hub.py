@@ -4026,6 +4026,7 @@ class PrintFarmHub:
         self._ai_thread: threading.Thread | None = None
 
         self._load_state()
+        self._outbox = _AlertOutbox(self)
         for entry in discover_service_entries(ai_vision_workers, _AI_WORKER_SERVICE_KEYS, services_env=services_env):
             try:
                 worker_payload: dict[str, Any] = {
@@ -4289,53 +4290,44 @@ class PrintFarmHub:
         *,
         webhook_url: str = "",
     ) -> dict[str, Any]:
+        """List an alert and hand it to the threads that deliver it: the printers' polls do not wait for that."""
         rec = {
             "ts": int(time.time()),
             "kind": kind,
             "message": redact_url(message),
             **redact_secrets(extra or {}),
         }
-        with self._lock:
-            self.alerts.appendleft(rec)
-
-        target_hook = webhook_url or self.alert_webhook_url
-        if target_hook:
-            self._http_call(
-                target_hook,
-                method="POST",
-                headers={"Content-Type": "application/json"},
-                body=json.dumps(rec).encode("utf-8"),
-                timeout=4.0,
-            )
-
-        if self.mqtt_host:
-            ok_mh, _err_mh = is_host_safe(
-                self.mqtt_host,
-                self.mqtt_port,
-                allow_public=self.allow_public_urls,
-                allow_loopback=True,
-            )
-            if ok_mh:
-                # Not through mosquitto_pub: its command line would show the password to every process.
-                try:
-                    sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
-                    try:
-                        sock.sendall(
-                            mqtt_encode_connect(
-                                f"pc-hub-pub-{secrets.token_hex(3)}",
-                                username=self.mqtt_username,
-                                password=self.mqtt_password,
-                                keepalive=15,
-                            )
-                        )
-                        sock.recv(16)
-                        sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
-                        sock.sendall(mqtt_encode_disconnect())
-                    finally:
-                        sock.close()
-                except OSError:
-                    pass
+        if self._outbox.add(rec, webhook_url or self.alert_webhook_url) and self.mqtt_host:
+            self._send_mqtt_alert(rec)
         return rec
+
+    def _send_mqtt_alert(self, rec: dict[str, Any]) -> None:
+        ok_mh, _err_mh = is_host_safe(
+            self.mqtt_host,
+            self.mqtt_port,
+            allow_public=self.allow_public_urls,
+            allow_loopback=True,
+        )
+        if ok_mh:
+            # Not through mosquitto_pub: its command line would show the password to every process.
+            try:
+                sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
+                try:
+                    sock.sendall(
+                        mqtt_encode_connect(
+                            f"pc-hub-pub-{secrets.token_hex(3)}",
+                            username=self.mqtt_username,
+                            password=self.mqtt_password,
+                            keepalive=15,
+                        )
+                    )
+                    sock.recv(16)
+                    sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
+                    sock.sendall(mqtt_encode_disconnect())
+                finally:
+                    sock.close()
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Fleet Summary, Air Quality Hub Sync & Batch Safe-To-Enter
@@ -5611,6 +5603,7 @@ class PrintFarmHub:
 
     def start_background_threads(self) -> None:
         self._stop.clear()
+        self._outbox.start()
         if self._poll_thread is None or not self._poll_thread.is_alive():
             self._poll_thread = threading.Thread(target=self._poll_loop, name="printfarm-hub-poll", daemon=True)
             self._poll_thread.start()
@@ -5620,6 +5613,7 @@ class PrintFarmHub:
 
     def stop_background_threads(self) -> None:
         self._stop.set()
+        self._outbox.stop()
 
     def _in_background(
         self, printer_ids: list[str], busy: set[str], slots: threading.BoundedSemaphore, check: Callable[[str], Any]
@@ -5700,6 +5694,9 @@ class PrintFarmHub:
                     "ai_supervisor": redact_url(self.ai_supervisor_url) if self.ai_supervisor_url else "",
                     "mqtt_configured": bool(self.mqtt_host),
                     "alert_webhook_configured": bool(self.alert_webhook_url),
+                    "alert_channel": _alert_channel(self.alert_webhook_url) if self.alert_webhook_url else "",
+                    "alerts_waiting": self._outbox.waiting(),
+                    "alert_error": self._outbox.last_error,
                 },
                 "material_grams": dict(self.material_grams),
                 "last_hub_push_result": self._last_hub_push_result,
@@ -5708,6 +5705,253 @@ class PrintFarmHub:
                 "alerts": list(self.alerts)[:30],
                 "ai_history": list(self.ai_history)[:30],
             }
+
+
+# ---------------------------------------------------------------------------
+# Delivery of Alerts: ntfy, Gotify or a Generic JSON Webhook
+# ---------------------------------------------------------------------------
+
+MAX_UNSENT_ALERTS = 50
+ALERTS_KEPT = 100  # in server_state.json, for after a restart
+ALERT_RETRY_SEC = (5.0, 15.0, 60.0, 300.0, 900.0)  # after the first, second... failure; then every 15 minutes
+ALERT_GIVE_UP_SEC = 12 * 3600
+ALERT_SAVE_EVERY_SEC = 30.0  # at most one write in this time, to spare the phone's storage
+ALERT_REPEAT_SEC = 600.0  # the same alert again within this time is counted, not sent
+_ALERT_ONCE_SEC = {"print_finished": 60.0, "print_cancelled": 60.0, "print_failure_pause": 60.0}  # each of these is news
+# The text of this one has a new score each time.
+_ALERTS_ABOUT_A_PRINTER = frozenset({"print_failure_alert"})
+# kind: (title, ntfy priority 1-5, ntfy tags; the first becomes a picture)
+_ALERT_LOOKS = {
+    "print_finished": ("Print finished", 3, "tada"),
+    "print_failed": ("Print failed", 5, "rotating_light"),
+    "print_cancelled": ("Print cancelled", 3, "stop_button"),
+    "print_failure_alert": ("Print may be failing", 5, "rotating_light"),
+    "print_failure_pause": ("Print paused: it may be failing", 5, "rotating_light"),
+    "printer_offline_while_printing": ("Printer not reachable while printing", 4, "warning"),
+    "service_due": ("Printer needs service", 3, "wrench"),
+    "batch_complete": ("All prints are done", 3, "checkered_flag"),
+}
+
+
+def _alert_channel(url: str) -> str:
+    """What answers at the address of ALERT_WEBHOOK_URL: "ntfy", "gotify", or "webhook" for anything else."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port, path = (parts.hostname or "").lower(), parts.port, parts.path.rstrip("/")
+    except ValueError:
+        return "webhook"
+    if path.endswith("/message") and ("gotify" in host or port == 8070 or "token=" in parts.query):
+        return "gotify"
+    if ("ntfy" in host or port == 8094) and re.fullmatch(r"/[-_A-Za-z0-9]{1,64}", path):  # 8094: apps/ntfy-alerts.json
+        return "ntfy"
+    return "webhook"
+
+
+def _header_text(text: str) -> str:
+    """Text for an HTTP header, which only holds ASCII. ntfy decodes this form (RFC 2047) again."""
+    line = " ".join(text.split())
+    return line if line.isascii() else f"=?UTF-8?B?{base64.b64encode(line.encode('utf-8')).decode('ascii')}?="
+
+
+def _alert_request(url: str, rec: dict[str, Any], printer_name: str = "", *, now: float | None = None) -> tuple[dict[str, str], bytes]:
+    """The headers and the body that tell the receiver at `url` about an alert."""
+    channel = _alert_channel(url)
+    if channel == "webhook":
+        return {"Content-Type": "application/json"}, json.dumps(rec).encode("utf-8")
+    kind = str(rec.get("kind") or "alert")
+    title, priority, tag = _ALERT_LOOKS.get(kind, (kind.replace("_", " ").capitalize(), 3, "printer"))
+    if printer_name:
+        title = f"{title}: {printer_name}"
+    text = str(rec.get("message") or title)[:1500]
+    ts = float(rec.get("ts") or 0)
+    if (time.time() if now is None else now) - ts > 120:
+        text += f"\n(From {time.strftime('%H:%M', time.localtime(ts))}. It could not be sent then.)"
+    if channel == "gotify":
+        answer = {"title": title, "message": text, "priority": {3: 5, 4: 7, 5: 9}[priority]}
+        return {"Content-Type": "application/json"}, json.dumps(answer).encode("utf-8")
+    return {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Title": _header_text(title[:120]),
+        "Priority": str(priority),
+        "Tags": f"{tag},printfarm",
+    }, text.encode("utf-8")
+
+
+class _AlertOutbox:
+    """Delivers alerts in a thread of its own, and tries again when that fails.
+
+    The thread is there only while something waits to be sent or written. Everything is guarded by the hub's
+    lock, since `add` may be called by somebody who holds it.
+    """
+
+    def __init__(self, hub: PrintFarmHub) -> None:
+        self._hub = hub
+        self._news = threading.Condition(hub._lock)
+        self._thread: threading.Thread | None = None
+        self._unsent: list[dict[str, Any]] = []
+        self._recent: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
+        self._failures = 0
+        self._next_try = 0.0
+        self._save_at: float | None = None
+        self._saved_at = -ALERT_SAVE_EVERY_SEC
+        self._writing = threading.Lock()
+        self.last_error = ""
+        self._load()
+
+    def waiting(self) -> int:
+        return len(self._unsent)
+
+    def add(self, rec: dict[str, Any], url: str) -> bool:
+        """List an alert and send it. False: the same one was sent a moment ago."""
+        kind = str(rec.get("kind"))
+        about = str(rec.get("printer_id") or "")
+        key = (kind, about) if about and kind in _ALERTS_ABOUT_A_PRINTER else (kind, about, str(rec.get("message")))
+        now = time.monotonic()
+        with self._news:
+            self._recent = {k: v for k, v in self._recent.items() if now - v[0] < _ALERT_ONCE_SEC.get(k[0], ALERT_REPEAT_SEC)}
+            earlier = self._recent.get(key)
+            if earlier is not None:
+                told_at, old = earlier
+                rec["count"] = int(old.get("count", 1)) + 1
+                rec["first_ts"] = old.get("first_ts", old["ts"])
+                for place, listed in enumerate(self._hub.alerts):
+                    if listed is old:
+                        del self._hub.alerts[place]
+                        break
+                self._hub.alerts.appendleft(rec)
+                self._recent[key] = (told_at, rec)
+                for item in self._unsent:
+                    if item["rec"] is old:
+                        item["rec"] = rec
+                return False
+            self._recent[key] = (now, rec)
+            self._hub.alerts.appendleft(rec)
+            if url:
+                self._unsent.append({"rec": rec, "url": url, "since": now})
+                del self._unsent[:-MAX_UNSENT_ALERTS]
+            self._save_soon_locked()
+            self._start_locked()
+            return True
+
+    def start(self) -> None:
+        with self._news:
+            self._start_locked()
+
+    def stop(self) -> None:
+        """What is not written yet is written now; what is not sent yet is sent after the next start."""
+        with self._news:
+            self._news.notify_all()
+            unwritten = self._save_at is not None
+        if unwritten:
+            self._save()
+
+    def _save_soon_locked(self) -> None:
+        if self._hub.data_dir is not None and self._save_at is None:
+            self._save_at = max(time.monotonic() + 0.5, self._saved_at + ALERT_SAVE_EVERY_SEC)
+
+    def _start_locked(self) -> None:
+        if self._thread is not None:
+            self._news.notify_all()
+        elif self._unsent or self._save_at is not None:
+            thread = threading.Thread(target=self._run, name="printfarm-hub-alerts", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:  # the phone has no room for another thread now: the next alert tries again
+                return
+            self._thread = thread
+
+    def _run(self) -> None:
+        while True:
+            item = None
+            with self._news:
+                now = time.monotonic()
+                if self._hub._stop.is_set() or not (self._unsent or self._save_at is not None):
+                    self._thread = None
+                    return
+                if self._unsent and self._next_try <= now:
+                    item = self._unsent[0]
+                elif self._save_at is None or self._save_at > now:
+                    waits = [self._next_try] if self._unsent else []
+                    waits += [self._save_at] if self._save_at is not None else []
+                    self._news.wait(min(waits) - now)
+                    continue
+            if item is None:
+                self._save()
+            else:
+                self._send(item)
+
+    def _send(self, item: dict[str, Any]) -> None:
+        rec = item["rec"]
+        with self._hub._lock:
+            printer = self._hub.printers.get(str(rec.get("printer_id") or "")) or {}
+            name = str(printer.get("name") or rec.get("printer_id") or "")
+        # The clock of a phone may jump when it finds the network: it only counts for alerts from before a restart.
+        age = time.monotonic() - item["since"] if "since" in item else time.time() - rec["ts"]
+        old = age > ALERT_GIVE_UP_SEC
+        ok, code, text = False, 0, "it could not be sent for 12 hours"
+        if not old:
+            try:
+                headers, body = _alert_request(item["url"], rec, name)
+                ok, code, text = self._hub._http_call(item["url"], method="POST", headers=headers, body=body, timeout=8.0)
+            except Exception as exc:  # one odd alert must not end this thread, and with it all later ones
+                code, text = 400, f"{type(exc).__name__}: {exc}"
+        refused = 400 <= code < 500 and code not in {408, 425, 429}  # trying again would not change that
+        with self._news:
+            self.last_error = "" if ok else redact_url(f"HTTP {code}: {text}" if code else text)[:200]
+            if ok or old or refused:
+                self._unsent = [x for x in self._unsent if x is not item]
+                self._failures = 0
+                self._next_try = 0.0
+                self._save_soon_locked()
+            else:
+                self._next_try = time.monotonic() + ALERT_RETRY_SEC[min(self._failures, len(ALERT_RETRY_SEC) - 1)]
+                self._failures += 1
+
+    def _path(self) -> Path | None:
+        return None if self._hub.data_dir is None else self._hub.data_dir / "server_state.json"
+
+    def _save(self) -> None:
+        path = self._path()
+        with self._writing:
+            with self._news:
+                self._save_at = None
+                self._saved_at = time.monotonic()
+                state = {
+                    "alerts": list(self._hub.alerts)[:ALERTS_KEPT],
+                    "unsent": [x["rec"] for x in self._unsent if x["url"] == self._hub.alert_webhook_url],
+                }
+            if path is not None:
+                try:
+                    _atomic_write_json(path, state, mode=0o600)
+                except (OSError, ValueError, TypeError) as exc:
+                    print(f"WARN: {path.name} could not be written: {type(exc).__name__}", flush=True)
+
+    def _load(self) -> None:
+        path = self._path()
+        if path is None or not path.is_file():
+            return
+
+        def usable(alerts: Any) -> list[dict[str, Any]]:
+            return [
+                a for a in (alerts if isinstance(alerts, list) else [])
+                if isinstance(a, dict) and type(a.get("ts")) is int and isinstance(a.get("kind"), str) and isinstance(a.get("message"), str)
+            ]
+
+        def no_number(text: str) -> None:
+            raise ValueError(f"{text} is no number")
+
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"), parse_constant=no_number)
+            if not isinstance(state, dict):
+                raise ValueError("not an object")
+        except (OSError, ValueError, RecursionError) as exc:
+            _keep_damaged(path, exc)
+            return
+        self._hub.alerts.extend(usable(state.get("alerts"))[:ALERTS_KEPT])
+        if self._hub.alert_webhook_url:
+            self._unsent = [
+                {"rec": a, "url": self._hub.alert_webhook_url} for a in usable(state.get("unsent"))[-MAX_UNSENT_ALERTS:]
+            ]
 
 
 # ---------------------------------------------------------------------------
