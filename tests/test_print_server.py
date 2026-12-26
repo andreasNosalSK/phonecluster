@@ -729,6 +729,95 @@ class TestConnections(ServerCase):
         log.write.assert_not_called()
 
 
+class TestPollingPace(ServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.make_hub(poll_interval_sec=8.0)
+        self.now = 1000.0
+        self.clock = mock.patch.object(hub_mod.time, "monotonic", lambda: self.now)
+
+    def polls(self, seconds: float, **states: str) -> dict[str, int]:
+        """How often each printer is asked in that time, by running the loop's plan without waiting."""
+        counts = dict.fromkeys(states, 0)
+        for name, state in states.items():
+            self.hub.printers[name]["telemetry"] = {"state": state, "online": state != "offline"}
+        end = self.now + seconds
+        with self.clock:
+            while self.now < end:
+                due, wait = self.hub._due_polls()
+                for name in due:
+                    counts[name] += 1
+                self.now += wait
+        return counts
+
+    def test_resting_printers_are_asked_less_often_and_a_printing_one_is_not(self) -> None:
+        for name in ("busy", "paused", "idle", "gone", "odd"):
+            self.add_printer(self.hub, name)
+        states = {"busy": "printing", "paused": "paused", "idle": "idle", "gone": "offline", "odd": "calibrating"}
+        first = self.polls(300, **states)
+        self.assertGreaterEqual(min(first.values()), 37)
+        self.polls(1800, **states)
+        later = self.polls(3600, **states)
+        for name in ("busy", "paused", "odd"):
+            self.assertGreaterEqual(later[name], 449, name)
+        self.assertLessEqual(later["idle"], 130)
+        self.assertGreaterEqual(later["idle"], 110, "a print started at the printer itself is noticed within 30 seconds")
+        self.assertLessEqual(later["gone"], 65)
+
+    def test_a_printer_that_starts_or_ends_a_print_is_watched_closely_again(self) -> None:
+        self.add_printer(self.hub)
+        self.polls(3600, a="idle")
+        self.assertGreaterEqual(self.polls(60, a="printing")["a"], 6)
+        self.assertGreaterEqual(self.polls(60, a="complete")["a"], 7)
+
+    def test_an_open_page_and_a_command_end_the_rest(self) -> None:
+        self.add_printer(self.hub)
+        self.polls(3600, a="idle")
+        self.hub._poll_wake.clear()
+        with self.clock:
+            self.hub._due_polls()  # one was due just now
+            self.now += 9
+            self.assertEqual(self.hub._due_polls()[0], [])
+            self.hub.page_in_use()
+            self.assertTrue(self.hub._poll_wake.is_set())
+            self.assertEqual(self.hub._due_polls()[0], ["a"], "at once when the page is opened")
+            self.hub._poll_wake.clear()
+            self.hub.page_in_use()
+            self.assertFalse(self.hub._poll_wake.is_set(), "not again for each refresh")
+            self.hub.poll_soon("a")
+            due, wait = self.hub._due_polls()
+            self.assertEqual((due, round(wait, 3)), ([], hub_mod.POLL_AFTER_COMMAND_SEC))
+            self.now += wait
+            self.assertEqual(self.hub._due_polls()[0], ["a"])
+        self.assertGreaterEqual(self.polls(120, a="idle")["a"], 14)
+
+    def test_no_printers_no_wakeups_and_a_new_one_is_asked_at_once(self) -> None:
+        with self.clock:
+            self.assertEqual(self.hub._due_polls(), ([], 60.0))
+        asked = threading.Event()
+        with mock.patch.object(self.hub, "poll_printer", lambda _pid: asked.set()):
+            self.hub.start_background_threads()
+            self.add_printer(self.hub)
+            self.assertTrue(asked.wait(10))
+
+    def test_requests_wake_the_polling(self) -> None:
+        self.add_printer(self.hub)
+        self.hub.drivers["moonraker"].command = lambda *_args: {"ok": True}
+        self.serve(self.hub)
+        for method, path, body, soon in (
+            ("GET", "/health", None, False), ("GET", "/api/status", None, False), ("POST", "/api/printers/a/command", b'{"action": "pause"}', True),
+            ("POST", "/api/queue/job-1/start", b"", True), ("PUT", "/api/printers/a", b'{"driver": "moonraker"}', True),
+            ("POST", "/api/materials/usage", b'{"grams": 1}', False),
+        ):
+            with self.subTest(path=path):
+                self.hub._poll_soon.clear()
+                self.ask(method, path, body, Authorization="Bearer test-token")
+                if soon:
+                    wait_for(lambda: "a" in self.hub._poll_soon, "the next poll to be planned")
+                self.assertEqual("a" in self.hub._poll_soon, soon)
+        self.assertGreater(self.hub._watched_until, 0)
+
+
 @unittest.skipUnless(sys.platform == "linux", "reads /proc")
 class TestStopping(unittest.TestCase):
     def test_no_thread_can_take_the_stop_signal_away(self) -> None:

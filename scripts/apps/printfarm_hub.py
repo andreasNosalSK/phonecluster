@@ -4034,6 +4034,11 @@ class PrintFarmHub:
         self._starting_jobs: set[str] = set()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
+        self._poll_wake = threading.Event()
+        self._polled_at: dict[str, float] = {}
+        self._poll_soon: dict[str, float] = {}
+        self._quiet_since: dict[str, tuple[str, float]] = {}
+        self._watched_until = 0.0
 
         self._load_state()
         self._outbox = _AlertOutbox(self)
@@ -4603,6 +4608,7 @@ class PrintFarmHub:
             self.printers[pid] = record
             self._save_printers_locked()
             view = self._redact_printer_view(record)
+        self._poll_wake.set()  # ask a new printer at once
 
         if existing and existing.get("driver") != driver:
             self._forget_connections(pid)
@@ -5597,6 +5603,7 @@ class PrintFarmHub:
 
     def stop_background_threads(self) -> None:
         self._stop.set()
+        self._poll_wake.set()
         self._outbox.stop()
         self._mqtt.stop()
 
@@ -5635,13 +5642,71 @@ class PrintFarmHub:
                 with self._lock:
                     busy.discard(pid)
 
+    def page_in_use(self) -> None:
+        """Somebody looks at the printers now: ask all of them at the usual pace, and at once those that rested."""
+        rested = time.monotonic() >= self._watched_until
+        self._watched_until = time.monotonic() + PAGE_IN_USE_SEC
+        if rested:
+            self._poll_wake.set()
+
+    def poll_soon(self, printer_id: str = "") -> None:
+        """Something was changed or commanded: look at that printer (or all) after it had a moment to react."""
+        with self._lock:
+            for pid in [printer_id] if printer_id else list(self.printers):
+                self._poll_soon[pid] = time.monotonic() + POLL_AFTER_COMMAND_SEC
+                self._quiet_since.pop(pid, None)
+        self._poll_wake.set()
+
+    def _poll_pace(self, pid: str, now: float) -> float:
+        """How long to wait between two polls of a printer. One that prints, or is in a state unknown here, never rests."""
+        printer = self.printers[pid]
+        state = str((printer.get("telemetry") or {}).get("state") or printer.get("state") or "").lower()
+        if state not in _RESTING_STATES:
+            self._quiet_since.pop(pid, None)
+            return self.poll_interval_sec
+        known, since = self._quiet_since.get(pid, ("", now))
+        if known != state:
+            self._quiet_since[pid] = (state, now)
+            since = now
+        if now < self._watched_until or now - since < POLL_REST_AFTER_SEC:
+            return self.poll_interval_sec
+        away = state == "offline" and now - since >= POLL_AWAY_AFTER_SEC
+        return max(self.poll_interval_sec, POLL_AWAY_SEC if away else POLL_REST_SEC)
+
+    def _due_polls(self) -> tuple[list[str], float]:
+        """The printers to ask now, and how long nothing else is due."""
+        now = time.monotonic()
+        wait = 60.0
+        due: list[str] = []
+        together = self.poll_interval_sec / 4  # those nearly due are asked in the same round: one wakeup, not many
+        with self._lock:
+            for known in (self._polled_at, self._poll_soon, self._quiet_since):
+                for pid in [x for x in known if x not in self.printers]:
+                    del known[pid]
+            for pid in self.printers:
+                pace = self._poll_pace(pid, now)
+                left = self._polled_at[pid] + pace - now if pid in self._polled_at else 0.0
+                soon = self._poll_soon.get(pid)
+                if left <= together or (soon is not None and soon <= now):
+                    due.append(pid)
+                    self._polled_at[pid] = now
+                    if soon is not None and soon <= now:
+                        del self._poll_soon[pid]
+                    left = pace
+                if pid in self._poll_soon:
+                    left = min(left, self._poll_soon[pid] - now)
+                wait = min(wait, left)
+        return due, max(0.01, wait)
+
     def _poll_loop(self) -> None:
         busy: set[str] = set()
-        while not self._stop.is_set():
-            with self._lock:
-                pids = list(self.printers.keys())
-            self._in_background(pids, busy, self._poll_slots, self._poll_and_tell)
-            self._stop.wait(self.poll_interval_sec)
+        while True:
+            self._poll_wake.clear()
+            if self._stop.is_set():
+                return
+            due, wait = self._due_polls()
+            self._in_background(due, busy, self._poll_slots, self._poll_and_tell)
+            self._poll_wake.wait(wait)
 
     def _scheduled_ai_check(self, printer_id: str) -> None:
         raw_bytes, _ctype = self.fetch_printer_snapshot(printer_id, bypass_cache=True)
@@ -5705,6 +5770,14 @@ class PrintFarmHub:
             return full
 
 
+# Idle, finished and unreachable printers are asked less often while nobody looks at the page.
+_RESTING_STATES = frozenset({"idle", "complete", "failed", "offline"})
+POLL_REST_AFTER_SEC = 300.0
+POLL_REST_SEC = 30.0  # below the 60 seconds after which a Bambu printer closes a silent connection
+POLL_AWAY_AFTER_SEC = 1800.0
+POLL_AWAY_SEC = 60.0
+POLL_AFTER_COMMAND_SEC = 1.5
+PAGE_IN_USE_SEC = 20.0
 BRIEF_ALERTS = 10
 _JOB_DETAILS = frozenset({"archived_path", "driver_result", "sha256"})
 _NOISE_KEYS = frozenset({"updated_at", "last_check_ts", "latency_ms", "last_latency_ms", "last_seen", "requests", "filament_used_mm"})
@@ -7511,6 +7584,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
                 return
             if path == "/api/status":
+                hub.page_in_use()
                 if _truthy_flag(qs.get("full")):
                     self._send_json(HTTPStatus.OK, hub.status())
                     return
@@ -7854,10 +7928,20 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             finally:
                 if in_memory:
                     upload_turns.give_back(in_memory)
+                self._look_again(path)
 
         # --------------------------------------------------------------
         # PUT & DELETE Routes
         # --------------------------------------------------------------
+
+        def _look_again(self, path: str) -> None:
+            """After a command, an upload or a change: ask the printer soon, and tell Home Assistant."""
+            found = re.match(r"/(?:api/printers|slicer)/([a-z0-9][a-z0-9_-]{0,47})(?:/|$)", path)
+            if found and found.group(1) in hub.printers:
+                hub.poll_soon(found.group(1))
+            elif path == "/api/printers" or path.startswith("/api/queue/"):
+                hub.poll_soon()
+            hub._mqtt.wake()
 
         def do_PUT(self) -> None:  # noqa: N802
             path, _qs = self._parse_path_and_query()
@@ -7873,6 +7957,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             try:
                 obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                 view = hub.upsert_printer(obj, explicit_id=m_pr.group(1))
+                self._look_again(path)
                 self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
@@ -7884,6 +7969,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
             if m_pr:
                 if hub.delete_printer(m_pr.group(1)):
+                    self._look_again(path)
                     self._send_json(HTTPStatus.OK, {"ok": True, "deleted": m_pr.group(1)})
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "printer not found"})
