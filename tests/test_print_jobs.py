@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import csv
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -11,7 +11,7 @@ import json
 import os
 import tempfile
 import threading
-import time
+import tracemalloc
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -787,6 +787,96 @@ class TestWebInterface(HubCase):
             with self.subTest(path=path):
                 self.assertEqual(self.ask("POST", path, {}, token="wrong")[0], 401)
         self.assertEqual(self.ask("POST", "/api/queue/x/again")[0], 404)
+
+    def upload(self, body: bytes, boundary: str = "B", path: str = "/slicer/a/api/files/local") -> tuple[int, Any]:
+        return self.ask("POST", path, body, **{"Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+    def test_a_large_file_does_not_fill_the_memory(self) -> None:
+        size = 24 * 1024 * 1024
+        head, tail = (
+            b'--B\r\nContent-Disposition: form-data; name="queue"\r\n\r\ntrue\r\n'
+            b'--B\r\nContent-Disposition: form-data; name="file"; filename="big.gcode"\r\n\r\n; filament used [g] = 7\n',
+            b"\n; estimated printing time (normal mode) = 1h 2m\n\r\n--B--\r\n",
+        )
+        piece = b"G1 X10 Y10 E1.0\n" * 4096
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/slicer/a/api/files/local")
+        for name, value in (("X-Api-Key", "test-token"), ("Content-Type", "multipart/form-data; boundary=B"),
+                            ("Content-Length", str(len(head) + size + len(tail)))):
+            conn.putheader(name, value)
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        conn.endheaders(head)
+        for _ in range(size // len(piece)):
+            conn.send(piece)
+        conn.send(tail)
+        answer = conn.getresponse()
+        job = json.loads(answer.read())["hub"]["job"]
+        peak = tracemalloc.get_traced_memory()[1]
+        self.assertLess(peak, size // 2)
+        stored = (self.data_dir / "uploads" / "a" / "big.gcode").read_bytes()
+        self.assertEqual((len(stored), job["size_bytes"]), (job["size_bytes"], len(stored)))
+        self.assertEqual(job["sha256"], hashlib.sha256(stored).hexdigest())
+        self.assertEqual((job["metadata"]["filament_grams"], job["metadata"]["estimated_time_sec"]), (7.0, 3720))
+        self.assertEqual(list((self.data_dir / "uploads" / "_incoming").iterdir()), [])
+
+    def test_an_upload_that_fails_leaves_nothing_behind(self) -> None:
+        good = b'--B\r\nContent-Disposition: form-data; name="file"; filename="cube.gcode"\r\n\r\nG28\n\r\n--B--\r\n'
+        for body in (
+            good.replace(b"--B--", b""), good.replace(b"cube.gcode", b"../x.gcode"), good.replace(b"G28\n", b""),
+            good.replace(b"filename", b"filenam"), b"", b"--B" + b"x" * 5000, good.replace(b"\r\n\r\n", b"x" * 20000),
+            good.replace(b'filename="cube.gcode"\r\n\r\nG28\n', b"\r\n\r\n" + b"x" * 70000),
+        ):
+            with self.subTest(body=body[:120]):
+                self.assertEqual(self.upload(body)[0], 400)
+        self.assertEqual(self.upload(good, path="/slicer/nobody/api/files/local")[0], 404)
+        self.assertEqual([p for p in (self.data_dir / "uploads").rglob("*") if p.is_file()], [])
+        self.assertEqual(self.upload(good)[0], 201)
+
+    def test_the_picture_of_a_job(self) -> None:
+        def picture(_filename: str, data: bytes) -> tuple[bytes, str] | None:
+            if b"broken" in data:
+                raise IndexError("x")
+            return (b"\x89PNG" + data[:3], "image/png") if b"pic" in data else ((b"<svg/>", "image/svg+xml") if b"svg" in data else None)
+
+        with mock.patch.object(hub_mod, "extract_thumbnail", picture, create=True):
+            with_picture = self.queue("a.gcode", b"pic\n" + PLA_100G)
+            others = [self.queue(f"{n}.gcode", data) for n, data in enumerate((b"broken", b"svg", b"G28\n"))]
+        jobs = {job["id"]: job["has_thumbnail"] for job in self.ask("GET", "/api/queue")[1]["queue"]}
+        self.assertEqual(jobs, {with_picture: True, **{job: False for job in others}})
+        self.assertEqual(self.ask("GET", f"/api/queue/{with_picture}/thumbnail"), (200, b"\x89PNGpic"))
+        self.assertEqual(self.answer.headers["Content-Type"], "image/png")
+        self.assertEqual(self.ask("GET", f"/api/queue/{others[0]}/thumbnail")[0], 404)
+        self.hub.start_queued_job(with_picture)
+        self.says("printing", 50, "a.gcode")
+        self.says("complete", 100, "a.gcode")
+        item = self.ask("GET", "/api/history")[1]["items"][0]
+        self.assertTrue(item["has_thumbnail"])
+        self.assertEqual(self.ask("GET", f"/api/history/{item['id']}/thumbnail"), (200, b"\x89PNGpic"))
+
+
+class TestUploadParts(unittest.TestCase):
+    def test_wherever_the_body_is_cut(self) -> None:
+        """The pieces of the network end anywhere, also within a mark between two parts."""
+        data = b"G28\r\n--\n--B\r--Bound\r\n\r\n--Boun"
+        body = (
+            b'preamble\r\n--Bound\r\nContent-Disposition: form-data; name="print"\r\n\r\ntrue\r\n'
+            b'--Bound\r\nContent-Disposition: form-data; name="other"; filename="no.gcode"\r\n\r\nno\r\n'
+            b'--Bound\r\nContent-Disposition: form-data; name="file"; filename="a b.gcode"\r\nContent-Type: x/y\r\n\r\n'
+            + data + b'\r\n--Bound\r\nContent-Disposition: form-data; name="empty"\r\n\r\n\r\n--Bound--\r\nrest'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            for size in range(1, len(body) + 1):
+                upload = hub_mod._UploadToDisk(Path(folder), "multipart/form-data; boundary=Bound")
+                for at in range(0, len(body), size):
+                    upload.write(body[at : at + size])
+                upload.finish()
+                self.assertEqual((upload.path.read_bytes(), upload.filename), (data, "a b.gcode"), size)
+                self.assertEqual((upload.fields, upload.size), ({"print": "true", "empty": ""}, len(data)))
+                self.assertEqual(upload.sha256, hashlib.sha256(data).hexdigest())
+                upload.discard()
+            self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == "__main__":

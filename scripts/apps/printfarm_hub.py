@@ -4002,6 +4002,151 @@ def _csv_cell(val: Any) -> Any:
     return f"'{val}" if isinstance(val, str) and val.lstrip()[:1] in {"=", "+", "-", "@"} else val
 
 
+UPLOAD_PIECE_BYTES = 64 * 1024
+UPLOAD_HEAD_BYTES = 4 * 1024 * 1024  # slicers write pictures and settings at the start of a file
+UPLOAD_TAIL_BYTES = 128 * 1024  # or at its end
+MAX_THUMBNAILS = 300
+_THUMBNAIL_TYPES = {"image/png": ".png", "image/jpeg": ".jpg"}
+
+
+class _UploadToDisk:
+    """Takes the body of an upload piece by piece and writes the file in it to the disk: a phone has little memory."""
+
+    def __init__(self, folder: Path, content_type: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        self.fields: dict[str, str] = {}
+        self.filename = ""
+        self.size = 0
+        self._hash = hashlib.sha256()
+        self._content_type = content_type
+        main, params = _parse_header_params(content_type)
+        self._form = main == "multipart/form-data"
+        boundary = params.get("boundary", "").strip()
+        if self._form and not boundary:
+            raise ValueError("Missing multipart boundary")
+        self._mark = b"\n--" + boundary.encode("latin-1")
+        self._rest = b"\n" if self._form else b""  # so that the first mark looks like the others
+        self._part = "before"  # before, line, head, field, file, skip, end
+        self._name = self._file_field = ""
+        self._value = b""
+        fd, name = tempfile.mkstemp(dir=str(folder), prefix=".upload.", suffix=".tmp")
+        self.path = Path(name)
+        self._out = os.fdopen(fd, "wb")
+
+    @property
+    def sha256(self) -> str:
+        return self._hash.hexdigest()
+
+    def write(self, piece: bytes) -> None:
+        if not self._form:
+            self._keep(piece)
+            return
+        self._rest += piece
+        while self._part != "end" and self._step():
+            pass
+        if self._part == "end":
+            self._rest = b""
+
+    def _keep(self, data: bytes) -> None:
+        self._out.write(data)
+        self._hash.update(data)
+        self.size += len(data)
+
+    def _step(self) -> bool:
+        """Use what can be used of the bytes at hand. False: more must come first."""
+        if self._part == "line":  # what follows a mark: "--" at the very end, else a new line
+            if self._rest[:2] == b"--":
+                self._part = "end"
+                return True
+            line_end = self._rest.find(b"\n")
+            if line_end == -1:
+                if len(self._rest) > 1024:
+                    raise ValueError("Malformed multipart body")
+                return False
+            self._rest = self._rest[line_end + 1 :]
+            self._part = "head"
+            return True
+        if self._part == "head":
+            ends = [(at, len(gap)) for gap in (b"\r\n\r\n", b"\n\n") for at in [self._rest.find(gap)] if at != -1]
+            if not ends:
+                if len(self._rest) > 16 * 1024:
+                    raise ValueError("Malformed multipart body: the head of a part is too long")
+                return False
+            at, gap_len = min(ends)
+            self._begin_part(self._rest[:at])
+            self._rest = self._rest[at + gap_len :]
+            return True
+        at = self._rest.find(self._mark)
+        if at == -1:  # the end of these bytes may be the beginning of a mark
+            keep = len(self._mark)
+            data, self._rest = self._rest[:-keep], self._rest[-keep:]
+        else:
+            data, self._rest = self._rest[:at], self._rest[at + len(self._mark) :]
+            if data.endswith(b"\r"):
+                data = data[:-1]
+        if self._part == "file":
+            self._keep(data)
+        elif self._part == "field":
+            self._value += data
+            if len(self._value) > 64 * 1024:
+                raise ValueError("A field of the upload is too long")
+            if at != -1:
+                self.fields[self._name] = self._value.decode("utf-8", errors="replace")
+        if at != -1:
+            self._part = "line"
+        return at != -1
+
+    def _begin_part(self, head: bytes) -> None:
+        mark = self._mark[1:]
+        fields, files = parse_multipart_form_data(self._content_type, b"\r\n".join((mark, head, b"", b"", mark + b"--")))
+        self._part, self._value = "skip", b""
+        for self._name in fields:
+            self._part = "field"
+        for name, item in files.items():
+            if not self._file_field or (name == "file" and self._file_field != "file"):
+                self._part, self._file_field, self.filename = "file", name, str(item["filename"])
+                self._out.seek(0)
+                self._out.truncate()
+                self._hash, self.size = hashlib.sha256(), 0
+
+    def finish(self) -> None:
+        if self._form and self._part != "end":
+            raise ValueError("The upload is cut off")
+        if self._form and not self._file_field:
+            raise ValueError("Missing multipart 'file' field")
+        self._out.flush()
+        os.fsync(self._out.fileno())
+        self._out.close()
+
+    def discard(self) -> None:
+        """Nothing is left behind, unless the file was moved to its place."""
+        self._out.close()
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+def _file_for_details(filename: str, path: Path) -> bytes:
+    """As much of a sliced file as its details need: the start and the end, but all of an archive."""
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        head = fh.read(UPLOAD_HEAD_BYTES)
+        if filename.lower().endswith(".3mf") or head[:4] == b"PK\x03\x04" or size <= UPLOAD_HEAD_BYTES + UPLOAD_TAIL_BYTES:
+            fh.seek(0)
+            return fh.read()
+        fh.seek(-UPLOAD_TAIL_BYTES, os.SEEK_END)
+        return head + fh.read()
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for piece in iter(lambda: fh.read(UPLOAD_PIECE_BYTES), b""):
+            digest.update(piece)
+    return digest.hexdigest()
+
+
 def _in_words(seconds: float) -> str:
     minutes = int(seconds // 60)
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
@@ -5329,14 +5474,15 @@ class PrintFarmHub:
             if _SAFE_FILENAME_RE.fullmatch(name + ext) and ".." not in name:
                 path = self.data_dir / "uploads" / pid / (name + ext)
                 try:
-                    data = path.read_bytes() if path.is_file() else b""
+                    data = _file_for_details(path.name, path) if path.is_file() else b""
                 except OSError:
                     data = b""
                 if data:
                     meta = parse_gcode_metadata(name + ext, data)
+                    thumb = self._keep_thumbnail(name + ext, data)
                     with self._lock:
                         if self.prints.get(pid) is job:
-                            self._describe_print_locked(job, meta, "")
+                            self._describe_print_locked(job, meta, thumb)
                             self._save_tracking_locked()
                     return
 
@@ -5439,7 +5585,7 @@ class PrintFarmHub:
         self,
         printer_id: str,
         filename: str,
-        data: bytes,
+        data: bytes | _UploadToDisk,
         *,
         start_print: bool = False,
         enqueue: bool = False,
@@ -5457,13 +5603,20 @@ class PrintFarmHub:
         else:
             printer = self._get_printer_internal(printer_id)
         safe_fn = validate_upload_filename(filename)
-        if len(data) > MAX_UPLOAD_BYTES:
+        on_disk = data if isinstance(data, _UploadToDisk) else None
+        size = on_disk.size if on_disk is not None else len(data)
+        if size > MAX_UPLOAD_BYTES:
             raise ValueError(f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
-        if not data:
+        if not size:
             raise ValueError("Uploaded file is empty")
 
-        sha256 = hashlib.sha256(data).hexdigest()
-        meta = parse_gcode_metadata(safe_fn, data)
+        sha256 = on_disk.sha256 if on_disk is not None else hashlib.sha256(data).hexdigest()
+        details = _file_for_details(safe_fn, on_disk.path) if on_disk is not None else data
+        meta = parse_gcode_metadata(safe_fn, details)
+        thumb = self._keep_thumbnail(safe_fn, details)
+        if on_disk is not None:
+            data = details if len(details) == size else b""  # read again only if a printer gets it now
+        del details
 
         archived_path = ""
         if self.data_dir is not None:
@@ -5472,8 +5625,12 @@ class PrintFarmHub:
             dest = (up_dir / safe_fn).resolve()
             if dest.parent != up_dir:
                 raise ValueError("Unsafe archive destination path")
-            self._make_room_for_upload(len(data))
-            _atomic_write_bytes(dest, data, mode=0o640)
+            if on_disk is not None:
+                os.chmod(on_disk.path, 0o640)
+                os.replace(on_disk.path, dest)
+            else:
+                self._make_room_for_upload(size)
+                _atomic_write_bytes(dest, data, mode=0o640)
             archived_path = str(dest)
 
         job_id = f"job-{secrets.token_hex(6)}"
@@ -5481,17 +5638,23 @@ class PrintFarmHub:
             "id": job_id,
             "printer_id": printer["id"],
             "filename": safe_fn,
-            "size_bytes": len(data),
+            "size_bytes": size,
             "sha256": sha256,
             "source": source,
             "metadata": meta,
             "archived_path": archived_path,
+            "thumb": thumb,
             "start_print": bool(start_print),
             "status": "queued" if enqueue else "uploaded",
             "created_at": int(time.time()),
         }
         if printer["id"] == "any":
             job_rec["needs"] = self._clean_needs(needs, meta)
+
+        with self._lock:
+            for item in self.queue:  # a job that waits prints the newest file of this name, so it must weigh that one
+                if archived_path and item.get("archived_path") == archived_path and item.get("status") == "queued":
+                    item.update({"size_bytes": size, "sha256": sha256, "metadata": meta, "thumb": thumb})
 
         if enqueue:
             with self._lock:
@@ -5512,6 +5675,8 @@ class PrintFarmHub:
         busy = self._claim_printer(printer["id"]) if start_print else ""
         claimed = start_print and not busy
         try:
+            if not data and on_disk is not None:
+                data = Path(archived_path or on_disk.path).read_bytes()
             driver_res = driver.upload(printer, safe_fn, data, start_print=claimed)
             driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
             if claimed and driver_res.get("ok") and driver_res.get("print_started"):
@@ -5535,7 +5700,7 @@ class PrintFarmHub:
             "queued": False,
             "printer_id": printer["id"],
             "filename": safe_fn,
-            "size_bytes": len(data),
+            "size_bytes": size,
             "sha256": sha256,
             "print_started": bool(driver_res.get("print_started")),
             "metadata": meta,
@@ -5549,7 +5714,64 @@ class PrintFarmHub:
 
     @staticmethod
     def _job_view(item: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in item.items() if k not in {"archived_path", "tried_on", "tried_at"}}
+        view = {k: v for k, v in item.items() if k not in {"archived_path", "tried_on", "tried_at", "thumb"}}
+        view["has_thumbnail"] = bool(item.get("thumb"))
+        return view
+
+    # ------------------------------------------------------------------
+    # Pictures of the Sliced Files
+    # ------------------------------------------------------------------
+
+    def _keep_thumbnail(self, filename: str, data: bytes) -> str:
+        """Store the picture that the slicer put into a file. Returns its name, or "" if there is none."""
+        extract = globals().get("extract_thumbnail")
+        if self.data_dir is None or extract is None:
+            return ""
+        try:
+            found = extract(filename, data)
+            if not found or found[1] not in _THUMBNAIL_TYPES or not 0 < len(found[0]) <= 512 * 1024:
+                return ""
+            name = hashlib.sha256(found[0]).hexdigest()[:24] + _THUMBNAIL_TYPES[found[1]]
+            path = self.data_dir / "thumbnails" / name
+            if not path.is_file():
+                _atomic_write_bytes(path, found[0], mode=0o644)
+                self._forget_old_thumbnails(name)
+            return name
+        except Exception as exc:  # the picture is optional, the print is not
+            print(f"WARN: no picture for {filename}: {str(exc)[:120]}", flush=True)
+            return ""
+
+    def _forget_old_thumbnails(self, newest: str) -> None:
+        assert self.data_dir is not None
+        with self._lock:
+            used = {str(x.get("thumb") or "") for x in [*self.queue, *self.history, *self.prints.values()]} | {newest}
+        ages = {path: path.stat().st_mtime for path in (self.data_dir / "thumbnails").glob("*.*")}
+        wanted = [path for path in sorted(ages, key=ages.__getitem__) if path.name in used]
+        # A new one may belong to an upload that is still on its way into the queue.
+        gone = [path for path, changed in ages.items() if path.name not in used and time.time() - changed > 3600]
+        for path in gone + wanted[: max(0, len(wanted) - MAX_THUMBNAILS)]:
+            path.unlink()
+
+    def fetch_thumbnail(self, kind: str, item_id: str) -> tuple[bytes, str]:
+        with self._lock:
+            items = self.queue if kind == "queue" else self.history
+            name = next((str(x.get("thumb") or "") for x in items if x.get("id") == item_id), "")
+        ctype = next((c for c, ext in _THUMBNAIL_TYPES.items() if name.endswith(ext)), "")
+        if self.data_dir is None or not ctype or not re.fullmatch(r"[0-9a-f]{24}\.[a-z]{3}", name):
+            raise KeyError("There is no picture")
+        try:
+            return (self.data_dir / "thumbnails" / name).read_bytes(), ctype
+        except OSError:
+            raise KeyError("There is no picture") from None
+
+    def receive_upload(self, content_type: str, size: int) -> _UploadToDisk:
+        """Where an upload goes while it arrives: next to the others, so that keeping it only renames it."""
+        if self.data_dir is None:
+            return _UploadToDisk(Path(tempfile.gettempdir()), content_type)
+        folder = self.data_dir / "uploads" / "_incoming"  # no printer can have this name
+        folder.mkdir(parents=True, exist_ok=True)
+        self._make_room_for_upload(max(0, size))
+        return _UploadToDisk(folder, content_type)
 
     def _make_room_for_upload(self, size: int) -> None:
         """Delete the oldest uploads that no job in the queue needs, while the phone is nearly full."""
@@ -5605,18 +5827,20 @@ class PrintFarmHub:
 
         archived_path = ""
         size_bytes = 0
-        sha256 = ""
+        sha256 = thumb = ""
         meta: dict[str, Any] = {}
         if self.data_dir is not None:
             uploads = (self.data_dir / "uploads").resolve()
             found = [p for p in (uploads.glob(f"*/{glob_escape(safe_fn)}") if anywhere else [uploads / pid / safe_fn]) if p.is_file()]
             if found:
                 candidate = max(found, key=lambda p: p.stat().st_mtime)
-                b = candidate.read_bytes()
                 archived_path = str(candidate)
-                size_bytes = len(b)
-                sha256 = hashlib.sha256(b).hexdigest()
-                meta = parse_gcode_metadata(safe_fn, b)
+                size_bytes = candidate.stat().st_size
+                sha256 = _file_sha256(candidate)
+                details = _file_for_details(safe_fn, candidate)
+                meta = parse_gcode_metadata(safe_fn, details)
+                thumb = self._keep_thumbnail(safe_fn, details)
+                del details
 
         job_rec = {
             "id": f"job-{secrets.token_hex(6)}",
@@ -5627,6 +5851,7 @@ class PrintFarmHub:
             "source": "queue-api",
             "metadata": meta,
             "archived_path": archived_path,
+            "thumb": thumb,
             "start_print": False,
             "status": "queued",
             "created_at": int(time.time()),
@@ -5699,7 +5924,9 @@ class PrintFarmHub:
 
         The weight of the spool before a booking is kept: if an answer got lost, it shows whether the booking arrived.
         """
-        if not self.spool_bookings or time.monotonic() < self._spool_retry_at or not self._spool_turn.acquire(blocking=False):
+        if not self.spoolman_url or not self.spool_bookings or time.monotonic() < self._spool_retry_at:
+            return
+        if not self._spool_turn.acquire(blocking=False):
             return
         try:
             while True:
@@ -7645,11 +7872,13 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 except OSError:
                     pass
 
-        def _read_body(self, max_bytes: int) -> bytes | None:
+        def _read_body(self, max_bytes: int, sink: _UploadToDisk | None = None) -> bytes | None:
+            """The body of a request, or b"" if it went to `sink`; None if an error was already answered."""
             te = str(self.headers.get("Transfer-Encoding") or "").lower()
             if "chunked" in te:
                 self._send_continue_if_expected()
                 out = bytearray()
+                total = 0
                 while True:
                     size_line = self.rfile.readline(64)
                     if not size_line:
@@ -7670,14 +7899,19 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                             if not trailer or trailer in (b"\r\n", b"\n"):
                                 break
                         break
-                    if len(out) + chunk_len > max_bytes:
+                    total += chunk_len
+                    if total > max_bytes:
                         self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"payload exceeds {max_bytes} bytes"})
                         return None
-                    chunk = self.rfile.read(chunk_len)
-                    if len(chunk) != chunk_len:
+                    if sink is not None:
+                        whole = self._read_to(sink, chunk_len)
+                    else:
+                        chunk = self.rfile.read(chunk_len)
+                        whole = len(chunk) == chunk_len
+                        out.extend(chunk)
+                    if not whole:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated chunked body"})
                         return None
-                    out.extend(chunk)
                     crlf = self.rfile.read(2)
                     if crlf != b"\r\n":
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunk terminator"})
@@ -7700,12 +7934,21 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 return None
             if clen > 0:
                 self._send_continue_if_expected()
-                body = self.rfile.read(clen)
-                if len(body) != clen:  # the sender is gone: half a G-code file must not be printed
+                body = self.rfile.read(clen) if sink is None else b""
+                if len(body) != clen if sink is None else not self._read_to(sink, clen):  # the sender is gone: half a G-code file must not be printed
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated body"})
                     return None
                 return body
             return b""
+
+        def _read_to(self, sink: _UploadToDisk, size: int) -> bool:
+            while size > 0:
+                piece = self.rfile.read(min(size, UPLOAD_PIECE_BYTES))
+                if not piece:
+                    return False
+                sink.write(piece)
+                size -= len(piece)
+            return True
 
         def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:
             raw_path, _, raw_query = str(self.path or "/").partition("?")
@@ -7752,6 +7995,14 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 return
             if path == "/api/queue":
                 self._send_json(HTTPStatus.OK, {"queue": hub.list_queue()})
+                return
+            m_th = re.fullmatch(r"/api/(queue|history)/([a-zA-Z0-9_-]{1,48})/thumbnail", path)
+            if m_th:
+                try:
+                    picture, ctype = hub.fetch_thumbnail(m_th.group(1), m_th.group(2))
+                    self._send(HTTPStatus.OK, ctype, picture, extra_headers={"Cache-Control": "private, max-age=3600"})
+                except KeyError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "there is no picture"})
                 return
             if path == "/api/history":
                 try:
@@ -7895,105 +8146,15 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             if not self._require_write_auth(allow_api_key=is_slicer):
                 return
 
-            raw = self._read_body(MAX_UPLOAD_BYTES if is_upload else MAX_BODY_BYTES)
+            if is_upload:
+                self._do_upload(path, qs)
+                return
+            raw = self._read_body(MAX_BODY_BYTES)
             if raw is None:
                 return
             ct = str(self.headers.get("Content-Type") or "")
 
             try:
-                # 1. OrcaSlicer OctoPrint upload: POST /slicer/<id>/api/files/local
-                m_octo = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/api/files/local", path)
-                if m_octo:
-                    pid = m_octo.group(1)
-                    fields, files = parse_multipart_form_data(ct, raw)
-                    fobj = files.get("file") or (next(iter(files.values())) if files else None)
-                    if fobj is None:
-                        raise ValueError("Missing multipart 'file' field")
-                    start_p = _truthy_flag(fields.get("print") or qs.get("print"))
-                    enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
-                    res = hub.handle_upload(pid, fobj["filename"], fobj["data"], start_print=start_p, enqueue=enq, source="orcaslicer-octoprint")
-                    if not res.get("ok"):
-                        dres = res.get("driver_result") if isinstance(res.get("driver_result"), dict) else {}
-                        detail = str(dres.get("detail") or res.get("error") or "printer upload failed")
-                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": detail, "hub": res})
-                        return
-                    self._send_json(
-                        HTTPStatus.CREATED,
-                        {
-                            "files": {
-                                "local": {
-                                    "name": res["filename"],
-                                    "path": res["filename"],
-                                    "origin": "local",
-                                    "size": res.get("size_bytes", len(fobj["data"])),
-                                }
-                            },
-                            "done": True,
-                            "hub": res,
-                        },
-                    )
-                    return
-
-                # 2. OrcaSlicer Moonraker upload: POST /slicer/<id>/server/files/upload
-                m_moon = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/server/files/upload", path)
-                if m_moon:
-                    pid = m_moon.group(1)
-                    fields, files = parse_multipart_form_data(ct, raw)
-                    fobj = files.get("file") or (next(iter(files.values())) if files else None)
-                    if fobj is None:
-                        raise ValueError("Missing multipart 'file' field")
-                    start_p = _truthy_flag(fields.get("print") or qs.get("print"))
-                    enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
-                    res = hub.handle_upload(pid, fobj["filename"], fobj["data"], start_print=start_p, enqueue=enq, source="orcaslicer-moonraker")
-                    if not res.get("ok"):
-                        dres = res.get("driver_result") if isinstance(res.get("driver_result"), dict) else {}
-                        detail = str(dres.get("detail") or res.get("error") or "printer upload failed")
-                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": detail, "hub": res})
-                        return
-                    self._send_json(
-                        HTTPStatus.CREATED,
-                        {
-                            "result": {
-                                "item": {
-                                    "path": res["filename"],
-                                    "root": "gcodes",
-                                    "size": res.get("size_bytes", len(fobj["data"])),
-                                },
-                                "print_started": bool(res.get("print_started")),
-                                "action": "create_file",
-                                "hub": res,
-                            }
-                        },
-                    )
-                    return
-
-                # 3. Direct Hub upload: POST /api/printers/<id>/upload
-                m_up = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/upload", path)
-                if m_up:
-                    pid = m_up.group(1)
-                    if ct.lower().startswith("multipart/form-data"):
-                        fields, files = parse_multipart_form_data(ct, raw)
-                        fobj = files.get("file") or (next(iter(files.values())) if files else None)
-                        if fobj is None:
-                            raise ValueError("Missing multipart 'file' field")
-                        fn = fobj["filename"]
-                        data = fobj["data"]
-                        start_p = _truthy_flag(fields.get("print") or qs.get("print"))
-                        enq = _truthy_flag(fields.get("queue") or qs.get("queue"))
-                    else:
-                        fn = str(self.headers.get("X-Filename") or qs.get("filename") or "")
-                        data = raw
-                        start_p = _truthy_flag(qs.get("print"))
-                        enq = _truthy_flag(qs.get("queue"))
-                    res = hub.handle_upload(pid, fn, data, start_print=start_p, enqueue=enq, source="hub-upload")
-                    if not res.get("ok"):
-                        dres = res.get("driver_result") if isinstance(res.get("driver_result"), dict) else {}
-                        detail = str(dres.get("detail") or res.get("error") or "printer upload failed")
-                        self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": detail, "hub": res})
-                        return
-                    self._send_json(HTTPStatus.CREATED, res)
-                    return
-
                 # 4. Printer registration: POST /api/printers
                 if path == "/api/printers":
                     obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
@@ -8093,6 +8254,64 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
             except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+
+        def _do_upload(self, path: str, qs: dict[str, str]) -> None:
+            """A sliced file from OrcaSlicer (as if to OctoPrint or Moonraker), or from the page of the hub."""
+            octo = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/api/files/local", path)
+            moon = re.fullmatch(r"/slicer/([a-z0-9][a-z0-9_-]{0,47})/server/files/upload", path)
+            page = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/upload", path)
+            match = octo or moon or page
+            ct = str(self.headers.get("Content-Type") or "")
+            plain = page is not None and not ct.lower().startswith("multipart/form-data")
+            incoming: _UploadToDisk | None = None
+            try:
+                if match is None:
+                    self.close_connection = True  # the body was not read
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+                    return
+                if not plain and _parse_header_params(ct)[0] != "multipart/form-data":
+                    raise ValueError("Expected multipart/form-data Content-Type")
+                length = str(self.headers.get("Content-Length") or "")
+                size = min(int(length), MAX_UPLOAD_BYTES) if length.isdigit() else 0
+                incoming = hub.receive_upload("application/octet-stream" if plain else ct, size)
+                if self._read_body(MAX_UPLOAD_BYTES, incoming) is None:
+                    self.close_connection = True
+                    return
+                incoming.finish()
+                fn = str(self.headers.get("X-Filename") or qs.get("filename") or "") if plain else incoming.filename
+                start_p = _truthy_flag(incoming.fields.get("print") or qs.get("print"))
+                enq = _truthy_flag(incoming.fields.get("queue") or qs.get("queue"))
+                given = {k: str(incoming.fields.get(k) or qs.get(k) or "") for k in ("material", "model") if k in incoming.fields or k in qs}
+                source = "orcaslicer-octoprint" if octo else ("orcaslicer-moonraker" if moon else "hub-upload")
+                res = hub.handle_upload(match.group(1), fn, incoming, start_print=start_p, enqueue=enq, source=source, needs=given or None)
+                if not res.get("ok"):
+                    dres = res.get("driver_result") if isinstance(res.get("driver_result"), dict) else {}
+                    detail = str(dres.get("detail") or res.get("error") or "printer upload failed")
+                    self._send_json(HTTPStatus.BAD_GATEWAY, {**({"ok": False} if page else {}), "error": detail, "hub": res})
+                    return
+                name, stored = res["filename"], incoming.size
+                if octo:
+                    local = {"name": name, "path": name, "origin": "local", "size": stored}
+                    self._send_json(HTTPStatus.CREATED, {"files": {"local": local}, "done": True, "hub": res})
+                elif moon:
+                    result = {
+                        "item": {"path": name, "root": "gcodes", "size": stored},
+                        "print_started": bool(res.get("print_started")),
+                        "action": "create_file",
+                        "hub": res,
+                    }
+                    self._send_json(HTTPStatus.CREATED, {"result": result})
+                else:
+                    self._send_json(HTTPStatus.CREATED, res)
+            except KeyError as exc:
+                self.close_connection = True
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
+            except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            finally:
+                if incoming is not None:
+                    incoming.discard()
 
         # --------------------------------------------------------------
         # PUT & DELETE Routes
