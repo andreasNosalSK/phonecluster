@@ -1868,6 +1868,7 @@ class StateVault:
             }
 
         if storage_node_obj is not None:
+            still_needed = sorted(self._last_of_each(self._load_index(strict=True)))
             for owner, path, locs in to_storage:
                 sc, sresp = self._call_worker(
                     storage_node_obj,
@@ -1876,6 +1877,7 @@ class StateVault:
                         "snapshot_id": snap_id,
                         "filename": path.name,
                         "archive_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+                        "protected_snapshot_ids": still_needed,
                         "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
                         "min_free_disk_mb": au.min_free_disk_mb,
                         "keep_backups": au.keep_backups,
@@ -2443,6 +2445,7 @@ def store_received_backup_archive(
     backup_dir: Path,
     min_free_disk_mb: int = 256,
     keep_backups: int = 7,
+    protected_snapshot_ids: Any = None,
 ) -> dict[str, Any]:
     """Verify an incoming snapshot archive (for `storage_node`) and store it atomically with `0600`."""
     clean_name = str(filename or "").strip()
@@ -2454,6 +2457,9 @@ def store_received_backup_archive(
         raw = base64.b64decode(archive_b64.encode("ascii"), validate=True)
     except Exception as exc:
         raise ValueError(f"Invalid base64 archive payload: {exc}") from exc
+    kept_ids = protected_snapshot_ids or []
+    if not isinstance(kept_ids, list) or len(kept_ids) > 1000 or not all(isinstance(i, str) for i in kept_ids):
+        raise ValueError("protected_snapshot_ids must be a list of at most 1000 names")
     if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
         raise ValueError(f"Received archive exceeds max transfer limit ({MAX_REMOTE_ARCHIVE_BYTES} bytes)")
 
@@ -2478,7 +2484,7 @@ def store_received_backup_archive(
     pruned = prune_old_snapshots(
         backup_dir,
         keep_backups=keep_backups,
-        protected_snapshot_ids={prot_stem, prot_grp},
+        protected_snapshot_ids={prot_stem, prot_grp, *kept_ids},
     )
     return {
         "stored": True,

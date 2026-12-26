@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 import io
 import os
@@ -21,7 +22,8 @@ from test_backup_offsite import KEY, OffsiteFixture  # noqa: E402
 from test_failover_backups import ClusterFixture  # noqa: E402
 
 from phonecluster.backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups  # noqa: E402
-from phonecluster.config import NodeConfig  # noqa: E402
+from phonecluster.cli import main as cli_main  # noqa: E402
+from phonecluster.config import NodeConfig, save_config  # noqa: E402
 from phonecluster.master import NodeSnapshot  # noqa: E402
 from phonecluster.master_standby import StandbyConfig, sync_to_standby  # noqa: E402
 from phonecluster.secrets_store import EncryptedSecretsStore, reconcile_secret_hydration  # noqa: E402
@@ -248,7 +250,7 @@ class VaultFixture(ClusterFixture):
         if path == "/backup/receive":
             return 200, store_received_backup_archive(
                 filename=payload["filename"], archive_b64=payload["archive_b64"], backup_dir=folder, min_free_disk_mb=1,
-                keep_backups=payload["keep_backups"])
+                keep_backups=payload["keep_backups"], protected_snapshot_ids=payload.get("protected_snapshot_ids"))
         if path == "/backup/fetch":
             return 200, {"ok": True, "archive_b64": base64.b64encode(Path(payload["archive_path"]).read_bytes()).decode()}
         self.restored[node.id] = base64.b64decode(payload["archive_b64"])
@@ -313,6 +315,15 @@ class VaultTests(VaultFixture):
                 self.assertTrue(self.vault.restore_snapshot(first["snapshot_id"], restore_master=False)["ok"])
                 # The Master keeps only its own part, as before.
                 self.assertEqual([p.name for p in (self.root / "backups").iterdir() if "-master." not in p.name], [])
+
+    def test_app_snapshots_do_not_push_the_whole_ones_off_a_storage_phone(self):
+        self.ctrl.config.auto_update.backup_target = "storage_node"
+        self.ctrl.config.auto_update.backup_storage_node = "w1"
+        whole = self.vault.create_pre_update_snapshot()
+        node = self.ctrl.config.get_node("w1")
+        for _ in range(4):
+            self.vault.create_pre_update_snapshot(nodes=[node], app_filter="app-w1")
+        self.assertEqual(self.there(whole), [True] * 3)
 
     def test_a_storage_phone_cannot_hand_out_another_archive(self):
         self.ctrl.config.auto_update.backup_target = "storage_node"
@@ -457,6 +468,41 @@ class StandbyTests(ClusterFixture):
         res = sync_to_standby(None, StandbyConfig(standby_host="127.0.0.1"), config_dir=self.cfg_path.parent, key_bytes=KEY,
                               transport_fn=lambda *_a: {"ok": False, "detail": "ssh: no route to host"})
         self.assertEqual(res["error"], "ssh: no route to host")
+
+
+class StandbyCommandTests(ClusterFixture):
+    def test_the_copy_brings_the_certificates_and_the_secrets_along(self):
+        home, new_home, key = self.root / "home", self.root / "new", self.root / "standby.key"
+        key.write_bytes(KEY)
+        key.chmod(0o600)
+        self.ctrl.config.standby = {"enabled": True, "standby_host": "127.0.0.1"}
+        save_config(self.ctrl.config, self.cfg_path)
+        certs = ".local/share/phonecluster/tls/ingress-ca/"
+        files = {certs + "ca-cert.pem": b"certificate", certs + "ca-key.pem": b"key", ".phonecluster/secrets.vault": b"vault"}
+        for name, data in files.items():
+            path = home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        sent = []
+
+        def ssh(_argv, *, input, **_kw):
+            sent.append(input)
+            return subprocess.CompletedProcess([], 0, b"", b"")
+
+        def pc(at, *args):
+            with mock.patch.dict(os.environ, {"HOME": str(at), "PHONECLUSTER_INGRESS_CA_DIR": ""}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return cli_main(["--config", str(self.cfg_path), "master", *args, "--key-file", str(key)])
+
+        with mock.patch("phonecluster.master_standby.subprocess.run", side_effect=ssh):
+            pc(home, "standby", "sync")
+        bundle = self.root / "bundle"
+        bundle.write_bytes(sent[0])
+        self.assertEqual(pc(new_home, "promote", "--bundle", str(bundle), "--target-config-dir", str(new_home / "config")), 0)
+        for name, data in files.items():
+            path = new_home / name
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(path.stat().st_mode & 0o077, 0o044 if name.endswith("ca-cert.pem") else 0)
 
 
 class OlderCommandsTests(unittest.TestCase):

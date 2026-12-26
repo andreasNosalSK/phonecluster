@@ -3120,6 +3120,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     backup_dir=bdir,
                     min_free_disk_mb=int(payload.get("min_free_disk_mb") or 256),
                     keep_backups=int(payload.get("keep_backups") or 7),
+                    protected_snapshot_ids=payload.get("protected_snapshot_ids"),
                 )
                 res["node_id"] = self.server.state.node_id
                 self._send_json(HTTPStatus.OK, res)
