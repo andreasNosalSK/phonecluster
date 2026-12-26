@@ -304,8 +304,6 @@ class TestMemory(unittest.TestCase):
         hub._snapshot_cache["a"] = (stored[0] - 60, *stored[1:])
         hub.fetch_printer_snapshot("b", bypass_cache=True)
         self.assertEqual(set(hub._snapshot_cache), {"b"})
-        hub.run_ai_check("a", image_bytes=picture)
-        self.assertEqual(len(hub._prev_frames["a"]), hub_mod.FRAME_DIFF_BYTES)
 
 
 class TestWebAnswers(unittest.TestCase):

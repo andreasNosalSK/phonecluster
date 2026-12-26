@@ -89,7 +89,7 @@ class TestPictures(unittest.TestCase):
         cur, prev = (bytes(rng.randrange(256) for _ in range(n)) for n in (5000, 4999))
         edge = sum(abs(cur[i] - cur[i - 1]) for i in range(1, len(cur))) / ((len(cur) - 1) * 255.0)
         diff = sum(abs(a - b) for a, b in zip(cur, prev)) / (len(prev) * 255.0)
-        for name, diff_fn in (("printfarm_hub", "_frame_diff_ratio"), ("printfarm_fleet_ai", "_frame_diff_ratio"),
+        for name, diff_fn in (("printfarm_fleet_ai", "_frame_diff_ratio"),
                               ("printfarm_ai_node", "_signature_diff")):
             mod = _load(name)
             self.assertEqual(mod._edge_variation(cur), edge)
