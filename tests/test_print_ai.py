@@ -392,6 +392,11 @@ class TestWhenToLook(unittest.TestCase):
         self.verdict = _verdict()
         self.assertEqual({self._look() for _ in range(30)}, {300})
 
+    def test_large_pictures_do_not_keep_a_slow_phone_busy(self) -> None:
+        for latency, wait in ((100.0, 15), (2000.0, 40), (9000.0, 60)):
+            self.verdict = _verdict(latency_ms=latency, worker_url="local")
+            self.assertEqual(self._look(), wait)
+
     def test_only_printing_printers_with_a_camera_are_looked_at(self) -> None:
         self.assertEqual(self.hub._ai_checks_due(), ["a"])
         self._look()

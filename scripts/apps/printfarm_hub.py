@@ -11,10 +11,10 @@
 - Direct OrcaSlicer Upload Gateway (OctoPrint + Moonraker compatible per printer, `X-Api-Key`
   and `Authorization: Bearer` auth, pure-Python multipart parser, `.gcode`/`.bgcode`/`.3mf`/`.gcode.3mf`
   metadata extractor, upload archiving, and print queue).
-- Distributed Local AI Vision Orchestrator: offloads camera failure inference to remote PhoneCluster
-  AI worker phones (`AI_VISION_WORKERS` + `$PHONECLUSTER_SERVICES` discovery) with round-robin +
-  automatic failover + local stdlib fallback. Safe-by-default `AUTO_PAUSE=FALSE` (global + per-printer
-  opt-in); deterministic native brand pause ALWAYS executes before any optional advisory LLM briefing.
+- Checks the camera pictures of running prints: on AI phones (`AI_VISION_WORKERS` + `$PHONECLUSTER_SERVICES`
+  discovery), each printer on its own phone and on another one if that fails. Without one the hub compares
+  the pictures itself; that shows sudden changes, but does not recognise failures. Safe-by-default
+  `AUTO_PAUSE=FALSE` (global + per-printer opt-in); deterministic native brand pause ALWAYS executes before any optional advisory LLM briefing.
 - Unified SSRF-guarded camera snapshot proxy (`GET /api/printers/<id>/snapshot`, 2s cache).
 - Companion integrations: `air_quality_hub`, `spoolman`, `go2rtc`, `AI_SUPERVISOR_URL`, webhooks, MQTT.
 - Zero-CDN, 100% XSS-safe dark industrial Web Control Center (`document.createElement` + `textContent` only).
@@ -7876,6 +7876,8 @@ class PrintFarmHub:
             else:
                 check.calm += 1
                 wait = min(longest, base * (1 if check.calm < 12 else 2 if check.calm < 24 else 4))
+            if result["worker_url"] == "local":  # large pictures on a slow phone: at most a twentieth of its time per printer
+                wait = max(wait, min(longest, result["latency_ms"] / 1000.0 * 20.0))
         finally:
             check.due = time.monotonic() + wait
 
