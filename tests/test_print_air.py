@@ -223,6 +223,7 @@ class LiveBroker:
         self.topics: list[bytes] = []
         self.messages: list[tuple[int, str, str]] = []
         self.pings = 0
+        self.keeps: dict[str, str] = {}  # retained messages: every new connection gets them
         self.conn: Any = None
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
@@ -263,6 +264,8 @@ class LiveBroker:
                 self.topics.append(body)
                 conn.sendall(b"\x90\x05\x00\x01\x00\x00\x00")
                 self.conn = conn
+                for topic, text in self.keeps.items():
+                    self.say(topic, text, retained=True)
             elif kind == 0xC0:
                 self.pings += 1
                 conn.sendall(b"\xd0\x00")
@@ -299,7 +302,7 @@ class TestMqtt(_HubCase):
         super().setUp()
         self.broker = LiveBroker()
         self.addCleanup(self.broker.close)
-        quick = mock.patch.object(AIR, "MQTT_RETRY_SEC", (0.01, 0.05))
+        quick = mock.patch.object(AIR, "MQTT_RETRY_SEC", 0.01)
         quick.start()
         self.addCleanup(quick.stop)
 
@@ -325,6 +328,100 @@ class TestMqtt(_HubCase):
         self.broker.say("printfarm/air/other", '{"tvoc_ppb": 6}')
         self.assertTrue(_wait_for(lambda: hub.status()["zones"]))
         self.assertEqual((hub.status()["occupancy"], list(hub.status()["zones"])), ("unknown", ["other"]))
+
+    OZONE = {"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest", "url": "http://127.0.0.1:9/ozone"}
+    ROOM = "phonecluster/aq/cmd/occupancy"
+
+    def _sanitizer(self, *actions: str, over: str = ROOM) -> Any:
+        """A hub that heard "empty" over MQTT, after these actions."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.broker.keeps = {}
+        self.broker.messages.clear()
+        hub = self._live()
+        hub.register_device(self.OZONE)
+        self.broker.say(over, "empty" if over == self.ROOM else '{"occupancy": "empty"}')
+        self.assertTrue(_wait_for(lambda: hub.status()["occupancy"] == "empty"))
+        for action in actions:
+            hub.control_sanitizer("ozone", action)
+        return hub
+
+    def _break(self, **keeps: str) -> None:
+        """The connection breaks, and the new one begins with the retained messages and one ordinary reading behind them."""
+        self.broker.keeps = {name.replace("__", "/"): text for name, text in keeps.items()}
+        seen = len(self.broker.topics)
+        with mock.patch("builtins.print"):
+            self.broker.hang_up()
+            self.assertTrue(_wait_for(lambda: len(self.broker.topics) > seen and self.broker.conn is not None))
+
+    def _heard_all(self, hub: Any) -> None:
+        self.broker.say("printfarm/air/after", '{"tvoc_ppb": 6}')
+        self.assertTrue(_wait_for(lambda: "after" in hub.status()["zones"]))
+
+    def test_occupied_while_the_connection_was_down_stops_and_disarms(self) -> None:
+        for topic, text in ((self.ROOM, "occupied"), (self.ROOM, "unknown"), ("printfarm/air/lab", '{"occupancy": "occupied", "tvoc_ppb": 5}')):
+            for actions in (("arm", "start"), ("arm",)):
+                with self.subTest(topic=topic, text=text, actions=actions):
+                    hub = self._sanitizer(*actions)
+                    commands: list[Any] = []
+                    hub._http_dispatch_override = lambda _m, _u, _h, body, *_a: commands.append(json.loads(body)) or (200, "")
+                    self._break(**{topic.replace("/", "__"): text})
+                    self._heard_all(hub)
+                    st = hub.status()["sanitizers"]["ozone"]
+                    self.assertEqual((st["active"], st["armed"]), (False, False))
+                    self.assertNotIn("lab", hub.status()["zones"])  # the old reading does not count
+                    if "start" in actions:
+                        self.assertTrue(_wait_for(lambda: [c["on"] for c in commands] == [False]))
+                        self.assertEqual((st["state"], hub.status()["safe_to_enter"]), ("purging", False))
+                    for action in ("arm", "start"):
+                        with self.assertRaises(PermissionError):
+                            hub.control_sanitizer("ozone", action)
+                    hub.close()
+
+    def test_empty_from_before_a_lost_connection_starts_nothing(self) -> None:
+        for over in (self.ROOM, "printfarm/air/lab"):
+            with self.subTest(over=over):
+                hub = self._sanitizer("arm", over=over)
+                self._break(**{self.ROOM.replace("/", "__"): "empty"})  # nobody knows how old that is
+                self._heard_all(hub)
+                self.assertEqual(hub.status()["occupancy"], "unknown")
+                with self.assertRaisesRegex(PermissionError, "report it again"):
+                    hub.control_sanitizer("ozone", "start")
+                hub.control_sanitizer("ozone", "disarm")
+                with self.assertRaisesRegex(PermissionError, "report it again"):
+                    hub.control_sanitizer("ozone", "arm")
+                self.broker.say(self.ROOM, "empty")
+                self.assertTrue(_wait_for(lambda: hub.status()["occupancy"] == "empty"))
+                hub.control_sanitizer("ozone", "arm")
+                hub.control_sanitizer("ozone", "start")
+                hub.close()
+
+    def test_a_lost_connection_alone_does_not_stop_a_running_cycle(self) -> None:
+        hub = self._sanitizer("arm", "start")
+        self._break()
+        self._heard_all(hub)
+        self.assertTrue(hub.status()["sanitizers"]["ozone"]["active"])
+        self.now += 16 * MINUTE
+        hub.tick()
+        self.assertFalse(hub.status()["sanitizers"]["ozone"]["active"])  # its longest time still ends it
+
+    def test_empty_that_did_not_come_over_mqtt_does_not_depend_on_the_connection(self) -> None:
+        hub = self._sanitizer()
+        hub.set_occupancy("empty")
+        self._break()
+        self._heard_all(hub)
+        self.assertEqual(hub.status()["occupancy"], "empty")
+
+    def test_a_message_that_is_too_large_does_not_block_the_next_one(self) -> None:
+        hub = self._live()
+        hub.set_occupancy("empty")
+        with mock.patch.object(AIR, "MAX_MQTT_PACKET", 1000):
+            self.broker.say("printfarm/air/lab", "x" * 50_000, cut=700)
+            self.broker.say("printfarm/air/lab", "x" * 1_500)
+            self.broker.say(self.ROOM, "occupied")
+            self.assertTrue(_wait_for(lambda: hub.status()["occupancy"] == "occupied"))
+        self.assertEqual(len(self.broker.logins), 1)
 
     def test_after_a_lost_connection_everything_is_told_again(self) -> None:
         hub = self._live()
@@ -369,7 +466,7 @@ class TestMqtt(_HubCase):
             self.assertEqual(len(self.broker.logins), 1)
         dead = socket.create_server(("127.0.0.1", 0))  # takes the connection and never answers
         self.addCleanup(dead.close)
-        link = AIR.MqttLink("127.0.0.1", dead.getsockname()[1], "", "", topics=(), will_topic="t", on_message=print, on_connect=print)
+        link = AIR.MqttLink("127.0.0.1", dead.getsockname()[1], "", "", topics=(), will_topic="t", on_message=print, on_connect=print, on_lost=lambda: None)
         seconds = (float(i) for i in range(10**9))
         with mock.patch.object(link, "_receive", return_value=False), mock.patch.object(AIR.time, "monotonic", side_effect=lambda: next(seconds)):
             with self.assertRaisesRegex(OSError, "does not answer"):
@@ -442,7 +539,7 @@ class TestCommandsToDevices(_HubCase):
         for _ in range(600):  # ten minutes, a reading every second
             self.now += 1
             hub.ingest({"tvoc_ppb": 230})
-        self.assertLessEqual(len(calls), 9)  # it was 600
+        self.assertLessEqual(len(calls), 60)  # it was 600
         calls.clear()
         hub.ingest({"tvoc_ppb": 600})
         self.assertEqual(calls, [100])  # a new command does not wait
@@ -450,6 +547,22 @@ class TestCommandsToDevices(_HubCase):
         self._later(hub, 3 * MINUTE, tvoc_ppb=600)
         self.assertEqual(calls[-1], 100)
         self.assertFalse(hub._command_retry)
+
+    def test_in_a_purge_the_exhaust_fan_is_tried_with_every_check(self) -> None:
+        calls: list[Any] = []
+        hub = self._hub(http_dispatch_fn=lambda _m, u, *_a: (503, "") if u.endswith("/fan") and not calls.append(u) else (200, ""))
+        hub.register_device(self.FAN)
+        hub.register_device({"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest",
+                             "url": "http://127.0.0.1:9/ozone"})
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        hub.control_sanitizer("ozone", "stop")
+        calls.clear()
+        for _ in range(20):
+            self.now += 1
+            self.assertEqual(hub.tick()["target_pct"], 100)
+        self.assertEqual(len(calls), 20)
 
     def test_a_running_fan_is_told_again_because_it_may_have_lost_its_power(self) -> None:
         calls: list[Any] = []

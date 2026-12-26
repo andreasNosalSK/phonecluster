@@ -79,10 +79,10 @@ HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this 
 HA_STATE_RETRY_SEC = 10.0
 HA_STATE_MIN_SEC = 10.0  # mere measurements go to Home Assistant at most this often; decisions and alarms go at once
 SANITIZER_OFF_RETRY_SEC = 10.0
-COMMAND_RETRY_SEC = (10.0, 120.0)  # a device that does not answer gets the same command again after 10, 20, 40 ... 120 seconds
+COMMAND_RETRY_SEC = 10.0  # a device that does not answer gets the same command again this often, in a purge with every check
 FAN_REPEAT_SEC = 300.0  # a fan controller that lost its power comes back switched off, and tells nobody
 MQTT_PING_SEC = 45.0
-MQTT_RETRY_SEC = (2.0, 60.0)
+MQTT_RETRY_SEC = 5.0  # not longer: somebody may report over MQTT that the room is occupied
 MAX_MQTT_PACKET = 256 * 1024
 MQTT_AVAILABILITY_TOPIC = "phonecluster/aq/availability"
 REDACTED_VALUE = "***REDACTED***"
@@ -518,6 +518,7 @@ class MqttLink:
     def __init__(
         self, host: str, port: int, username: str, password: str, *, topics: tuple[str, ...], will_topic: str,
         on_message: Callable[[str, str, bool], None], on_connect: Callable[[], None],
+        on_lost: Callable[[], None],
     ) -> None:
         self._address = (host, port)
         self._login = (username, password) if username and password else None
@@ -525,11 +526,13 @@ class MqttLink:
         self._will_topic = will_topic
         self._on_message = on_message
         self._on_connect = on_connect
+        self._on_lost = on_lost
         self._stop = threading.Event()
         self._send_lock = threading.Lock()
         self._sock: socket.socket | None = None  # only while the broker has accepted the login
         self._next_ping = 0.0
         self._problem = ""
+        self._skip = 0  # bytes left of a message that is too large
         self._thread = threading.Thread(target=self._run, name="airq-mqtt", daemon=True)
 
     def start(self) -> None:
@@ -572,9 +575,7 @@ class MqttLink:
                 self._sock = self._shut(self._sock)
 
     def _run(self) -> None:
-        wait = MQTT_RETRY_SEC[0]
         while not self._stop.is_set():
-            started = time.monotonic()
             try:
                 self._session()
                 problem = "the broker closed the connection"
@@ -587,9 +588,7 @@ class MqttLink:
             if problem != self._problem:
                 print(f"WARN: MQTT: {problem}; trying again", flush=True)
                 self._problem = problem
-            wait = MQTT_RETRY_SEC[0] if time.monotonic() - started > MQTT_RETRY_SEC[1] else wait
-            self._stop.wait(wait)
-            wait = min(MQTT_RETRY_SEC[1], wait * 2)
+            self._stop.wait(MQTT_RETRY_SEC)
 
     def _session(self) -> None:
         with socket.create_connection(self._address, timeout=5.0) as sock:
@@ -599,7 +598,7 @@ class MqttLink:
             for part in self._login or ():
                 hello += _mqtt_text(part)
             sock.sendall(_mqtt_packet(0x10, hello))
-            buf = bytearray()
+            buf, self._skip = bytearray(), 0
             deadline = time.monotonic() + 5.0
             while len(buf) < 4:
                 self._receive(sock, buf, max(0.01, deadline - time.monotonic()))
@@ -620,6 +619,7 @@ class MqttLink:
                 self._listen(sock, buf)
             finally:
                 self._hang_up()
+                self._on_lost()
 
     @staticmethod
     def _receive(sock: socket.socket, buf: bytearray, timeout: float) -> bool:
@@ -646,6 +646,10 @@ class MqttLink:
                 self._send(b"\xc0\x00")  # we sent a lot and heard nothing: ask for an answer
 
     def _take_packets(self, buf: bytearray) -> None:
+        if self._skip:
+            passed = min(self._skip, len(buf))
+            del buf[:passed]
+            self._skip -= passed
         while len(buf) >= 2:
             size, at = 0, 1
             while True:
@@ -657,8 +661,10 @@ class MqttLink:
                     break
                 if at > 4:
                     raise OSError("the broker sent something that is not MQTT")
-            if size > MAX_MQTT_PACKET:
-                raise OSError("the broker sent a message that is too large")
+            if size > MAX_MQTT_PACKET:  # let it pass by: a retained one would come again at every new connection
+                self._skip = max(0, at + size - len(buf))
+                del buf[:at + size]
+                continue
             if len(buf) < at + size:
                 return
             kind, body = buf[0], bytes(buf[at:at + size])
@@ -1114,7 +1120,8 @@ class AirQualityHub:
         self._stop = threading.Event()
         self._mqtt_link: MqttLink | None = None
         self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any], str]] = collections.deque()
-        self._command_retry: dict[str, tuple[str, float, float]] = {}  # device: command, not before, wait after the next failure
+        self._command_retry: dict[str, tuple[str, float]] = {}  # device: command that failed, not again before
+        self._purging = False
         self._sent_at: dict[str, float] = {}
         self._dispatch_cond = threading.Condition()
         self._dispatch_thread: threading.Thread | None = None
@@ -1165,6 +1172,8 @@ class AirQualityHub:
 
         # Fleet & occupancy state
         self.occupancy: str = "unknown"
+        self._occupancy_over_mqtt = False
+        self._empty_in_doubt = False  # "empty" came over MQTT, and that connection broke since: somebody may have come in
         self.fleet_state: dict[str, Any] = {
             "online_count": 0,
             "printing_count": 0,
@@ -1179,11 +1188,11 @@ class AirQualityHub:
         self._printing_before: tuple[bool, bool] = (False, False)  # any print, a print with fumes
         self._airing_until = {"high": 0.0, "low": 0.0}
         self._saved_print_state = ""
-        self._load_print_state()
 
         # Sanitizer runtime & purge state per device_id (persisted + fail-safe OFF on startup)
         self._sanitizer_state: dict[str, dict[str, Any]] = {}
         self._load_sanitizer_state_and_failsafe()
+        self._load_print_state()  # after the sanitizers are off
 
         # SSE / TCP stream subscribers
         self._stream_subscribers: list[Callable[[dict[str, Any]], None]] = []
@@ -1255,7 +1264,7 @@ class AirQualityHub:
             airing = str(raw["airing"])
         except FileNotFoundError:
             return
-        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
             _keep_damaged(self.fleet_path, exc)
             return
         self.fleet_state.update(printing_count=count, online_count=count, active_materials=materials)
@@ -1606,8 +1615,17 @@ class AirQualityHub:
         self._notify_subscribers(snap)
         return snap
 
-    def _apply_occupancy_locked(self, clean: str, now: float) -> None:
+    def _known_occupancy_locked(self) -> str:
+        """What arming and starting may rely on. A cycle that runs is stopped only by a message that the room is not empty."""
+        return "unknown" if self._empty_in_doubt else self.occupancy
+
+    def _doubt_note_locked(self) -> str:
+        return "; the MQTT connection broke after the room was reported empty, so report it again" if self._empty_in_doubt else ""
+
+    def _apply_occupancy_locked(self, clean: str, now: float, over_mqtt: bool = False) -> None:
         self.occupancy = clean
+        self._occupancy_over_mqtt = over_mqtt
+        self._empty_in_doubt = False
         # Safety interlock: immediately shut off and disarm any open-hazard sanitizer if room is NOT empty!
         if clean != "empty":
             changed = False
@@ -1634,13 +1652,13 @@ class AirQualityHub:
             if changed:
                 self._save_sanitizer_state_locked()
 
-    def set_occupancy(self, state: str) -> dict[str, Any]:
+    def set_occupancy(self, state: str, *, over_mqtt: bool = False) -> dict[str, Any]:
         clean = str(state or "").strip().lower()
         if clean not in VALID_OCCUPANCY:
             raise ValueError(f"occupancy must be one of {sorted(VALID_OCCUPANCY)}")
         now = self._clock()
         with self._lock:
-            self._apply_occupancy_locked(clean, now)
+            self._apply_occupancy_locked(clean, now, over_mqtt)
             snap = self._evaluate_locked(now, dispatch=True)
         self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
@@ -1832,9 +1850,9 @@ class AirQualityHub:
             if act == "arm":
                 if not dev.get("enabled", True):
                     raise PermissionError(f"Sanitizer '{clean_id}' is disabled")
-                if is_open_hazard and self.occupancy != "empty":
+                if is_open_hazard and self._known_occupancy_locked() != "empty":
                     raise PermissionError(
-                        f"Safety interlock blocked arming {stype}: occupancy is '{self.occupancy}' (must be 'empty')"
+                        f"Safety interlock blocked arming {stype}: occupancy is '{self._known_occupancy_locked()}' (must be 'empty'){self._doubt_note_locked()}"
                     )
                 st["armed"] = True
             elif act == "disarm":
@@ -1856,9 +1874,9 @@ class AirQualityHub:
                         f"Safety interlock blocked repeat start on '{clean_id}': stop and re-arm before starting a new cycle"
                     )
                 if is_open_hazard:
-                    if self.occupancy != "empty":
+                    if self._known_occupancy_locked() != "empty":
                         raise PermissionError(
-                            f"Safety interlock blocked starting {stype}: room occupancy is '{self.occupancy}' (must be 'empty')"
+                            f"Safety interlock blocked starting {stype}: room occupancy is '{self._known_occupancy_locked()}' (must be 'empty'){self._doubt_note_locked()}"
                         )
                     if not st["armed"]:
                         raise PermissionError(
@@ -2153,9 +2171,7 @@ class AirQualityHub:
             elif self._last_dispatched_sig.get(dev_id) == sig:
                 # Try again, but not with every sensor reading: that kept the queue busy for a device that is off
                 self._last_dispatched_sig.pop(dev_id, None)
-                same, _due, wait = self._command_retry.get(dev_id, ("", 0.0, COMMAND_RETRY_SEC[0]))
-                wait = wait if same == sig else COMMAND_RETRY_SEC[0]
-                self._command_retry[dev_id] = (sig, self._clock() + wait, min(COMMAND_RETRY_SEC[1], wait * 2))
+                self._command_retry[dev_id] = (sig, self._clock() + COMMAND_RETRY_SEC)
 
     def _note_sanitizer_off_locked(self, dev_id: str, ok: bool) -> None:
         """Remember an OFF that did not arrive. Once it does, the purge starts anew: the device ran until now."""
@@ -2182,7 +2198,7 @@ class AirQualityHub:
             self.suppressed_command_count += 1
             return False
         failed = self._command_retry.get(dev_id)
-        if not force and failed is not None and failed[0] == sig and self._clock() < failed[1]:
+        if not force and not self._purging and failed is not None and failed[0] == sig and self._clock() < failed[1]:
             return False
 
         self._last_dispatched_sig[dev_id] = sig
@@ -2274,7 +2290,7 @@ class AirQualityHub:
     # Sensor Ingestion, Fusion & Staleness Watchdog
     # ------------------------------------------------------------------
 
-    def ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def ingest(self, payload: dict[str, Any], *, over_mqtt: bool = False) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("Payload must be a JSON object")
 
@@ -2341,7 +2357,7 @@ class AirQualityHub:
 
         with self._lock:
             if occ_clean in VALID_OCCUPANCY:
-                self._apply_occupancy_locked(occ_clean, now_clock)
+                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt)
 
             # Cap distinct zones to prevent unbounded RAM growth from arbitrary zone names
             if source not in self._zones and len(self._zones) >= MAX_ZONES:
@@ -2617,6 +2633,7 @@ class AirQualityHub:
             safe_to_enter = False  # over the limit when last heard of
 
         if dispatch:
+            self._purging = any_purge
             self._advance_prints_locked(now_clock)
         # Air drawn through a heated chamber cools the part. Where the chamber and the gas in the room are both measured,
         # little air is enough to begin with: the measured gas raises the speed when that is not so.
@@ -2744,7 +2761,7 @@ class AirQualityHub:
             "print_hub_silent": self._print_hub_silent_locked(now_clock),
             "filament_moisture_alert": moisture_alert,
             "pcb_heat_soak_warning": self._pcb_heat_soak_warning,
-            "occupancy": self.occupancy,
+            "occupancy": self._known_occupancy_locked(),
             "fleet_state": dict(self.fleet_state),
             "override": {
                 "active": override_active,
@@ -2997,16 +3014,36 @@ class AirQualityHub:
 
         def _message(topic: str, text: str, retained: bool) -> None:
             # The broker hands out a retained message at every new connection. Nobody knows how old that is: an "empty" room
-            # or a reading from last week would count as fresh.
-            if not retained:
+            # or a reading from last week would count as fresh. It may only make things safer: "occupied" and "unknown" count.
+            if retained:
+                self._heed_retained_occupancy(topic, text)
+            else:
                 self.handle_mqtt_message(topic, text)
 
         self._mqtt_link = MqttLink(
             self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
             topics=("printfarm/air/#", "phonecluster/air/#", "phonecluster/aq/cmd/#"),
             will_topic=MQTT_AVAILABILITY_TOPIC, on_message=_message, on_connect=self._mqtt_connected,
+            on_lost=self._mqtt_lost,
         )
         self._mqtt_link.start()
+
+    def _heed_retained_occupancy(self, topic: str, text: str) -> None:
+        try:
+            state: Any = text
+            if topic != "phonecluster/aq/cmd/occupancy":
+                obj = json.loads(text)
+                state = obj.get("occupancy") if isinstance(obj, dict) else None
+            clean = str(state or "").strip().lower()
+            if clean in VALID_OCCUPANCY and clean != "empty":
+                self.set_occupancy(clean, over_mqtt=True)
+        except (ValueError, RecursionError):
+            pass
+
+    def _mqtt_lost(self) -> None:
+        with self._lock:
+            if self.occupancy == "empty" and self._occupancy_over_mqtt:
+                self._empty_in_doubt = True
 
     def _mqtt_connected(self) -> None:
         self._mqtt_publish(MQTT_AVAILABILITY_TOPIC, "online", retain=True)
@@ -3043,13 +3080,13 @@ class AirQualityHub:
                     self.clear_manual_override()
                 return
             if topic == "phonecluster/aq/cmd/occupancy":
-                self.set_occupancy(raw_msg)
+                self.set_occupancy(raw_msg, over_mqtt=True)
                 return
             obj = json.loads(raw_msg)
             if isinstance(obj, dict):
                 if "source" not in obj and "zone" not in obj:
                     obj["zone"] = topic.rsplit("/", 1)[-1] or "mqtt"
-                self.ingest(obj)
+                self.ingest(obj, over_mqtt=True)
         except (ValueError, TypeError, ArithmeticError, RecursionError, PermissionError):
             pass
 
