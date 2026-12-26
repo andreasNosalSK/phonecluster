@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import csv
 import ftplib
 import gzip
 import hashlib
@@ -3990,6 +3991,17 @@ def _printer_model_keys(printer: dict[str, Any]) -> set[str]:
 _KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() for key in _printer_model_keys({**x, "preset_id": x["id"]}))
 
 
+_HISTORY_FIELDS = (
+    "id", "printer_id", "printer_name", "filename", "started_at", "ended_at", "duration_sec", "result",
+    "material", "filament_grams", "cost", "source",
+)
+
+
+def _csv_cell(val: Any) -> Any:
+    """A spreadsheet runs a text that begins like a formula; names come from printers and slicers."""
+    return f"'{val}" if isinstance(val, str) and val.lstrip()[:1] in {"=", "+", "-", "@"} else val
+
+
 def _in_words(seconds: float) -> str:
     minutes = int(seconds // 60)
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
@@ -4217,7 +4229,7 @@ class PrintFarmHub:
 
     def _load_tracking(self, raw: dict[str, Any]) -> None:
         for pid, job in (raw.get("prints") if isinstance(raw.get("prints"), dict) else {}).items():
-            if pid in self.printers and isinstance(job, dict) and job.get("id"):
+            if pid in self.printers and isinstance(job, dict) and job.get("id") and _num(job.get("started_at"), top=1e11) > 0:
                 self.prints[pid] = {
                     **{k: str(job.get(k) or "") for k in ("id", "job_id", "filename", "seen_name", "material", "source", "thumb")},
                     **{k: _num(job.get(k)) for k in ("grams", "progress", "used_mm", "elapsed")},
@@ -4252,6 +4264,12 @@ class PrintFarmHub:
         """Read the history and bring the open prints and the queue in line with it after a restart."""
         if self.data_dir is None:
             return
+        s_file = self.data_dir / "settings.json"
+        if s_file.is_file():
+            try:
+                self.settings = self._clean_settings(json.loads(s_file.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as exc:
+                _keep_damaged(s_file, exc)
         path = self.data_dir / "history.jsonl"
         if path.is_file():
             damaged = False
@@ -5205,6 +5223,8 @@ class PrintFarmHub:
         if self._away_sec(job, live) > max(60.0, 4 * self.poll_interval_sec):
             ended = min(now, job["seen_at"] + (job["remaining"] or 0.0 if result == "finished" else 0.0))
         lasted = max(0.0, ended - job["started_at"]) if job["confirmed"] else 0.0
+        if lasted > 30 * 86400.0:  # the phone had no right time yet when the print began
+            lasted = job["elapsed"]
         material = normalize_material(job["material"])
         measured = job["used_mm"] * _MM2_OF_FILAMENT / 1000.0 * _GRAMS_PER_CM3[material]
         if result == "finished":
@@ -5319,6 +5339,81 @@ class PrintFarmHub:
                             self._describe_print_locked(job, meta, "")
                             self._save_tracking_locked()
                     return
+
+    # ------------------------------------------------------------------
+    # Print History & Settings for Its Costs
+    # ------------------------------------------------------------------
+
+    def _history_view(self, rec: dict[str, Any]) -> dict[str, Any]:
+        return {**{k: rec[k] for k in _HISTORY_FIELDS}, "has_thumbnail": bool(rec["thumb"])}
+
+    def list_history(self, limit: int = 50, printer_id: str = "") -> dict[str, Any]:
+        """The newest prints first; the totals count all that are kept, not only those in the list."""
+        pid = str(printer_id or "").strip().lower()
+        with self._lock:
+            recs = [rec for rec in self.history if not pid or rec["printer_id"] == pid]
+        results = collections.Counter(rec["result"] for rec in recs)
+        shown = recs[-max(1, min(int(limit), MAX_HISTORY_ITEMS)) :]
+        return {
+            "items": [self._history_view(rec) for rec in reversed(shown)],
+            "totals": {
+                "prints": len(recs),
+                **{k: results[k] for k in ("finished", "failed", "cancelled")},
+                "hours": round(sum(rec["duration_sec"] for rec in recs) / 3600.0, 1),
+                "filament_grams": round(sum(rec["filament_grams"] for rec in recs), 1),
+                "cost": round(sum(rec["cost"] for rec in recs), 2),
+            },
+        }
+
+    def history_csv(self) -> bytes:
+        with self._lock:
+            recs = list(self.history)
+            currency = self.settings["currency"]
+        out = io.StringIO()
+        table = csv.writer(out)
+        names = {"started_at": "started_at_utc", "ended_at": "ended_at_utc", "cost": f"cost_{currency}" if currency else "cost"}
+        table.writerow([_csv_cell(names.get(k, k)) for k in _HISTORY_FIELDS])
+        for rec in reversed(recs):
+            row = dict(rec)
+            for key in ("started_at", "ended_at"):
+                row[key] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(rec[key]))
+            table.writerow([_csv_cell(row[k]) for k in _HISTORY_FIELDS])
+        return out.getvalue().encode("utf-8-sig")  # without this mark, Excel spoils every name with an accent
+
+    def _clean_settings(self, raw: Any) -> dict[str, Any]:
+        """The current settings with the given ones in their place."""
+        if not isinstance(raw, dict):
+            raise ValueError("Settings must be a JSON object")
+        new = {**self.settings, "price_per_kg": dict(self.settings["price_per_kg"])}
+        if "currency" in raw:
+            currency = str(raw["currency"] or "").strip()
+            if len(currency) > 8 or not currency.isprintable():
+                raise ValueError("currency must be a short name or sign, such as EUR")
+            new["currency"] = currency
+        if "price_per_kwh" in raw:
+            new["price_per_kwh"] = float(self._setting_number(raw, {}, "price_per_kwh", 1000000))
+        prices = raw.get("price_per_kg", {})
+        if not isinstance(prices, dict):
+            raise ValueError("price_per_kg must be an object with a price for each material")
+        for key in prices:
+            material = str(key).strip().upper()
+            if material not in _CANONICAL_MATERIALS:
+                raise ValueError(f"Unknown material in price_per_kg; use {', '.join(_CANONICAL_MATERIALS)}")
+            new["price_per_kg"][material] = float(self._setting_number(prices, {}, key, 1000000))
+        return new
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            prices = self.settings["price_per_kg"]
+            return {**self.settings, "price_per_kg": {m: prices.get(m, 0.0) for m in _CANONICAL_MATERIALS}}
+
+    def update_settings(self, raw: Any) -> dict[str, Any]:
+        with self._lock:
+            new = self._clean_settings(raw)
+            if self.data_dir is not None:
+                _atomic_write_json(self.data_dir / "settings.json", new, mode=0o644)
+            self.settings = new
+            return self.get_settings()
 
     def command_printer(self, printer_id: str, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute a native brand command (`pause`, `resume`, `cancel`, `estop`, `home`, `preheat`, `gcode`)."""
@@ -7658,6 +7753,21 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             if path == "/api/queue":
                 self._send_json(HTTPStatus.OK, {"queue": hub.list_queue()})
                 return
+            if path == "/api/history":
+                try:
+                    limit = int(qs.get("limit") or 50)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "limit must be a whole number"})
+                    return
+                self._send_page("application/json", json.dumps(hub.list_history(limit, qs.get("printer_id", ""))).encode("utf-8"))
+                return
+            if path == "/api/history.csv":
+                save_as = {"Content-Disposition": 'attachment; filename="print-history.csv"'}
+                self._send_page("text/csv; charset=utf-8", hub.history_csv(), extra_headers=save_as)
+                return
+            if path == "/api/settings":
+                self._send_json(HTTPStatus.OK, hub.get_settings())
+                return
             if path == "/api/ai/workers":
                 self._send_json(HTTPStatus.OK, {"workers": hub.list_ai_workers()})
                 return
@@ -7951,6 +8061,10 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     print_id = str(obj.get("print_id") or "") if isinstance(obj, dict) else ""
                     res = hub.confirm_bed_clear(m_pj.group(1), print_id) if m_pj.group(2) == "bed-clear" else hub.mark_serviced(m_pj.group(1))
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/settings":
+                    self._send_json(HTTPStatus.OK, hub.update_settings(json.loads(raw.decode("utf-8")) if raw.strip() else {}))
                     return
 
                 # 9. Remote AI workers & AI briefing & materials

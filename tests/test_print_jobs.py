@@ -616,5 +616,178 @@ class TestNextJob(HubCase):
         self.assertEqual(self.started(), ["0.gcode"])
 
 
+class TestHistory(HubCase):
+    def print_one(self, name: str = "cube.gcode", hours: float = 2.0, data: bytes = PLA_100G) -> None:
+        self.hub.start_queued_job(self.queue(name, data))
+        self.says("printing", 50, name)
+        self.let_time_pass(hours * 3600)
+        self.says("complete", 100, name)
+
+    def test_what_a_print_cost(self) -> None:
+        self.hub.update_settings({"currency": "€", "price_per_kg": {"PLA": 20}, "price_per_kwh": 0.25})
+        self.hub.upsert_printer({"id": "a", "name": "Voron", "host": "127.0.0.1", "port": 9, "watts": 200})
+        self.hub.start_queued_job(self.queue())
+        self.says("printing", 50, remaining_sec=0)
+        with self.hub._lock:
+            self.hub.prints["a"]["started_at"] -= 2 * 3600
+        self.says("complete", 100)
+        answer = self.hub.list_history()
+        item = answer["items"][0]
+        self.assertEqual(
+            set(item),
+            {"id", "printer_id", "printer_name", "filename", "started_at", "ended_at", "duration_sec", "result", "material",
+             "filament_grams", "cost", "source", "has_thumbnail"},
+        )
+        self.assertAlmostEqual(item["duration_sec"], 7200, delta=5)
+        self.assertEqual((item["cost"], item["filament_grams"], item["material"]), (2.1, 100.0, "PLA"))  # 100 g and 0.4 kWh
+        self.assertEqual(
+            answer["totals"],
+            {"prints": 1, "finished": 1, "failed": 0, "cancelled": 0, "hours": 2.0, "filament_grams": 100.0, "cost": 2.1},
+        )
+        self.assertEqual(self.new_hub().list_history(), answer)
+        self.assertEqual(self.new_hub().get_settings()["price_per_kg"]["PLA"], 20.0)
+
+    def test_the_list_is_short_and_the_totals_are_not(self) -> None:
+        self.hub.upsert_printer({"id": "b", "driver": "octoprint", "host": "127.0.0.1", "port": 9})
+        for n in range(5):
+            self.print_one(f"{n}.gcode")
+        answer = self.hub.list_history(limit=2)
+        self.assertEqual([item["filename"] for item in answer["items"]], ["4.gcode", "3.gcode"])
+        self.assertEqual(answer["totals"]["prints"], 5)
+        self.assertEqual(self.hub.list_history(printer_id="b")["items"], [])
+
+    def test_the_file_stays_small_and_is_appended(self) -> None:
+        self.patch(HISTORY_SPARE_LINES=5, MAX_HISTORY_ITEMS=10)
+        path = self.data_dir / "history.jsonl"
+        self.hub = self.new_hub()
+        sizes = []
+        for n in range(40):
+            self.print_one(f"{n}.gcode")
+            sizes.append(len(path.read_bytes().splitlines()))
+        self.assertEqual(max(sizes), 15)
+        self.assertEqual(self.results()[-1], ("39.gcode", "finished"))
+        self.assertEqual(self.new_hub().history, self.hub.history)
+
+    def test_a_damaged_history(self) -> None:
+        self.print_one("one.gcode")
+        path = self.data_dir / "history.jsonl"
+        good = path.read_bytes()
+        path.write_bytes(good[:40])  # the power went away while this line was written
+        self.hub = self.new_hub()
+        self.assertEqual(self.results(), [])
+        self.print_one("two.gcode")
+        path.write_bytes(b"\xff\x00\n" + good + b'[1]\n{"id": "x", "duration_sec": "long", "result": 7, "cost": 1e999}\n' + path.read_bytes())
+        self.hub = self.new_hub()
+        self.assertEqual(self.results(), [("one.gcode", "finished"), ("", "unknown"), ("two.gcode", "finished")])
+        self.assertTrue((self.data_dir / "history.jsonl.damaged").is_file())
+        json.loads(json.dumps(self.hub.list_history()), parse_constant=self.fail)
+        self.hub = self.new_hub()
+        self.assertEqual(len(self.results()), 3)
+
+    def test_other_damaged_values_do_not_stop_the_start(self) -> None:
+        path = self.data_dir / "hub_state.json"
+        for prints, state, bookings in (
+            ([], 5, {}),
+            ({"a": {"id": "p", "progress": "x", "started_at": None, "remaining": "soon"}}, {"a": {"hours": "x", "prints": -4}}, [1, {"spool_id": "5"}]),
+            ({"a": 1, "gone": {"id": "p"}}, {"a": None}, [{"spool_id": 5, "grams": 1e999}]),
+        ):
+            with self.subTest(prints=prints):
+                path.write_text(json.dumps({"prints": prints, "printer_state": state, "spool_bookings": bookings, "material_grams": {"PLA": 7}}))
+                self.hub = self.new_hub()
+                self.assertEqual(self.hub.material_grams["PLA"], 7.0)
+                self.says("printing", 5)
+                self.says("complete", 100)
+                self.assertEqual(self.results()[-1], ("cube.gcode", "finished"))
+
+    def test_a_spreadsheet_runs_no_name_as_a_formula(self) -> None:
+        self.hub.upsert_printer({"id": "a", "name": "@SUM(A1)", "host": "127.0.0.1", "port": 9})
+        for name in ("=HYPERLINK(1).gcode", "+1.gcode", "-1.gcode", " =1, 2.gcode", "Tlačiareň.gcode"):
+            self.says("printing", 50, name)
+            self.says("complete", 100, name)
+        raw = self.hub.history_csv()
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+        self.assertEqual(
+            [row["filename"] for row in rows], ["Tlačiareň.gcode", "'=1, 2.gcode", "'-1.gcode", "'+1.gcode", "'=HYPERLINK(1).gcode"]
+        )
+        self.assertEqual({row["printer_name"] for row in rows}, {"'@SUM(A1)"})
+        self.assertRegex(rows[0]["started_at_utc"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
+
+    def test_wrong_settings_are_refused(self) -> None:
+        before = self.hub.get_settings()
+        for wrong in (
+            [], {"currency": "x" * 9}, {"currency": "a\nb"}, {"price_per_kwh": -1}, {"price_per_kwh": "NaN"}, {"price_per_kwh": True},
+            {"price_per_kg": {"PLA": "cheap"}}, {"price_per_kg": {"GOLD": 1}}, {"price_per_kg": 5},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.hub.update_settings(wrong)
+        for wrong in ({"watts": -1}, {"watts": "x"}, {"service_every_hours": True}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, **wrong})
+        self.assertEqual(self.hub.get_settings(), before)
+
+    def test_a_printer_asks_for_its_service_once(self) -> None:
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "service_every_hours": 3})
+        for _ in range(3):
+            self.says("printing", 50, elapsed_sec=2 * 3600)
+            self.says("complete", 100)
+        self.assertEqual(self.kinds().count("service_due"), 1)
+        self.hub = self.new_hub()
+        self.assertEqual(self.hub.get_printer("a")["stats"], {"prints": 3, "hours": 6.0, "hours_since_service": 6.0})
+        self.assertEqual(self.hub.mark_serviced("a")["printer"]["stats"]["hours_since_service"], 0.0)
+        for _ in range(2):
+            self.says("printing", 50, elapsed_sec=2 * 3600)
+            self.says("complete", 100)
+        self.assertEqual(self.kinds().count("service_due"), 1)  # the first hub had the other one
+
+
+class TestWebInterface(HubCase):
+    def setUp(self) -> None:
+        super().setUp()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def ask(self, method: str, path: str, body: Any = None, token: str = "test-token", **headers: str) -> tuple[int, Any]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(conn.close)
+        data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+        conn.request(method, path, data, {"Authorization": f"Bearer {token}", **headers})
+        answer = conn.getresponse()
+        raw = answer.read()
+        self.answer = answer
+        return answer.status, json.loads(raw) if answer.headers["Content-Type"] == "application/json" else raw
+
+    def test_the_whole_way(self) -> None:
+        job = self.ask("POST", "/api/printers/a/upload?queue=1&filename=cube.gcode", PLA_100G)[1]["job"]["id"]
+        code, copy = self.ask("POST", f"/api/queue/{job}/again")
+        self.assertEqual((code, copy["job"]["status"]), (201, "queued"))
+        self.assertEqual(self.ask("POST", f"/api/queue/{copy['job']['id']}/move", {"to": 0})[0], 200)
+        self.assertEqual(self.ask("GET", "/api/queue")[1]["queue"][1]["id"], job)
+        self.assertEqual(self.ask("POST", f"/api/queue/{job}/start")[0], 200)
+        self.assertEqual(self.ask("POST", f"/api/queue/{job}/start")[0], 400)
+        self.says("printing", 50)
+        self.says("complete", 100)
+        code, history = self.ask("GET", "/api/history?limit=1&printer_id=a")
+        self.assertEqual((code, history["items"][0]["filename"], history["items"][0]["source"]), (200, "cube.gcode", "hub-upload"))
+        code, table = self.ask("GET", "/api/history.csv")
+        self.assertEqual((code, table.count(b"\r\n")), (200, 2))
+        self.assertIn("print-history.csv", self.answer.headers["Content-Disposition"])
+        self.assertEqual(self.ask("GET", "/api/history?limit=many")[0], 400)
+        self.assertEqual(self.ask("POST", "/api/settings", {"price_per_kg": {"PLA": 20}})[1]["price_per_kg"]["PLA"], 20)
+        self.assertEqual(self.ask("GET", "/api/settings")[1]["price_per_kg"]["PLA"], 20)
+        self.assertEqual(self.ask("POST", "/api/printers/a/serviced")[0], 200)
+        self.assertFalse(self.ask("POST", "/api/printers/a/bed-clear")[1]["started"])
+
+    def test_changes_need_the_token(self) -> None:
+        for path in ("/api/settings", "/api/printers/a/bed-clear", "/api/printers/a/serviced", "/api/queue/x/move", "/api/queue/x/again"):
+            with self.subTest(path=path):
+                self.assertEqual(self.ask("POST", path, {}, token="wrong")[0], 401)
+        self.assertEqual(self.ask("POST", "/api/queue/x/again")[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()
