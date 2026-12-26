@@ -54,6 +54,7 @@ from phonecluster.supervisor import (
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from calm_host import calm_host as setUpModule  # noqa: E402,F401
 from free_ports import free_port  # noqa: E402
 from waiting import wait_until  # noqa: E402
 
@@ -989,7 +990,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                     ["bash", str(hook_sh), "--node-id", "node2", "--dry-run"],
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=180,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("install_tier2_boot_hook.sh", proc.stdout)

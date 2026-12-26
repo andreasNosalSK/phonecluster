@@ -32,6 +32,7 @@ from phonecluster.telemetry import BatteryInfo
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from calm_host import calm_host as setUpModule  # noqa: E402,F401
 from free_ports import free_port  # noqa: E402
 
 
