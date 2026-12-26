@@ -5924,6 +5924,7 @@ class PrintFarmHub:
             if self.printer_state.pop(pid, None) is not None:
                 self._save_tracking_locked()
             self._ai_checks.pop(pid, None)
+            self._picture_watch.forget(pid)
             self._snapshot_cache.pop(pid, None)
             self._snapshot_turns.pop(pid, None)
             self._save_printers_locked()
