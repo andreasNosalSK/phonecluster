@@ -71,7 +71,7 @@ Built-in jobs run on the Master:
 | `backup_verify` | Restore test for the newest backup of every installed app, like `pc backup verify` | a backup is damaged, or there is none yet |
 | `storage_audit` | Free space, mounts and log size of the Master | the disk is almost full or read-only |
 | `digest_audit` | Counts which container images in the catalog have a fixed version | a profile is unreadable |
-| `standby_sync` | Sends the encrypted settings to the standby Master | none is set up, or it cannot be reached |
+| `standby_sync` | Sends the settings, certificates and secrets, encrypted, to the standby Master | none is set up, or it cannot be reached |
 
 ---
 

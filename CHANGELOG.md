@@ -525,7 +525,7 @@ Nine reviews of the whole project, each looking for real weak spots in one area.
 - The newest snapshot of every phone and app is kept, on the Master and on a storage phone. A failed snapshot, a full disk or a damaged list of snapshots no longer costs an older good one.
 - Backups go on after the Master's clock was wrong, stay usable after encryption is turned off, and keep file names exactly.
 - `pc backup sync` refuses an empty source, which `rclone sync` would copy by deleting everything on the other side. `pc backup verify` no longer calls an empty folder OK.
-- The copy for the standby Master now includes the local certificate authority and the encrypted secrets, and damaged settings no longer replace its last good copy.
+- The copy for the standby Master now includes the local certificate authority and the encrypted secrets, also when the scheduled `standby_sync` job sends it, and damaged settings no longer replace its last good copy.
 - A lost secrets key is reported instead of being replaced, and changing a secret reaches all apps even if one names a missing one.
 
 **Dashboard**
