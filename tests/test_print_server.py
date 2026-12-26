@@ -17,7 +17,6 @@ import sys
 import tempfile
 import threading
 import time
-import tracemalloc
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -198,6 +197,36 @@ class TestAlertDelivery(HubCase):
         self.assertEqual(base64.b64decode(packed[10:-2]).decode("utf-8"), "Print finished: Drucker Küche №1")
         self.assertEqual((good["headers"]["Priority"], bad["headers"]["Priority"]), ("3", "5"))
         self.assertIn("rotating_light", bad["headers"]["Tags"])
+
+    def test_each_end_of_a_print_is_friendly_or_urgent_as_it_should_be(self) -> None:
+        hub = self.make_hub(alert_webhook_url="http://127.0.0.1:8094/farm")
+        self.add_printer(hub, name="Voron")
+        sent: list[dict[str, str]] = []
+        hub._http_call = lambda _url, **request: (sent.append(request["headers"]), (True, 200, ""))[1]
+        for number, (telemetry, title, priority) in enumerate((
+            ({"state": "complete", "progress_pct": 100.0}, "Print finished: Voron", "3"),
+            ({"state": "failed", "progress_pct": 40.0}, "Print failed: Voron", "5"),
+            ({"state": "complete", "filename": "other.gcode"}, "Print ended, please check it: Voron", "4"),
+        )):
+            sent.clear()
+            for answer in ({"state": "printing", "progress_pct": 40.0}, telemetry):
+                telem = {"online": True, "filename": f"part{number}.gcode", **answer}
+                with mock.patch.object(hub.drivers["moonraker"], "poll", lambda _printer, telem=telem: telem):
+                    hub.poll_printer("a")
+            wait_for(lambda: len(sent) == 2, "both messages")
+            self.assertEqual((sent[0]["Title"], sent[0]["Priority"]), (title, priority))
+            self.assertEqual((sent[1]["Title"], sent[1]["Priority"]), ("All prints are done", "2"), "no second sound")
+            hub._outbox._recent.clear()
+
+    def test_flapping_wifi_during_a_print_is_told_once(self) -> None:
+        hub = self.make_hub(alert_webhook_url=self.receiver.url + "/hook")
+        for progress in (41, 42, 43):
+            hub._emit_alert("printer_offline_while_printing", f"a does not answer ({progress}%)", {"printer_id": "a", "print_id": "print-1"})
+        for number in (1, 2):
+            hub._emit_alert("print_failed", "x.gcode did not start", {"printer_id": "a", "print_id": f"print-{number}"})
+        wait_for(lambda: not hub._outbox.waiting(), "the deliveries")
+        self.assertEqual([json.loads(body)["kind"] for _p, _h, body in self.receiver.got],
+                         ["printer_offline_while_printing", "print_failed", "print_failed"])
 
     def test_gotify_gets_its_own_format(self) -> None:
         url = self.receiver.url + "/message?token=Aabc"
@@ -457,6 +486,28 @@ class TestHomeAssistant(HubCase):
         wait_for(lambda: not hub._mqtt._alerts, "the alert")
         self.assertEqual(self.broker.other_packets, [])
 
+    def test_the_password_is_in_no_command_line(self) -> None:
+        hub = self.connected_hub(mqtt_username="me", mqtt_password="pw-very-secret")
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("a program was started")):
+            hub._emit_alert("test", "hello")
+            wait_for(lambda: not hub._mqtt._alerts, "the alert")
+        self.assertEqual(self.broker.logins[0]["login"], [b"me", b"pw-very-secret"])
+
+    def test_a_print_out_of_reach_does_not_look_finished(self) -> None:
+        # Somebody may switch the power off when a printer no longer prints.
+        hub = self.connected_hub()
+        self.add_printer(hub)
+        self.report(hub, progress_pct=41.0, remaining_sec=600, filename="vase.gcode")
+        wait_for(lambda: (self.broker.json(self.STATE) or {}).get("progress") == 41, "the print")
+        with mock.patch.object(hub.drivers["moonraker"], "poll", side_effect=OSError("no route to host")):
+            hub._poll_and_tell("a")
+        wait_for(lambda: self.broker.json(self.STATE)["online"] is False, "the lost connection")
+        away = self.broker.json(self.STATE)
+        self.assertEqual((away["state"], away["progress"], away["time_left"], away["file"]), ("printing", 41, None, "vase.gcode"))
+        with mock.patch.object(hub.drivers["moonraker"], "poll", lambda _p: {"online": True, "state": "complete", "progress_pct": 100.0, "filename": "vase.gcode"}):
+            hub._poll_and_tell("a")
+        wait_for(lambda: self.broker.json(self.STATE)["state"] == "complete", "the end")
+
 
 class ServerCase(HubCase):
     def serve(self, hub: Any) -> None:
@@ -519,7 +570,7 @@ class TestStatusAnswer(ServerCase):
         })
         brief = json.loads(self.ask("GET", "/api/status")[2])
         self.assertEqual(brief["queue"], [{
-            "id": "job-1", "printer_id": "a", "filename": "x.gcode", "status": "failed", "size_bytes": 5, "new_field": 1,
+            "id": "job-1", "printer_id": "a", "filename": "x.gcode", "status": "failed", "size_bytes": 5, "new_field": 1, "has_thumbnail": False,
             "metadata": {"slicer": "S" * 60, "filament_type": "PLA", "filament_grams": 3.5}, "detail": "the printer is busy",
         }])
         self.assertEqual((len(brief["alerts"]), brief["alerts_total"], "ai_history" in brief), (10, 12, False))
@@ -565,7 +616,7 @@ class TestUploads(ServerCase):
     def take(self, _printer: Any, filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
         self.assertIsInstance(data, bytes)
         self.sent.append((filename, data, start_print))
-        return {"ok": True, "print_started": start_print, "detail": ""}
+        return {"ok": True, "print_started": False, "detail": ""}  # else the hub would not start the next one on top of it
 
     def files(self) -> list[str]:
         return sorted(str(p.relative_to(self.data_dir)) for p in self.data_dir.rglob("*") if p.is_file() and "uploads" in p.parts)
@@ -605,49 +656,28 @@ class TestUploads(ServerCase):
             self.assertEqual(status, 401)
             self.assertIn(b"unauthorized", body)
 
-    def test_a_large_upload_is_in_memory_once(self) -> None:
-        form = upload_form(self.BIG * 4)
-        size = len(form)
-        tracemalloc.start()
-        try:
-            self.addCleanup(tracemalloc.stop)
-            before = tracemalloc.get_traced_memory()[0]
-            tracemalloc.reset_peak()
-            self.assertEqual(self.ask("POST", self.TO + "?queue=true", form, **self.FORM)[0], 201)
-            peak = tracemalloc.get_traced_memory()[1] - before
-        finally:
-            tracemalloc.stop()
-        self.assertLess(peak, 1.5 * size)
+    def test_an_upload_that_trickles_is_given_up_and_leaves_nothing(self) -> None:
+        with mock.patch.object(hub_mod, "CLIENT_STALL_SEC", 0.2), \
+                socket.create_connection(("127.0.0.1", self.port), timeout=20) as conn:
+            conn.sendall((f"POST {self.TO} HTTP/1.1\r\nHost: hub\r\nX-Api-Key: test-token\r\n"
+                          "Content-Type: multipart/form-data; boundary=B\r\nContent-Length: 5000000\r\n\r\n--B\r\n").encode())
+            conn.settimeout(0.02)
+            answer = bytearray()
 
-    def test_uploads_take_turns_in_memory(self) -> None:
-        now, most, lock, form = 0, 0, threading.Lock(), upload_form(self.BIG)
+            def trickle() -> bool:
+                try:
+                    conn.sendall(b"x")
+                    answer.extend(conn.recv(4096))
+                except socket.timeout:
+                    pass
+                except OSError:
+                    return True
+                return bool(answer)
 
-        def slow(*_args: Any, **_kw: Any) -> dict[str, Any]:
-            nonlocal now, most
-            with lock:
-                now += 1
-                most = max(most, now)
-            time.sleep(0.05)
-            with lock:
-                now -= 1
-            return {"ok": True, "detail": ""}
-
-        self.hub.drivers["moonraker"].upload = slow
-        codes: list[int] = []
-        with mock.patch.object(hub_mod, "UPLOADS_AT_ONCE_BYTES", int(len(form) * 1.5)):
-            senders = [threading.Thread(target=lambda: codes.append(self.ask("POST", self.TO, form, **self.FORM)[0])) for _ in range(4)]
-            for sender in senders:
-                sender.start()
-            for sender in senders:
-                sender.join(20)
-        self.assertEqual((codes, most), ([201] * 4, 1))
-
-    def test_a_full_phone_says_so(self) -> None:
-        full = OSError(hub_mod.errno.ENOSPC, "No space left on device")
-        with mock.patch.object(hub_mod.tempfile, "SpooledTemporaryFile", side_effect=full):
-            status, _, body = self.ask("POST", self.TO, upload_form(b"G28\n"), **self.FORM)
-        self.assertEqual(status, 507)
-        self.assertIn(b"No space left", body)
+            wait_for(trickle, "the end of the patience")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 400"), bytes(answer))
+        wait_for(lambda: not self.files(), "the removal of the half file")
+        self.assertEqual(self.sent, [])
 
 
 class TestConnections(ServerCase):

@@ -316,7 +316,6 @@ class TestMqttPassword(unittest.TestCase):
     def test_sending_starts_no_program(self) -> None:
         login = {"mqtt_host": "127.0.0.1", "mqtt_username": "me", "mqtt_password": self.PASSWORD}
         senders = {
-            "printfarm_hub": lambda m, at: m.PrintFarmHub(**at)._emit_alert("k", "m"),
             "printfarm_fleet_ai": lambda m, at: m.PrintFarmFleetAI(**at)._emit_alert("k", "m"),
             "tuya_local_bridge": lambda m, at: m.TuyaLocalBridge(self.folder, **at)._publish_mqtt("plug", {"on": True}),
             "usb_pm_sds011_bridge": lambda m, at: m.Sds011Bridge(**at)._publish_mqtt("a/b", "{}"),
