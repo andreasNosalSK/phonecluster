@@ -44,11 +44,10 @@ import json
 import math
 import os
 import re
-import shutil
+import select
 import signal
 import socket
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import threading
@@ -73,7 +72,14 @@ ANALYTICS_ROWS = 120  # readings behind the averages, the forecast and the graph
 DB_FLUSH_SEC = 300.0  # readings go to the database in one write per 5 minutes, to spare the phone's flash
 HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this long (the broker may have restarted)
 HA_STATE_RETRY_SEC = 10.0
+HA_STATE_MIN_SEC = 10.0  # mere measurements go to Home Assistant at most this often; decisions and alarms go at once
 SANITIZER_OFF_RETRY_SEC = 10.0
+COMMAND_RETRY_SEC = (10.0, 120.0)  # a device that does not answer gets the same command again after 10, 20, 40 ... 120 seconds
+FAN_REPEAT_SEC = 300.0  # a fan controller that lost its power comes back switched off, and tells nobody
+MQTT_PING_SEC = 45.0
+MQTT_RETRY_SEC = (2.0, 60.0)
+MAX_MQTT_PACKET = 256 * 1024
+MQTT_AVAILABILITY_TOPIC = "phonecluster/aq/availability"
 REDACTED_VALUE = "***REDACTED***"
 FAN_DOWN_HOLD_SEC = 300.0  # the fan speeds up at once, and slows down when the higher speed was not needed for this long
 AIRING_HIGH_SEC = 3600.0  # after a print that gives off fumes the fan goes on: the room still holds them, and the part gives off more
@@ -463,36 +469,181 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         raise
 
 
-def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
-    """One MQTT 3.1.1 message at QoS 0, without starting `mosquitto_pub` for each one."""
+def _mqtt_text(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return len(raw).to_bytes(2, "big") + raw
 
-    def text(value: str) -> bytes:
-        raw = value.encode("utf-8")
-        return len(raw).to_bytes(2, "big") + raw
 
-    def packet(kind: int, body: bytes) -> bytes:
-        size, head = len(body), bytearray([kind])
-        while True:
-            size, digit = divmod(size, 128)
-            head.append(digit | (0x80 if size else 0))
-            if not size:
-                return bytes(head) + body
+def _mqtt_packet(kind: int, body: bytes) -> bytes:
+    size, head = len(body), bytearray([kind])
+    while True:
+        size, digit = divmod(size, 128)
+        head.append(digit | (0x80 if size else 0))
+        if not size:
+            return bytes(head) + body
 
-    login = bool(username and password)
-    hello = text("MQTT") + bytes([4, 0xC2 if login else 0x02]) + (30).to_bytes(2, "big") + text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
-    if login:
-        hello += text(username) + text(password)
-    with socket.create_connection((host, port), timeout=4.0) as sock:
-        sock.sendall(packet(0x10, hello))
-        reply = b""
-        while len(reply) < 4:
-            chunk = sock.recv(4 - len(reply))
-            if not chunk:
-                raise OSError("the MQTT broker closed the connection")
-            reply += chunk
-        if reply[0] != 0x20 or reply[3] != 0:
-            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
-        sock.sendall(packet(0x31 if retain else 0x30, text(topic) + payload) + b"\xe0\x00")
+
+class MqttLink:
+    """One lasting MQTT 3.1.1 connection at QoS 0, for sending and receiving, without `mosquitto_sub`.
+
+    When it breaks, the broker itself announces "offline" on `will_topic`, so that Home Assistant shows no old values.
+    Callbacks run in the thread of this link.
+    """
+
+    def __init__(
+        self, host: str, port: int, username: str, password: str, *, topics: tuple[str, ...], will_topic: str,
+        on_message: Callable[[str, str, bool], None], on_connect: Callable[[], None],
+    ) -> None:
+        self._address = (host, port)
+        self._login = (username, password) if username and password else None
+        self._topics = topics
+        self._will_topic = will_topic
+        self._on_message = on_message
+        self._on_connect = on_connect
+        self._stop = threading.Event()
+        self._send_lock = threading.Lock()
+        self._sock: socket.socket | None = None  # only while the broker has accepted the login
+        self._next_ping = 0.0
+        self._problem = ""
+        self._thread = threading.Thread(target=self._run, name="airq-mqtt", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        if not self._stop.is_set():
+            self.publish(self._will_topic, "offline", retain=True)
+            self._stop.set()
+            self._send(b"\xe0\x00")
+            self._hang_up()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
+
+    def publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
+        return self._send(_mqtt_packet(0x31 if retain else 0x30, _mqtt_text(topic) + payload.encode("utf-8")))
+
+    def _send(self, packet: bytes) -> bool:
+        with self._send_lock:
+            if self._sock is None:
+                return False
+            try:
+                self._sock.sendall(packet)
+            except OSError:
+                self._sock = self._shut(self._sock)
+                return False
+            self._next_ping = time.monotonic() + MQTT_PING_SEC
+            return True
+
+    @staticmethod
+    def _shut(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # wakes the thread that waits for messages; that one closes it
+        except OSError:
+            pass
+
+    def _hang_up(self) -> None:
+        with self._send_lock:
+            if self._sock is not None:
+                self._sock = self._shut(self._sock)
+
+    def _run(self) -> None:
+        wait = MQTT_RETRY_SEC[0]
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                self._session()
+                problem = "the broker closed the connection"
+            except (OSError, ValueError) as exc:
+                problem = str(exc) or type(exc).__name__
+            except Exception as exc:  # one odd message must not end the link for good
+                problem = type(exc).__name__
+            if self._stop.is_set():
+                break
+            if problem != self._problem:
+                print(f"WARN: MQTT: {problem}; trying again", flush=True)
+                self._problem = problem
+            wait = MQTT_RETRY_SEC[0] if time.monotonic() - started > MQTT_RETRY_SEC[1] else wait
+            self._stop.wait(wait)
+            wait = min(MQTT_RETRY_SEC[1], wait * 2)
+
+    def _session(self) -> None:
+        with socket.create_connection(self._address, timeout=5.0) as sock:
+            flags = 0x26 | (0xC0 if self._login else 0)  # clean session, retained last will
+            hello = _mqtt_text("MQTT") + bytes([4, flags]) + (60).to_bytes(2, "big") + _mqtt_text(f"pc-air-{os.getpid()}-{time.time_ns() % 10**9}")
+            hello += _mqtt_text(self._will_topic) + _mqtt_text("offline")
+            for part in self._login or ():
+                hello += _mqtt_text(part)
+            sock.sendall(_mqtt_packet(0x10, hello))
+            buf = bytearray()
+            deadline = time.monotonic() + 5.0
+            while len(buf) < 4:
+                self._receive(sock, buf, max(0.01, deadline - time.monotonic()))
+                if time.monotonic() > deadline:
+                    raise OSError("the broker does not answer")
+            if buf[0] != 0x20 or buf[3] != 0:
+                raise OSError(f"the broker refused the login (code {buf[3]})")
+            del buf[:4]
+            sock.sendall(_mqtt_packet(0x82, b"\x00\x01" + b"".join(_mqtt_text(t) + b"\x00" for t in self._topics)))
+            with self._send_lock:
+                self._sock = sock
+                self._next_ping = time.monotonic() + MQTT_PING_SEC
+            try:
+                if self._stop.is_set():
+                    return
+                self._problem = ""
+                self._on_connect()
+                self._listen(sock, buf)
+            finally:
+                self._hang_up()
+
+    @staticmethod
+    def _receive(sock: socket.socket, buf: bytearray, timeout: float) -> bool:
+        if not select.select([sock], [], [], timeout)[0]:
+            return False
+        chunk = sock.recv(16384)
+        if not chunk:
+            raise OSError("the broker closed the connection")
+        buf += chunk
+        return True
+
+    def _listen(self, sock: socket.socket, buf: bytearray) -> None:
+        heard = time.monotonic()
+        while not self._stop.is_set():
+            self._take_packets(buf)
+            now = time.monotonic()
+            if now - heard > 2 * MQTT_PING_SEC:
+                raise OSError("the broker fell silent")
+            if now >= self._next_ping:
+                self._send(b"\xc0\x00")
+            if self._receive(sock, buf, max(0.01, self._next_ping - time.monotonic())):
+                heard = time.monotonic()
+            elif time.monotonic() - heard >= MQTT_PING_SEC - 1.0:
+                self._send(b"\xc0\x00")  # we sent a lot and heard nothing: ask for an answer
+
+    def _take_packets(self, buf: bytearray) -> None:
+        while len(buf) >= 2:
+            size, at = 0, 1
+            while True:
+                if at >= len(buf):
+                    return
+                size |= (buf[at] & 0x7F) << (7 * (at - 1))
+                at += 1
+                if not buf[at - 1] & 0x80:
+                    break
+                if at > 4:
+                    raise OSError("the broker sent something that is not MQTT")
+            if size > MAX_MQTT_PACKET:
+                raise OSError("the broker sent a message that is too large")
+            if len(buf) < at + size:
+                return
+            kind, body = buf[0], bytes(buf[at:at + size])
+            del buf[:at + size]
+            if kind & 0xF0 == 0x30 and len(body) >= 2:
+                end = 2 + int.from_bytes(body[:2], "big") + (2 if kind & 0x06 else 0)
+                topic = body[2:2 + int.from_bytes(body[:2], "big")].decode("utf-8", errors="replace")
+                self._on_message(topic, body[end:].decode("utf-8", errors="replace").strip(), bool(kind & 1))
+            elif kind == 0x90 and 0x80 in body[2:]:
+                print("WARN: MQTT: the broker does not let this login read the sensor topics", flush=True)
 
 
 def compute_aqi(pm25: float, voc_index: float, co2_ppm: float) -> int:
@@ -754,8 +905,10 @@ class AirQualityHub:
 
         self._lock = threading.RLock()
         self._stop = threading.Event()
-        self._mqtt_proc: subprocess.Popen[str] | None = None
-        self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any], str]] = collections.deque(maxlen=128)
+        self._mqtt_link: MqttLink | None = None
+        self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any], str]] = collections.deque()
+        self._command_retry: dict[str, tuple[str, float, float]] = {}  # device: command, not before, wait after the next failure
+        self._sent_at: dict[str, float] = {}
         self._dispatch_cond = threading.Condition()
         self._dispatch_thread: threading.Thread | None = None
 
@@ -772,12 +925,17 @@ class AirQualityHub:
         self._unsaved_rows: list[tuple[Any, ...]] = []
         self._last_flush = 0.0
         self._last_ha_state = ""
+        self._last_ha_decision = ""
+        self._ha_known: set[str] = set()  # discovery topics that Home Assistant has got
+        self._ha_seen: set[str] = set()  # measurements that were in a state it has got
         self._next_ha_state_at = 0.0
+        self._ha_quiet_until = 0.0
         self._ha_state_lock = threading.Lock()
         self._current_target_pct: int = 0
         # The automatic speed goes its own way below a manual one: (percent, when it was last needed, highest wish since)
         self._auto: tuple[int, float, int] = (0, float("-inf"), 0)
         self._last_fan_duty: int = -1
+        self._fan_topic_at = 0.0  # when the fan topic is due again, although nothing changed
         self._last_dispatched_sig: dict[str, str] = {}
         self._last_purifier_tick_ts: float = self._clock()
         self.suppressed_command_count: int = 0
@@ -822,8 +980,8 @@ class AirQualityHub:
         self._conn: sqlite3.Connection | None = None
         self._init_db()
 
-        if self.ha_mqtt_discovery and self.mqtt_host:
-            self.publish_ha_discovery()
+        if self.ha_mqtt_discovery and self._mqtt_publish_override is not None:
+            self.publish_ha_discovery()  # else as soon as the broker answers
 
     def _save_sanitizer_state_locked(self) -> bool:
         try:
@@ -1094,11 +1252,8 @@ class AirQualityHub:
         self._stop.set()
         with self._dispatch_cond:
             self._dispatch_cond.notify_all()
-        if self._mqtt_proc is not None:
-            try:
-                self._mqtt_proc.terminate()
-            except OSError:
-                pass
+        if self._mqtt_link is not None:
+            self._mqtt_link.close()
         with self._lock:
             self._flush_readings_locked()
             if self._conn is not None:
@@ -1136,15 +1291,6 @@ class AirQualityHub:
     # Low-Level Transport Helpers (MQTT & SSRF-Validated HTTP)
     # ------------------------------------------------------------------
 
-    def _mqtt_login_env(self, folder: str) -> dict[str, str] | None:
-        """The broker login for mosquitto_sub in its own options file: on the command line every process could read it."""
-        if not (self.mqtt_username and self.mqtt_password):
-            return None
-        fd = os.open(os.path.join(folder, "mosquitto_sub"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"-u {self.mqtt_username}\n-P {self.mqtt_password}\n")
-        return {**os.environ, "XDG_CONFIG_HOME": folder}
-
     def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
         try:
             clean_topic = _validate_mqtt_topic(topic, allow_internal=True)
@@ -1153,14 +1299,7 @@ class AirQualityHub:
         if self._mqtt_publish_override is not None:
             self._mqtt_publish_override(clean_topic, payload, retain)
             return True
-        if not self.mqtt_host:
-            return False
-        try:
-            mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
-                                clean_topic, payload.encode("utf-8"), retain=retain)
-            return True
-        except (OSError, ValueError):
-            return False
+        return self._mqtt_link is not None and self._mqtt_link.publish(clean_topic, payload, retain=retain)
 
     def _http_call(
         self,
@@ -1409,6 +1548,8 @@ class AirQualityHub:
                 merged["max_runtime_min"] = max_rt
                 merged["exhaust_purge_min"] = purge_m
             self.devices[dev_id] = merged
+            self._last_dispatched_sig.pop(dev_id, None)  # its address may be new
+            self._command_retry.pop(dev_id, None)
             self._save_devices()
             return redact_secrets(merged)
 
@@ -1426,6 +1567,8 @@ class AirQualityHub:
                     )
             del self.devices[clean]
             self._last_dispatched_sig.pop(clean, None)
+            self._command_retry.pop(clean, None)
+            self._sent_at.pop(clean, None)
             self._sanitizer_state.pop(clean, None)
             self._save_devices()
             self._save_sanitizer_state_locked()
@@ -1619,8 +1762,18 @@ class AirQualityHub:
                         )
 
     def _enqueue_async_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any], sig: str) -> None:
+        item = (dict(dev), dict(cmd_payload), sig)
         with self._dispatch_cond:
-            self._dispatch_queue.append((dict(dev), dict(cmd_payload), sig))
+            # Only the newest command for a device matters. One that is off holds up the others for seconds, so switching
+            # a sanitizer off goes to the front, and nothing takes such a command out of the queue again.
+            urgent = dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False
+            for old in [q for q in self._dispatch_queue if q[0]["id"] == dev["id"]]:
+                if urgent or dev.get("type") != "air_sanitizer":
+                    self._dispatch_queue.remove(old)
+            if urgent:
+                self._dispatch_queue.appendleft(item)
+            else:
+                self._dispatch_queue.append(item)
             if self._dispatch_thread is None or not self._dispatch_thread.is_alive():
                 self._dispatch_thread = threading.Thread(
                     target=self._dispatch_worker_loop,
@@ -1763,9 +1916,15 @@ class AirQualityHub:
             self.dispatch_log.appendleft(entry)
             if dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False:
                 self._note_sanitizer_off_locked(dev_id, ok)
-            if not ok and self._last_dispatched_sig.get(dev_id) == sig:
-                # Allow retry on next cycle if this dispatch failed transiently
+            if ok:
+                self._command_retry.pop(dev_id, None)
+                self._sent_at[dev_id] = self._clock()
+            elif self._last_dispatched_sig.get(dev_id) == sig:
+                # Try again, but not with every sensor reading: that kept the queue busy for a device that is off
                 self._last_dispatched_sig.pop(dev_id, None)
+                same, _due, wait = self._command_retry.get(dev_id, ("", 0.0, COMMAND_RETRY_SEC[0]))
+                wait = wait if same == sig else COMMAND_RETRY_SEC[0]
+                self._command_retry[dev_id] = (sig, self._clock() + wait, min(COMMAND_RETRY_SEC[1], wait * 2))
 
     def _note_sanitizer_off_locked(self, dev_id: str, ok: bool) -> None:
         """Remember an OFF that did not arrive. Once it does, the purge starts anew: the device ran until now."""
@@ -1781,17 +1940,22 @@ class AirQualityHub:
             st["purge_until"] = now + max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
         self._save_sanitizer_state_locked()
 
-    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any], *, force: bool = False) -> bool:
+    def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any], *, force: bool = False, repeat: bool = False) -> bool:
         """Dispatch command via device's configured transport with duplicate-command suppression."""
         if not force and not dev.get("enabled", True):
             return False
         dev_id = dev["id"]
         sig = json.dumps(cmd_payload, sort_keys=True)
-        if not force and self._last_dispatched_sig.get(dev_id) == sig:
+        due = repeat and self._clock() - self._sent_at.get(dev_id, float("inf")) >= FAN_REPEAT_SEC
+        if not force and not due and self._last_dispatched_sig.get(dev_id) == sig:
             self.suppressed_command_count += 1
+            return False
+        failed = self._command_retry.get(dev_id)
+        if not force and failed is not None and failed[0] == sig and self._clock() < failed[1]:
             return False
 
         self._last_dispatched_sig[dev_id] = sig
+        self._sent_at.pop(dev_id, None)  # until it has arrived
         if self._async_dispatch:
             self._enqueue_async_dispatch(dev, cmd_payload, sig)
         else:
@@ -1815,14 +1979,17 @@ class AirQualityHub:
         safe_to_enter: bool,
         advisory: str,
     ) -> None:
-        # Legacy MQTT fan command topic (with duplicate suppression)
-        if target_pct != self._last_fan_duty:
-            self._last_fan_duty = target_pct
-            self._mqtt_publish(
+        # Fan command topic. A command that did not reach the broker is sent again, and a running fan is told now and then.
+        now = self._clock()
+        if target_pct != self._last_fan_duty or (target_pct > 0 and now >= self._fan_topic_at):
+            changed = target_pct != self._last_fan_duty
+            arrived = self._mqtt_publish(
                 "printfarm/fan/cmd",
                 json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._wall_clock())}),
             )
-            if self.ha_mqtt_discovery:
+            self._last_fan_duty = target_pct if arrived or not self.mqtt_host else -1
+            self._fan_topic_at = now + FAN_REPEAT_SEC
+            if self.ha_mqtt_discovery and changed and arrived:
                 self._mqtt_publish("phonecluster/aq/fan/percentage", str(target_pct), retain=True)
                 self._mqtt_publish("phonecluster/aq/fan/state", "ON" if target_pct > 0 else "OFF", retain=True)
 
@@ -1848,7 +2015,7 @@ class AirQualityHub:
                     }
                 else:
                     cmd = {"target_pct": target_pct, "on": target_pct > 0}
-                self._dispatch_device_locked(dev, cmd)
+                self._dispatch_device_locked(dev, cmd, repeat=target_pct > 0)
 
             elif dtype == "air_purifier":
                 mode = purifier_mode_for_pct(target_pct)
@@ -2144,6 +2311,53 @@ class AirQualityHub:
             "pcb_thermal_delta_c": max(pcb_vals, key=lambda x: abs(x)) if pcb_vals else None,
         }
 
+    def _entry_answer_locked(
+        self, now: float, severity: float, hcho_ratio: float, dominant: str, ratios: dict[str, float], zones: dict[str, Any],
+        silent: list[dict[str, Any]], not_off: list[str],
+    ) -> dict[str, str]:
+        """May a person go in? "yes" needs a fresh measurement; without one nobody knows. Never "yes" where `safe_to_enter` is false."""
+
+        def answer(word: str, why: str) -> dict[str, str]:
+            return {"answer": word, "why": why}
+
+        def ago(seconds: float) -> str:
+            return f"{seconds / 3600.0:.0f} hours" if seconds >= 7200 else f"{max(1.0, seconds / 60.0):.0f} min"
+
+        if not_off:
+            return answer("no", f"{', '.join(not_off)} did not take the off command and may still run. Cut its power by hand.")
+        for dev_id, dev in self.devices.items():
+            st = self._sanitizer_state.get(dev_id)
+            if st is None or dev.get("type") != "air_sanitizer" or dev.get("sanitizer_type") not in OPEN_HAZARD_SANITIZER_TYPES:
+                continue
+            name = str(dev.get("name") or dev_id)
+            if st["active"]:
+                return answer("no", f"{name} is running.")
+            if st["state"] == "purging":
+                return answer("no", f"The room is being aired after {name}: {ago(max(0.0, st['purge_until'] - now))} left.")
+            if st["armed"]:
+                return answer("no", f"{name} is armed and can start at any moment.")
+        if severity >= 1.0 or hcho_ratio >= 1.0:
+            return answer("no", f"{dominant} is over the limit.")
+        for s in silent:
+            if s["severity"] >= 1.0 or s["hcho_ratio"] >= 1.0:
+                return answer("no", f"{s['dominant']} was over the limit when sensor {s['source']} fell silent {ago(s['age_sec'])} ago.")
+        if silent:
+            return answer("unknown", f"Sensor {silent[0]['source']} has been silent for {ago(silent[0]['age_sec'])}.")
+        rated = [k for k in ratios if k != "co2_ppm"]
+        if not rated:
+            if any(z["status"] == "warming_up" or z["warming_sensors"] for z in zones.values()):
+                return answer("unknown", "The sensor is still warming up.")
+            return answer("unknown", "Only CO2 is measured, and that says nothing about fumes." if ratios else "No air sensor has reported yet.")
+        _count, materials = self._prints_locked(now)
+        fumes = any(gives_off_fumes(m) for m in materials) or now < self._airing_until["high"]
+        gas_measured = any(k not in ("pm2_5", "pm10_0") for k in rated)
+        if fumes and not gas_measured:
+            return answer("unknown", "A material that gives off fumes is or was just printed, and only dust is measured here.")
+        if severity >= 0.6:
+            return answer("yes", f"Within the limits, but {dominant} is at {severity * 100:.0f}% of its limit.")
+        return answer("yes", "Fumes and dust are within the limits." if gas_measured and {"pm2_5", "pm10_0"} & set(rated)
+                      else "The measured gases are within the limits." if gas_measured else "Dust is within the limits. Fumes are not measured.")
+
     def _evaluate_locked(self, now_clock: float, *, dispatch: bool) -> dict[str, Any]:
         fused, zones_view, stale_sources = self._fuse_zones_locked(now_clock)
         derived = self._aggregate_zone_derived(zones_view, fused)
@@ -2251,6 +2465,10 @@ class AirQualityHub:
         else:
             advisory = "Air quality nominal — Exhaust fan idle (0%)."
 
+        entry = self._entry_answer_locked(now_clock, severity, hcho_ratio, dominant, ratios, zones_view, silent, not_off)
+        if entry["answer"] == "yes" and not safe_to_enter:  # two answers must never contradict each other
+            entry = {"answer": "no", "why": advisory}
+
         if dispatch:
             self._dispatch_all_actuators_locked(target_pct, severity, hcho_ratio, safe_to_enter, advisory)
 
@@ -2285,6 +2503,7 @@ class AirQualityHub:
                 "emergency_override": emergency_override,
             },
             "safe_to_enter": safe_to_enter,
+            "entry": entry,
             "purge_active": any_purge,
             "sanitizers": {k: dict(v) for k, v in self._sanitizer_state.items()},
             "devices": [redact_secrets(self.devices[k]) for k in sorted(self.devices.keys())],
@@ -2332,6 +2551,11 @@ class AirQualityHub:
             "manufacturer": "PhoneCluster",
             "model": "Smart Print-Lab Air Hub",
         }
+        common = {
+            "availability_topic": MQTT_AVAILABILITY_TOPIC,
+            "device": device_block,
+            "origin": {"name": "PhoneCluster air hub"},
+        }
         state_topic = "phonecluster/aq/state"
         configs: list[tuple[str, dict[str, Any]]] = []
 
@@ -2347,6 +2571,9 @@ class AirQualityHub:
             ("voc_index", "VOC Index", None, None, "measurement", "mdi:air-filter", "{{ value_json.fused_metrics.voc_index | default(none) }}"),
             ("co2_ppm", "CO2", "ppm", "carbon_dioxide", "measurement", "mdi:molecule-co2", "{{ value_json.fused_metrics.co2_ppm | default(none) }}"),
             ("eco2_ppm", "eCO2", "ppm", None, "measurement", "mdi:molecule-co2", "{{ value_json.fused_metrics.eco2_ppm | default(none) }}"),
+            ("co_ppm", "CO", "ppm", "carbon_monoxide", "measurement", "mdi:molecule-co", "{{ value_json.fused_metrics.co_ppm | default(none) }}"),
+            ("ozone_ppb", "Ozone", "ppb", None, "measurement", "mdi:molecule", "{{ value_json.fused_metrics.ozone_ppb | default(none) }}"),
+            ("enclosure_temp_c", "Enclosure Temperature", "°C", "temperature", "measurement", "mdi:thermometer", "{{ value_json.fused_metrics.enclosure_temp_c | default(none) }}"),
             ("temp_c", "Temperature", "°C", "temperature", "measurement", "mdi:thermometer", "{{ value_json.fused_metrics.temp_c | default(none) }}"),
             ("humidity_pct", "Humidity", "%", "humidity", "measurement", "mdi:water-percent", "{{ value_json.fused_metrics.humidity_pct | default(none) }}"),
             ("pressure_hpa", "Pressure", "hPa", "atmospheric_pressure", "measurement", "mdi:gauge", "{{ value_json.fused_metrics.pressure_hpa | default(none) }}"),
@@ -2364,7 +2591,8 @@ class AirQualityHub:
                 "state_topic": state_topic,
                 "value_template": tpl,
                 "icon": icon,
-                "device": device_block,
+                "default_entity_id": f"sensor.phonecluster_aq_{key}",
+                **common,
             }
             if unit is not None:
                 cfg["unit_of_measurement"] = unit
@@ -2379,7 +2607,8 @@ class AirQualityHub:
             ("ventilation_needed", "Ventilation Needed", "problem", "{{ 'ON' if value_json.ventilation_needed else 'OFF' }}"),
             ("filament_moisture_alert", "Filament Moisture Guard", "moisture", "{{ 'ON' if value_json.filament_moisture_alert else 'OFF' }}"),
             ("pcb_heat_soak_warning", "Sensor PCB Heat-Soak Warning", "heat", "{{ 'ON' if value_json.pcb_heat_soak_warning else 'OFF' }}"),
-            ("safe_to_enter", "Lab Safe To Enter", "safety", "{{ 'OFF' if value_json.safe_to_enter else 'ON' }}"),
+            ("safe_to_enter", "Lab Safe To Enter", "safety",
+             "{{ {'yes': 'OFF', 'no': 'ON'}.get(value_json.entry, 'None') }}"),  # None: Home Assistant shows "unknown"
         ]
         for key, label, dclass, tpl in binary_defs:
             configs.append(
@@ -2391,7 +2620,8 @@ class AirQualityHub:
                         "state_topic": state_topic,
                         "value_template": tpl,
                         "device_class": dclass,
-                        "device": device_block,
+                        "default_entity_id": f"binary_sensor.phonecluster_aq_{key}",
+                        **common,
                     },
                 )
             )
@@ -2417,7 +2647,8 @@ class AirQualityHub:
                 "max": vmax,
                 "step": step,
                 "entity_category": "config",
-                "device": device_block,
+                "default_entity_id": f"number.phonecluster_aq_thr_{key}",
+                **common,
             }
             if unit:
                 ncfg["unit_of_measurement"] = unit
@@ -2436,17 +2667,38 @@ class AirQualityHub:
                     "percentage_command_topic": "phonecluster/aq/cmd/fan/percentage",
                     "speed_range_min": 1,
                     "speed_range_max": 100,
-                    "device": device_block,
+                    "default_entity_id": "fan.phonecluster_aq_exhaust",
+                    **common,
+                },
+            )
+        )
+        # A fan set by hand in Home Assistant is held for a while; this ends the hold
+        configs.append(
+            (
+                "homeassistant/button/phonecluster_aq/fan_auto/config",
+                {
+                    "name": "Exhaust Fan Back To Automatic",
+                    "unique_id": "phonecluster_aq_fan_auto",
+                    "command_topic": "phonecluster/aq/cmd/fan/state",
+                    "payload_press": "AUTO",
+                    "icon": "mdi:fan-auto",
+                    "default_entity_id": "button.phonecluster_aq_fan_auto",
+                    **common,
                 },
             )
         )
         return configs
 
-    def publish_ha_discovery(self) -> int:
-        configs = self.build_ha_discovery_configs()
+    def publish_ha_discovery(self, snapshot: dict[str, Any] | None = None) -> int:
+        """Announce the entities that are not announced yet; a measurement only when a sensor delivers it."""
+        measured = snapshot or {"fused_metrics": {}, "derived": {}}
         published = 0
-        for topic, payload in configs:
+        for topic, payload in self.build_ha_discovery_configs():
+            source = re.search(r"value_json\.(fused_metrics|derived)\.(\w+)", str(payload.get("value_template")))
+            if topic in self._ha_known or (source and measured[source.group(1)].get(source.group(2)) is None):
+                continue
             if self._mqtt_publish(topic, json.dumps(payload), retain=True):
+                self._ha_known.add(topic)
                 published += 1
         return published
 
@@ -2459,90 +2711,64 @@ class AirQualityHub:
             "filament_moisture_alert": snapshot["filament_moisture_alert"],
             "pcb_heat_soak_warning": snapshot["pcb_heat_soak_warning"],
             "safe_to_enter": snapshot["safe_to_enter"],
-            "fused_metrics": snapshot["fused_metrics"],
-            "derived": snapshot["derived"],
+            "entry": snapshot["entry"]["answer"],
             "thresholds": snapshot["thresholds"],
         }
+        decision = json.dumps({k: v for k, v in compact.items() if k not in ("severity", "dominant_pollutant")})
+        compact["fused_metrics"] = snapshot["fused_metrics"]
+        compact["derived"] = snapshot["derived"]
+        seen = {k for part in ("fused_metrics", "derived") for k, v in snapshot[part].items() if v is not None}
         state = json.dumps(compact)
         with self._ha_state_lock:
-            # The topic is retained, so sending the same state again tells nobody anything new.
-            # `_last_ha_state` is "" after a failure: then every state waits, so that an absent broker
-            # does not hold up each sensor reading for the length of a connection timeout.
-            waiting = time.monotonic() < self._next_ha_state_at
-            if waiting and self._last_ha_state in ("", state):
-                return
+            # The topic is retained, so sending the same state again tells nobody anything new. Home Assistant keeps every
+            # change in its database, so new measurements wait for each other. `_last_ha_state` is "" after a failure.
+            now = time.monotonic()
+            if now < self._next_ha_state_at:
+                if self._last_ha_state in ("", state) or (decision == self._last_ha_decision and now < self._ha_quiet_until):
+                    return
+            if not seen <= self._ha_seen:
+                self.publish_ha_discovery(snapshot)
             sent = self._mqtt_publish("phonecluster/aq/state", state, retain=True)
+            self._ha_seen = seen | self._ha_seen if sent else set()
             self._last_ha_state = state if sent else ""
-            self._next_ha_state_at = time.monotonic() + (HA_STATE_REPEAT_SEC if sent else HA_STATE_RETRY_SEC)
+            self._last_ha_decision = decision
+            self._ha_quiet_until = now + HA_STATE_MIN_SEC
+            self._next_ha_state_at = now + (HA_STATE_REPEAT_SEC if sent else HA_STATE_RETRY_SEC)
 
     # ------------------------------------------------------------------
     # MQTT Listener & Prometheus / Report Exports
     # ------------------------------------------------------------------
 
     def start_mqtt_listener(self) -> None:
-        if not self.mqtt_host or not shutil.which("mosquitto_sub"):
+        """Keep one connection to the broker: sensor readings and commands come in, states and fan commands go out."""
+        if not self.mqtt_host or self._mqtt_link is not None:
             return
 
-        def _loop() -> None:
-            while not self._stop.is_set():
-                proc: subprocess.Popen[str] | None = None
-                login_dir = ""
-                try:
-                    login_dir = tempfile.mkdtemp(prefix="airq-mqtt-")
-                    proc = subprocess.Popen(
-                        [
-                            "mosquitto_sub",
-                            "-h",
-                            self.mqtt_host,
-                            "-p",
-                            str(self.mqtt_port),
-                            "-v",
-                            "-t",
-                            "printfarm/air/#",
-                            "-t",
-                            "phonecluster/air/#",
-                            "-t",
-                            "phonecluster/aq/cmd/#",
-                        ],
-                        env=self._mqtt_login_env(login_dir),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                    self._mqtt_proc = proc
-                    assert proc.stdout is not None
-                    for line in proc.stdout:
-                        if self._stop.is_set():
-                            break
-                        parts = line.strip().split(" ", 1)
-                        if len(parts) != 2:
-                            continue
-                        topic, raw_msg = parts[0], parts[1].strip()
-                        self.handle_mqtt_message(topic, raw_msg)
-                except Exception as exc:  # one odd message must not end the listener for good
-                    print(f"WARN: MQTT listener starts again: {type(exc).__name__}", flush=True)
-                finally:
-                    if proc is not None:
-                        if proc.stdout is not None:
-                            try:
-                                proc.stdout.close()
-                            except OSError:
-                                pass
-                        try:
-                            proc.terminate()
-                        except OSError:
-                            pass
-                        try:
-                            proc.wait(timeout=3.0)
-                        except (OSError, subprocess.SubprocessError):
-                            pass
-                    if login_dir:
-                        shutil.rmtree(login_dir, ignore_errors=True)
-                self._stop.wait(5.0)
+        def _message(topic: str, text: str, retained: bool) -> None:
+            # The broker hands out a retained message at every new connection. Nobody knows how old that is: an "empty" room
+            # or a reading from last week would count as fresh.
+            if not retained:
+                self.handle_mqtt_message(topic, text)
 
-        threading.Thread(target=_loop, name="airq-mqtt", daemon=True).start()
+        self._mqtt_link = MqttLink(
+            self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+            topics=("printfarm/air/#", "phonecluster/air/#", "phonecluster/aq/cmd/#"),
+            will_topic=MQTT_AVAILABILITY_TOPIC, on_message=_message, on_connect=self._mqtt_connected,
+        )
+        self._mqtt_link.start()
+
+    def _mqtt_connected(self) -> None:
+        self._mqtt_publish(MQTT_AVAILABILITY_TOPIC, "online", retain=True)
+        with self._lock:
+            self._last_fan_duty = -1  # a broker that restarted lost it
+        with self._ha_state_lock:
+            self._ha_known.clear()
+            self._ha_seen.clear()
+            self._last_ha_state = ""
+            self._next_ha_state_at = 0.0
+            if self.ha_mqtt_discovery:
+                self.publish_ha_discovery()
+        self.tick()
 
     def handle_mqtt_message(self, topic: str, raw_msg: str) -> None:
         """Process inbound MQTT sensor telemetry or Home Assistant command topics."""

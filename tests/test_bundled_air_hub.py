@@ -31,6 +31,7 @@ class FakeBroker:
 
     def __init__(self) -> None:
         self.messages: list[tuple[int, str, bytes]] = []
+        self.logins: list[bytes] = []
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -55,13 +56,18 @@ class FakeBroker:
                 return
             with conn, conn.makefile("rb") as stream:
                 conn.settimeout(5)
-                self._packet(stream)
+                self.logins.append(self._packet(stream)[1])
                 conn.sendall(b"\x20\x02\x00\x00")
-                kind, body = self._packet(stream)
-                if kind & 0xF0 == 0x30:
-                    size = int.from_bytes(body[:2], "big")
-                    self.messages.append((kind, body[2:2 + size].decode(), body[2 + size:]))
-                self._packet(stream)
+                while True:
+                    try:
+                        kind, body = self._packet(stream)
+                    except OSError:
+                        break
+                    if kind & 0xF0 == 0x30:
+                        size = int.from_bytes(body[:2], "big")
+                        self.messages.append((kind, body[2:2 + size].decode(), body[2 + size:]))
+                    if kind in (0, 0xE0):
+                        break
 
     def close(self) -> None:
         if self.sock.fileno() < 0:
@@ -143,16 +149,24 @@ class TestAirHub(unittest.TestCase):
     def test_home_assistant_state_is_retained_and_not_repeated(self) -> None:
         broker = FakeBroker()
         self.addCleanup(broker.close)
-        with mock.patch.object(self.mod.subprocess, "run", side_effect=AssertionError("started a program")):
-            hub = self._hub(mqtt_host="127.0.0.1", mqtt_port=broker.port, ha_mqtt_discovery=True)
+        hub = self._hub(mqtt_host="127.0.0.1", mqtt_port=broker.port, ha_mqtt_discovery=True)
+        hub.start_mqtt_listener()
+        for _ in range(500):  # it says once what it knows, as soon as the broker answers
+            if any(topic == "phonecluster/aq/state" for _kind, topic, _body in broker.messages):
+                break
+            threading.Event().wait(0.02)
+        with mock.patch.object(self.mod.time, "monotonic", return_value=self.mod.time.monotonic() + 1000) as clock:
             hub.ingest({"pm2_5": 4, "ts": self.now})
             hub.tick()
             hub.tick()
-            hub.ingest({"pm2_5": 5, "ts": self.now})
+            hub.ingest({"pm2_5": 5, "ts": self.now})  # a mere measurement waits a little
+            clock.return_value += self.mod.HA_STATE_MIN_SEC
+            hub.ingest({"pm2_5": 6, "ts": self.now})
+        hub.close()
         broker.close()
-        states = [(kind, json.loads(body)["fused_metrics"]["pm2_5"])
+        states = [(kind, json.loads(body)["fused_metrics"].get("pm2_5"))
                   for kind, topic, body in broker.messages if topic == "phonecluster/aq/state"]
-        self.assertEqual(states, [(0x31, 4.0), (0x31, 5.0)])
+        self.assertEqual(states, [(0x31, None), (0x31, 4.0), (0x31, 6.0)])
 
     def test_an_absent_broker_is_not_tried_for_every_reading(self) -> None:
         hub = self._hub(mqtt_host="127.0.0.1", mqtt_port=9)
@@ -330,27 +344,19 @@ class TestMqttPassword(unittest.TestCase):
                 self.assertEqual(len(broker.messages), 1)
                 self.assertFalse(self.seen.exists())
 
-    def test_the_listener_gets_the_login_from_a_private_file(self) -> None:
+    def test_the_air_hub_listens_without_a_program(self) -> None:
         mod = _load("air_quality_hub")
-        got = threading.Event()
-        hub = mod.AirQualityHub(self.folder / "air.db", mqtt_host="127.0.0.1", mqtt_username="me", mqtt_password=self.PASSWORD)
+        broker = FakeBroker()
+        self.addCleanup(broker.close)
+        hub = mod.AirQualityHub(self.folder / "air.db", mqtt_host="127.0.0.1", mqtt_port=broker.port, mqtt_username="me", mqtt_password=self.PASSWORD)
         self.addCleanup(hub.close)
-        with mock.patch.object(hub, "handle_mqtt_message", side_effect=lambda *_args: got.set()), mock.patch.object(
-            tempfile, "tempdir", str(self.folder)
-        ):
-            hub.start_mqtt_listener()
-            self.assertTrue(got.wait(10))
-        arguments, listing, *login = self.seen.read_text().splitlines()
-        self.assertNotIn("pass", arguments)
-        self.assertIn("printfarm/air/#", arguments)
-        self.assertTrue(listing.startswith("-rw-------"), listing)
-        self.assertEqual(login, ["-u me", f"-P {self.PASSWORD}"])
-        hub.close()
+        hub.start_mqtt_listener()
         for _ in range(500):
-            if not list(self.folder.glob("airq-mqtt-*")):
+            if broker.messages:
                 break
             threading.Event().wait(0.02)
-        self.assertEqual(list(self.folder.glob("airq-mqtt-*")), [])
+        self.assertTrue(broker.logins[0].endswith(b"\x00\x02me\x00" + bytes([len(self.PASSWORD)]) + self.PASSWORD.encode()))
+        self.assertFalse(self.seen.exists())
 
 
 if __name__ == "__main__":

@@ -5,8 +5,11 @@ from __future__ import annotations
 import importlib.util
 import json
 import random
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -198,6 +201,324 @@ class TestFanControl(_HubCase):
         self.now += 2 * 86400
         hub.status()
         self.assertEqual((hub._auto, dict(hub._airing_until), dict(hub._zones), len(self.sent)), before)
+
+
+def _wait_for(what: Any, seconds: float = 10.0) -> bool:
+    end = time.monotonic() + seconds
+    while not what():
+        if time.monotonic() > end:
+            return False
+        threading.Event().wait(0.01)
+    return True
+
+
+class LiveBroker:
+    """An MQTT broker on 127.0.0.1 for one client at a time: keeps what it gets, and can speak and hang up."""
+
+    def __init__(self) -> None:
+        self.logins: list[bytes] = []
+        self.topics: list[bytes] = []
+        self.messages: list[tuple[int, str, str]] = []
+        self.pings = 0
+        self.conn: Any = None
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn, conn.makefile("rb") as stream:
+                try:
+                    self._client(conn, stream)
+                except (OSError, IndexError):
+                    pass
+                self.conn = None
+
+    def _client(self, conn: Any, stream: Any) -> None:
+        while True:
+            kind, size, shift = stream.read(1)[0], 0, 0
+            while True:
+                digit = stream.read(1)[0]
+                size |= (digit & 127) << shift
+                shift += 7
+                if not digit & 128:
+                    break
+            body = stream.read(size)
+            if kind == 0x10:
+                self.logins.append(body)
+                conn.sendall(b"\x20\x02\x00\x00")
+            elif kind == 0x82:
+                self.topics.append(body)
+                conn.sendall(b"\x90\x05\x00\x01\x00\x00\x00")
+                self.conn = conn
+            elif kind == 0xC0:
+                self.pings += 1
+                conn.sendall(b"\xd0\x00")
+            elif kind & 0xF0 == 0x30:
+                end = 2 + int.from_bytes(body[:2], "big")
+                self.messages.append((kind, body[2:end].decode(), body[end:].decode()))
+            elif kind == 0xE0:
+                return
+
+    def say(self, topic: str, text: str, *, retained: bool = False, cut: int = 0) -> None:
+        packet = AIR._mqtt_packet(0x31 if retained else 0x30, AIR._mqtt_text(topic) + text.encode())
+        self.conn.sendall(packet[:cut] if cut else packet)
+        if cut:
+            threading.Event().wait(0.05)
+            self.conn.sendall(packet[cut:])
+
+    def got(self, topic: str) -> list[str]:
+        return [text for _kind, name, text in self.messages if name == topic]
+
+    def hang_up(self) -> None:
+        self.conn.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        if self.sock.fileno() >= 0:
+            self.sock.shutdown(socket.SHUT_RDWR)
+            self.sock.close()
+            self.thread.join(5)
+
+
+class TestMqtt(_HubCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.broker = LiveBroker()
+        self.addCleanup(self.broker.close)
+        quick = mock.patch.object(AIR, "MQTT_RETRY_SEC", (0.01, 0.05))
+        quick.start()
+        self.addCleanup(quick.stop)
+
+    def _live(self, **kwargs: Any) -> Any:
+        hub = self._hub(mqtt_publish_fn=None, mqtt_port=self.broker.port, ha_mqtt_discovery=True, http_dispatch_fn=lambda *_a: (200, ""), **kwargs)
+        hub.start_mqtt_listener()
+        self.assertTrue(_wait_for(lambda: self.broker.got("phonecluster/aq/state")))
+        return hub
+
+    def test_readings_and_commands_arrive_without_mosquitto_sub(self) -> None:
+        hub = self._live()
+        for topic in (b"printfarm/air/#", b"phonecluster/air/#", b"phonecluster/aq/cmd/#"):
+            self.assertIn(topic, self.broker.topics[0])
+        self.broker.say("printfarm/air/lab", json.dumps({"tvoc_ppb": 600, "note": "x" * 300}), cut=20)
+        self.assertTrue(_wait_for(lambda: hub.status()["target_pct"] == 100))
+        self.assertIn("lab", hub.status()["zones"])
+        self.assertTrue(_wait_for(lambda: self.broker.got("printfarm/fan/cmd")[-1:] and json.loads(self.broker.got("printfarm/fan/cmd")[-1])["fan_duty_pct"] == 100))
+
+    def test_retained_messages_are_of_unknown_age_and_do_not_count(self) -> None:
+        hub = self._live()
+        self.broker.say("phonecluster/aq/cmd/occupancy", "empty", retained=True)
+        self.broker.say("printfarm/air/lab", '{"tvoc_ppb": 5}', retained=True)
+        self.broker.say("printfarm/air/other", '{"tvoc_ppb": 6}')
+        self.assertTrue(_wait_for(lambda: hub.status()["zones"]))
+        self.assertEqual((hub.status()["occupancy"], list(hub.status()["zones"])), ("unknown", ["other"]))
+
+    def test_after_a_lost_connection_everything_is_told_again(self) -> None:
+        hub = self._live()
+        self._print(hub, "ABS")
+        self.assertTrue(_wait_for(lambda: self.broker.got("phonecluster/aq/fan/percentage")[-1:] == ["40"]))
+        with mock.patch("builtins.print") as said:
+            self.broker.messages.clear()
+            self.broker.hang_up()
+            self.assertTrue(_wait_for(lambda: self.broker.got("phonecluster/aq/state") and self.broker.got("printfarm/fan/cmd")))
+        self.assertEqual(self.broker.got("phonecluster/aq/availability"), ["online"])
+        self.assertEqual(json.loads(self.broker.got("printfarm/fan/cmd")[0])["fan_duty_pct"], 40)
+        self.assertEqual(said.call_count, 1)
+        self.assertEqual(len(self.broker.logins), 2)
+
+    def test_home_assistant_learns_that_the_hub_is_gone(self) -> None:
+        hub = self._live()
+        self.assertIn(AIR._mqtt_text("phonecluster/aq/availability") + AIR._mqtt_text("offline"), self.broker.logins[0])
+        hub.close()
+        self.assertTrue(_wait_for(lambda: self.broker.got("phonecluster/aq/availability") == ["online", "offline"]))
+
+    def test_an_idle_connection_is_kept_alive_and_a_dead_one_is_noticed(self) -> None:
+        with mock.patch.object(AIR, "MQTT_PING_SEC", 0.05):
+            self._live()
+            self.assertTrue(_wait_for(lambda: self.broker.pings >= 3))
+            self.assertEqual(len(self.broker.logins), 1)
+        dead = socket.create_server(("127.0.0.1", 0))  # takes the connection and never answers
+        self.addCleanup(dead.close)
+        link = AIR.MqttLink("127.0.0.1", dead.getsockname()[1], "", "", topics=(), will_topic="t", on_message=print, on_connect=print)
+        seconds = (float(i) for i in range(10**9))
+        with mock.patch.object(link, "_receive", return_value=False), mock.patch.object(AIR.time, "monotonic", side_effect=lambda: next(seconds)):
+            with self.assertRaisesRegex(OSError, "does not answer"):
+                link._session()
+            with self.assertRaisesRegex(OSError, "fell silent"):
+                link._listen(dead, bytearray())
+
+    def test_only_measured_values_are_announced(self) -> None:
+        hub = self._live()
+        announced = lambda: {t.split("/")[3] for _k, t, _b in self.broker.messages if t.startswith("homeassistant/")}  # noqa: E731
+        self.assertIn("safe_to_enter", announced())
+        self.assertNotIn("pm2_5", announced())
+        self.broker.say("printfarm/air/lab", '{"pm2_5": 5}')
+        self.assertTrue(_wait_for(lambda: "pm2_5" in announced()))
+        self.assertNotIn("hcho_ppb", announced())
+        hub.ingest({"pm2_5": 900})
+        self.assertTrue(_wait_for(lambda: '"pm2_5"' in "".join(self.broker.got("phonecluster/aq/state"))))
+        order = [t if t != "phonecluster/aq/state" else f"{t} {'pm2_5' in json.loads(b)['fused_metrics']}" for _k, t, b in self.broker.messages]
+        self.assertLess(order.index("homeassistant/sensor/phonecluster_aq/pm2_5/config"), order.index("phonecluster/aq/state True"))
+
+    def test_measurements_wait_and_decisions_do_not(self) -> None:
+        hub = self._live()
+        states = lambda: self.broker.got("phonecluster/aq/state")  # noqa: E731
+        for i in range(50):
+            hub.ingest({"tvoc_ppb": 50 + i % 7})
+        hub.ingest({"tvoc_ppb": 600})
+        self.assertTrue(_wait_for(lambda: json.loads(states()[-1])["target_pct"] == 100))
+        self.assertLessEqual(len(states()), 4)
+        self.assertEqual(json.loads(states()[-1])["entry"], "no")
+
+
+class TestHomeAssistantDiscovery(_HubCase):
+    def test_every_entity_has_what_home_assistant_needs(self) -> None:
+        configs = dict(self._hub().build_ha_discovery_configs())
+        self.assertEqual(len({c["unique_id"] for c in configs.values()}), len(configs))
+        for topic, cfg in configs.items():
+            with self.subTest(topic=topic):
+                platform = topic.split("/")[1]
+                self.assertEqual(cfg["availability_topic"], "phonecluster/aq/availability")
+                self.assertEqual(cfg["default_entity_id"].split(".")[0], platform)
+                self.assertTrue(cfg["origin"]["name"])
+        button = configs["homeassistant/button/phonecluster_aq/fan_auto/config"]
+        hub = self._hub()
+        hub.set_manual_override(70)
+        hub.handle_mqtt_message(button["command_topic"], button["payload_press"])
+        self.assertFalse(hub.status()["override"]["active"])
+
+    def test_the_example_dashboard_uses_entities_that_exist(self) -> None:
+        import re
+
+        text = (APPS_DIR.parent.parent / "examples/homeassistant/printlab_lovelace_dashboard.yaml").read_text(encoding="utf-8")
+        used = set(re.findall(r"\b(?:sensor|binary_sensor|fan|number)\.phonecluster_aq\w+", text))
+        self.assertTrue(used)
+        self.assertLessEqual(used, {c["default_entity_id"] for _t, c in self._hub().build_ha_discovery_configs()})
+
+
+class TestCommandsToDevices(_HubCase):
+    FAN = {"id": "fan", "type": "pwm_fan", "transport": "http_rest", "url": "http://127.0.0.1:9/fan"}
+
+    def test_a_fan_that_does_not_answer_is_not_called_with_every_reading(self) -> None:
+        calls: list[int] = []
+        works = False
+
+        def http(_m: str, _u: str, _h: Any, body: bytes) -> tuple[int, str]:
+            calls.append(json.loads(body)["target_pct"])
+            return (200, "") if works else (503, "")
+
+        hub = self._hub(http_dispatch_fn=http)
+        hub.register_device(self.FAN)
+        for _ in range(600):  # ten minutes, a reading every second
+            self.now += 1
+            hub.ingest({"tvoc_ppb": 230})
+        self.assertLessEqual(len(calls), 9)  # it was 600
+        calls.clear()
+        hub.ingest({"tvoc_ppb": 600})
+        self.assertEqual(calls, [100])  # a new command does not wait
+        works = True
+        self._later(hub, 3 * MINUTE, tvoc_ppb=600)
+        self.assertEqual(calls[-1], 100)
+        self.assertFalse(hub._command_retry)
+
+    def test_a_running_fan_is_told_again_because_it_may_have_lost_its_power(self) -> None:
+        calls: list[Any] = []
+        hub = self._hub(http_dispatch_fn=lambda _m, u, _h, body: calls.append((u.rsplit("/", 1)[-1], json.loads(body))) or (200, ""))
+        hub.register_device(self.FAN)
+        hub.register_device({"id": "purifier", "type": "air_purifier", "transport": "http_rest", "url": "http://127.0.0.1:9/purifier"})
+        self._print(hub, "ABS")
+        self._later(hub, 31 * MINUTE)
+        self.assertEqual(sum(name == "fan" for name, _ in calls), 7)
+        self.assertEqual(sum(name == "purifier" for name, _ in calls), 1)
+        self.assertEqual(sum(t == "printfarm/fan/cmd" for t, _ in self.sent), 7)
+
+    def test_only_the_newest_command_waits_and_a_sanitizer_goes_off_first(self) -> None:
+        busy, first = threading.Event(), threading.Event()
+        calls: list[tuple[str, Any]] = []
+
+        def http(_m: str, url: str, _h: Any, body: bytes) -> tuple[int, str]:
+            first.set()
+            busy.wait(10)
+            calls.append((url.rsplit("/", 1)[-1], json.loads(body)))
+            return 200, ""
+
+        hub = self._hub(http_dispatch_fn=http, async_dispatch=True)
+        self.addCleanup(busy.set)
+        for name in ("a", "b", "c"):
+            hub.register_device({**self.FAN, "id": name, "url": f"http://127.0.0.1:9/{name}"})
+        hub.register_device({"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest",
+                             "url": "http://127.0.0.1:9/ozone"})
+        hub.ingest({"tvoc_ppb": 130})
+        self.assertTrue(first.wait(10))
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        hub.ingest({"tvoc_ppb": 230})
+        hub.ingest({"tvoc_ppb": 600})
+        hub.set_occupancy("occupied")
+        busy.set()
+        self.assertTrue(_wait_for(lambda: len(calls) >= 5))
+        self.assertEqual([name for name, _ in calls[:2]], ["a", "ozone"])
+        self.assertFalse(calls[1][1]["on"])  # and the start that waited behind it is gone
+        self.assertEqual([c["target_pct"] for name, c in calls if name == "b"], [100])
+        self.assertEqual(sum(name == "ozone" for name, _ in calls), 1)
+
+
+class TestMayAPersonGoIn(_HubCase):
+    def _answer(self, hub: Any) -> str:
+        return hub.status()["entry"]["answer"]
+
+    def test_nobody_knows_without_a_fresh_measurement(self) -> None:
+        hub = self._hub()
+        self.assertEqual(self._answer(hub), "unknown")
+        hub.ingest({"co2_ppm": 500})
+        self.assertEqual(self._answer(hub), "unknown")
+        hub.ingest({"tvoc_ppb": 50, "warming_up": True})
+        self.assertEqual(self._answer(hub), "unknown")
+        hub.ingest({"tvoc_ppb": 50})
+        self.assertEqual(self._answer(hub), "yes")
+        self.now += 6 * MINUTE
+        self.assertEqual(self._answer(hub), "unknown")
+        self.assertIn("silent for 6 min", hub.status()["entry"]["why"])
+
+    def test_dust_alone_says_nothing_about_an_abs_print(self) -> None:
+        hub = self._hub()
+        hub.ingest({"pm2_5": 5})
+        self.assertEqual(self._answer(hub), "yes")
+        self._print(hub, "ABS")
+        self.assertEqual(self._answer(hub), "unknown")
+        self._print(hub)
+        self.assertEqual(self._answer(hub), "unknown")
+        self._later(hub, 61 * MINUTE, pm2_5=5)
+        self.assertEqual(self._answer(hub), "yes")
+
+    def test_never_yes_where_the_interlock_says_no(self) -> None:
+        reached = True
+        hub = self._hub(http_dispatch_fn=lambda *_a: (200, "") if reached else (503, ""))
+        hub.register_device({"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest",
+                             "url": "http://127.0.0.1:9/ozone", "max_runtime_min": 15, "exhaust_purge_min": 20})
+        fresh = {"tvoc_ppb": 50}
+        hub.ingest(fresh)
+        self.assertEqual(self._answer(hub), "yes")
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        self.assertEqual(self._answer(hub), "no")
+        hub.control_sanitizer("ozone", "start")
+        self.assertIn("running", hub.status()["entry"]["why"])
+        reached = False
+        self._later(hub, 16 * MINUTE, **fresh)
+        self.assertIn("by hand", hub.status()["entry"]["why"])
+        reached = True
+        self._later(hub, MINUTE, **fresh)
+        self.assertIn("aired", hub.status()["entry"]["why"])
+        for _ in range(80):
+            snap = self._later(hub, 15, **fresh)
+            self.assertFalse(snap["entry"]["answer"] == "yes" and not snap["safe_to_enter"])
+        self.assertEqual(self._answer(hub), "yes")
 
 
 if __name__ == "__main__":
