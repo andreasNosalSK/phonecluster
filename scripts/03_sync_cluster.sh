@@ -343,12 +343,21 @@ else:
 PY
 }
 
+# With a third argument, also writes the names of the files there that are missing or different in the destination.
 ARCHIVE_SAFE_CHECK='import os, pathlib, sys, tarfile
 archive, dest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
+changed = []
+def differs(tf, m):
+    try:
+        with open(dest / m.name, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            return st.st_size != m.size or bool((st.st_mode ^ m.mode) & 0o100) or fh.read() != tf.extractfile(m).read()
+    except OSError:
+        return True
 if dest.is_symlink():
     raise SystemExit("Sync destination cannot be a symlink.")
 with tarfile.open(archive, "r") as tf:
-    for m in tf.getmembers():
+    for m in tf:
         if m.issym() or m.islnk() or not (m.isfile() or m.isdir()):
             raise SystemExit(f"Unsafe tar member type rejected: {m.name}")
         p = pathlib.PurePosixPath(m.name)
@@ -361,7 +370,12 @@ with tarfile.open(archive, "r") as tf:
         for part in p.parts:
             cur = cur / part
             if cur.is_symlink():
-                raise SystemExit(f"Refusing to extract through symlink: {cur}")'
+                raise SystemExit(f"Refusing to extract through symlink: {cur}")
+        if len(sys.argv) > 3 and m.isfile() and differs(tf, m):
+            changed.append(m.name + "\n")
+if len(sys.argv) > 3:
+    with open(sys.argv[3], "w") as fh:
+        fh.writelines(changed)'
 
 # Moves unpacked files over the installed ones. This needs no more disk space and replaces each file whole.
 ARCHIVE_MOVE='import os, sys
@@ -447,24 +461,27 @@ sync_remote_node() {
 mkdir -p \"\$RDIR/config\" \"\$RDIR/logs\"
 ARCHIVE=\$(mktemp \"\$RDIR/.phonecluster-sync.XXXXXX\")
 STAGE=\$(mktemp -d \"\$RDIR/.phonecluster-sync.XXXXXX\")
-trap 'rm -rf -- \"\$ARCHIVE\" \"\$STAGE\"' 0
+trap 'rm -rf -- \"\$ARCHIVE\" \"\$ARCHIVE.new\" \"\$STAGE\"' 0
 cat > \"\$ARCHIVE\"
 CHECKSUM=\$(python3 -c '${ARCHIVE_HASH_CODE}' \"\$ARCHIVE\")
 if [ \"\$CHECKSUM\" != '${ARCHIVE_SHA}' ]; then
     echo 'Sync archive checksum mismatch. Code was not extracted.' >&2
     exit 1
 fi
-python3 -c '${ARCHIVE_SAFE_CHECK}' \"\$ARCHIVE\" \"\$RDIR\"
-TAR_EXTRA=''
-if tar --help 2>&1 | grep -q -- '--warning'; then
-    TAR_EXTRA='--warning=no-timestamp'
+python3 -c '${ARCHIVE_SAFE_CHECK}' \"\$ARCHIVE\" \"\$RDIR\" \"\$ARCHIVE.new\"
+# Most syncs change a few files or only the config: what is the same already is not written to the phone's storage again.
+if [ -s \"\$ARCHIVE.new\" ]; then
+    TAR_EXTRA=''
+    if tar --help 2>&1 | grep -q -- '--warning'; then
+        TAR_EXTRA='--warning=no-timestamp'
+    fi
+    if [ -n \"\$TAR_EXTRA\" ]; then
+        tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$STAGE\" -T \"\$ARCHIVE.new\"
+    else
+        tar -xf \"\$ARCHIVE\" -C \"\$STAGE\" -T \"\$ARCHIVE.new\"
+    fi
+    python3 -c '${ARCHIVE_MOVE}' \"\$STAGE\" \"\$RDIR\"
 fi
-if [ -n \"\$TAR_EXTRA\" ]; then
-    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$STAGE\"
-else
-    tar -xf \"\$ARCHIVE\" -C \"\$STAGE\"
-fi
-python3 -c '${ARCHIVE_MOVE}' \"\$STAGE\" \"\$RDIR\"
 cd \"\$RDIR\"
 python3 -m phonecluster.config_transfer config/cluster.json"
   REMOTE_REVISION="$(
