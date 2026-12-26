@@ -3393,7 +3393,7 @@ class PrusaLinkDriver(BaseDriver):
                 jfile = job_obj.get("file") if isinstance(job_obj.get("file"), dict) else {}
                 filename = str(jfile.get("display_name") or jfile.get("name") or "")[:180]
                 self._job_names[pid] = ((base, _safe_int(job_obj.get("id"))), filename)
-        elif not has_job and state not in {"complete", "idle"}:
+        elif not has_job and raw_st not in {"FINISHED", "STOPPED"}:  # these are still about the last job
             filename = ""
         nozzle = _safe_float(pr.get("temp_nozzle"))
         nozzle_t = _safe_float(pr.get("target_nozzle"))

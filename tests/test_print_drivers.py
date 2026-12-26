@@ -647,7 +647,8 @@ class TestStates(DriverTest):
         done = self.check(lambda f: setattr(f, "state", "FINISHED"), ("complete", "finished"))
         self.assertEqual((done["filename"], done["progress_pct"]), ("part.bgcode", 100.0))
         for word, state in (("STOPPED", "idle"), ("BUSY", "idle"), ("READY", "idle"), ("ERROR", "failed")):
-            self.check(lambda f: setattr(f, "state", word), (state, word.lower()))
+            telemetry = self.check(lambda f: setattr(f, "state", word), (state, word.lower()))
+            self.assertEqual(telemetry["filename"], "part.bgcode" if word == "STOPPED" else "")
 
     def test_duet(self) -> None:
         self.start(FakeDuet)
