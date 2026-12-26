@@ -71,6 +71,7 @@ _SHORTAGE_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.EN
 GROUP_STOP_SEC = 10.0  # what an app's own processes get to save their data, as with `docker stop`
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
+REMOVED_APP_LOG_KEEP_SEC = 30 * 86400.0  # somebody may still want to know why the app did not work
 MAX_LOG_TAIL_LINES = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
 MAX_LOG_APPS_PER_REQUEST = 128
@@ -834,6 +835,9 @@ def bootstrap_script_requires(
 # ---------------------------------------------------------------------------
 # Rolling Log File (max 5 MB x 3 rotated backups) + Bounded Tail Reader
 # ---------------------------------------------------------------------------
+
+_APP_LOG_RE = re.compile(r"(?P<app>.+)\.log(\.[1-9])?")
+
 
 class RollingLogFile:
     """Thread-safe size-capped rotating log writer (`max_bytes=5MB`, `backups=3`)."""
@@ -2116,9 +2120,11 @@ class ServiceSupervisor:
                 except (OSError, ValueError) as exc:
                     return 507, {"error": f"Could not prepare destination directory: {exc}"}
 
+            replaced: ManagedService | None = None
             with self._lock:
                 self._services[name] = svc
                 if upgrade and existing is not None:
+                    replaced = self._previous.get(name)
                     self._previous[name] = existing
                 else:
                     self._previous.pop(name, None)
@@ -2144,6 +2150,9 @@ class ServiceSupervisor:
                 rec["kept_env"] = kept_env  # names only
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
+            if replaced is not None:
+                with contextlib.suppress(RuntimeError):  # the phone is short of processes
+                    threading.Thread(target=self._drop_image, args=(replaced.image,), name="old-image", daemon=True).start()
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
 
     @staticmethod
@@ -2396,6 +2405,7 @@ class ServiceSupervisor:
             except OSError:
                 pass
             if purge_data:
+                self._drop_app_logs(lambda app, _age: app == clean_name)
                 try:
                     if service_home.exists():
                         shutil.rmtree(service_home)
@@ -2419,6 +2429,27 @@ class ServiceSupervisor:
                     self._mark_service_mutated_locked(clean_name)
                     return 507, {"error": f"Could not clear the registration for {clean_name}. Check storage and retry: {exc}"}
             return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
+
+    def _drop_app_logs(self, unwanted: Callable[[str, float], bool]) -> int:
+        """Delete the logs (up to 20 MB per app) for which `unwanted(app, seconds since the last line)` holds."""
+        freed = 0
+        try:
+            if self.logs_dir.is_symlink():
+                return 0
+            for path in list(self.logs_dir.iterdir()):
+                m = _APP_LOG_RE.fullmatch(path.name)
+                st = path.lstat()
+                if m and stat.S_ISREG(st.st_mode) and unwanted(m["app"], time.time() - st.st_mtime):
+                    path.unlink(missing_ok=True)
+                    freed += st.st_size
+        except OSError:  # no log yet, or one that is being rotated right now
+            pass
+        return freed
+
+    def drop_logs_of_removed_apps(self) -> int:
+        with self._lock:
+            here = {*self._services, "apt-hook"}  # the second one belongs to scripts/install_apt_hook.sh
+        return self._drop_app_logs(lambda app, age: app not in here and age > REMOVED_APP_LOG_KEEP_SEC)
 
     def hydrate_service_secrets(
         self,
@@ -2856,6 +2887,30 @@ class ServiceSupervisor:
             pull.error = str(exc)
             pull.done.set()
         return pull
+
+    def _drop_image(self, image: str) -> None:
+        """Delete the image from before the last version, which nothing can go back to any more.
+
+        Otherwise each upgrade would cost the phone hundreds of megabytes for good. Without `--force` the engine
+        refuses while any container uses the image, also one that is not from PhoneCluster.
+        """
+        with self._lock:
+            wanted = {s.image for s in (*self._services.values(), *self._previous.values())}
+            if not image or image in wanted or image in self._pulls or image in self._prefetch_queue:
+                return
+        eng = self._container_engine()
+        if eng is None:
+            return
+        try:
+            res = self._cmd_runner(eng.argv(["image", "rm", image]), stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, errors="replace", timeout=300.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.info("Could not delete the old image %s: %s", image, exc)
+            return
+        if res.returncode == 0:
+            LOG.info("Deleted the image %s. Two newer versions of its app are on this phone", image)
+        else:
+            LOG.info("The old image %s stays: %s", image, (res.stderr or "").strip()[-200:])
 
     def _fetch_image(self, image: str) -> str:
         """Have `image` on this phone before a deploy goes on. Returns what went wrong ('' = it is here)."""
