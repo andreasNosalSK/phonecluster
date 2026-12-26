@@ -133,7 +133,9 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
 fi
 
 PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
-RW_PATHS="${REPO_ROOT} ${STATE_DIR} ${BACKUP_DIR} ${CFG_DIR}"
+# systemd refuses to start a service when a folder in this list is missing, except one marked with "-". The backup
+# folder does not exist before the first backup, and its drive may be unplugged.
+RW_PATHS="${REPO_ROOT} ${STATE_DIR} -${BACKUP_DIR} ${CFG_DIR}"
 
 if [[ "${MODE}" == "system" ]]; then
   SERVICE_CONTENT="[Unit]
@@ -205,6 +207,10 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "${MODE}" == "system" ]]; then
+  # As the user: the folder is theirs, and root must not follow links in it.
+  runuser -u "${USER_ACCOUNT}" -- mkdir -p -m 700 "${STATE_DIR}"
+fi
 mkdir -p "${UNIT_DIR}"
 printf '%s' "${SERVICE_CONTENT}" > "${UNIT_DIR}/${SERVICE_NAME}"
 printf '%s' "${TIMER_CONTENT}" > "${UNIT_DIR}/${TIMER_NAME}"

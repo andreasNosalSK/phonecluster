@@ -1947,23 +1947,16 @@ def apply_usbguard_policy(
         return {"applied": False, "dry_run": True, "test_seconds": int(test_seconds), **policy}
     dst = rules_path or Path(policy["rules_path"])
     prev_backup = dst.read_text(encoding="utf-8", errors="ignore") if dst.is_file() else None
-    _atomic_write_text(dst, str(policy["rules_conf"]), mode=0o600)
-
     runner = cmd_runner or subprocess.run
-    if cmd_runner is not None or shutil.which("systemctl"):
-        r = runner(["systemctl", "restart", "usbguard"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
-        if r.returncode != 0:
-            if prev_backup is not None:
-                _atomic_write_text(dst, prev_backup, mode=0o600)
-            return {"applied": False, "error": (r.stderr or r.stdout or "Failed restarting usbguard").strip()[:300]}
+    backup_file = dst.parent / ".rules.conf.phonecluster-rollback"
 
+    # First the way back, then the new rules: they may cut off the keyboard of the person who tries them.
     rollback_scheduled = False
     if int(test_seconds) > 0:
         secs = max(10, min(600, int(test_seconds)))
-        backup_file = dst.parent / ".rules.conf.phonecluster-rollback"
-        _atomic_write_text(backup_file, prev_backup if prev_backup is not None else "allow\n", mode=0o600)
-        # Schedule non-blocking dead-man's rollback via systemd-run if available (positional args, no quoting risk)
-        if cmd_runner is None and shutil.which("systemd-run"):
+        # Dead-man's rollback via systemd-run (positional args, no quoting risk). It fails while an earlier test still
+        # waits for its answer; the backup of that one must stay as it is.
+        try:
             r_rb = runner(
                 [
                     "systemd-run",
@@ -1983,6 +1976,20 @@ def apply_usbguard_policy(
                 timeout=10.0,
             )
             rollback_scheduled = r_rb.returncode == 0
+            detail = (r_rb.stderr or r_rb.stdout or f"rc={r_rb.returncode}").strip()[:200]
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = str(exc)[:200]
+        if not rollback_scheduled:
+            return {"applied": False, "error": f"Nothing was changed: the automatic rollback could not be prepared ({detail})."}
+        _atomic_write_text(backup_file, prev_backup if prev_backup is not None else "allow\n", mode=0o600)
+
+    _atomic_write_text(dst, str(policy["rules_conf"]), mode=0o600)
+    if cmd_runner is not None or shutil.which("systemctl"):
+        r = runner(["systemctl", "restart", "usbguard"], shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15.0)
+        if r.returncode != 0:
+            if prev_backup is not None:
+                _atomic_write_text(dst, prev_backup, mode=0o600)
+            return {"applied": False, "error": (r.stderr or r.stdout or "Failed restarting usbguard").strip()[:300]}
 
     return {
         "applied": True,

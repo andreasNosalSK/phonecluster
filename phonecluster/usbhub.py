@@ -1319,6 +1319,7 @@ def probe_adb_device_profile(
             [cmd, "-s", clean_serial, "shell", probe_sh],
             capture_output=True,
             text=True,
+            errors="replace",  # what a phone answers need not be valid text
             timeout=timeout_sec,
         )
     except (subprocess.SubprocessError, OSError):
@@ -1333,14 +1334,14 @@ def probe_adb_device_profile(
         v = v.strip()
         if k == "OS" and v:
             base["os_env"] = v[:32]
-        elif k == "SSH_PORT" and v.isascii() and v.isdigit() and 1 <= int(v) <= 65535:
+        elif k == "SSH_PORT" and re.fullmatch(r"[0-9]{1,5}", v) and 1 <= int(v) <= 65535:
             base["remote_ssh_port"] = int(v)
         elif k == "SSH_USER" and v:
             try:
                 base["ssh_user"] = validate_ssh_user(v)
             except ValueError:
                 pass
-        elif k == "BAT_PCT" and v.isascii() and v.isdigit():
+        elif k == "BAT_PCT" and re.fullmatch(r"[0-9]{1,3}", v):
             pct = int(v)
             if 0 <= pct <= 100:
                 base["battery_pct"] = pct

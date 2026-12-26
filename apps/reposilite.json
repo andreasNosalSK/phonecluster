@@ -69,7 +69,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "exec java -Xmx192m -jar /app/reposilite.jar --working-directory=/app/data --token \"phonecluster:$REPO_TOKEN\""
+        "umask 077; printf '\"--token=phonecluster:%s\"\\n' \"$REPO_TOKEN\" > /tmp/login; umask 022; exec java -Xmx192m -jar /app/reposilite.jar --working-directory=/app/data @/tmp/login"
       ]
     }
   }

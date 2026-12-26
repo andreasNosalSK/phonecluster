@@ -98,7 +98,7 @@ host = "" if closing else argv[argv.index("--") + 1]
 batch = "BatchMode=yes" in argv
 with open(root / "calls", "a") as fh:
     fcntl.flock(fh, fcntl.LOCK_EX)
-    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "limit": "ConnectTimeout=10" in argv, "command": argv[-1]}) + chr(10))
+    fh.write(json.dumps({"host": host, "path": str(path), "batch": batch, "limit": "ConnectTimeout=10" in argv and "ServerAliveInterval=15" in argv, "command": argv[-1]}) + chr(10))
 if closing:
     path.unlink()
     sys.exit(0)
@@ -110,6 +110,18 @@ if not path.exists():
 sys.stdin.buffer.read()
 if does == "full":
     sys.exit("No space left on " + host)
+if does.startswith("floods ") and does[7:] in argv[-1]:  # stops by itself, so that the test ends either way
+    sent = 0
+    try:
+        while sent < 40_000_000:
+            sent += os.write(1, b"a" * 65536)
+    except OSError:
+        pass
+    (root / "sent").write_text(str(sent))
+    sys.exit(1)
+if does == "controls the terminal":
+    for fd in (1, 2) if argv[-1].startswith("bash -s") else ():
+        os.write(fd, b"before\\x1b]52;c;ZXZpbA==\\x07 after\\xc2\\x9b2J" + bytes([10]))
 if does == "hang":
     while path.exists():
         time.sleep(0.02)
@@ -136,6 +148,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
 
     def _start(self, count: int, phones: dict[str, str]) -> subprocess.Popen:
         self.hosts = [f"192.0.2.{20 + i}" for i in range(count)]
+        self.cfg.unlink(missing_ok=True)
         save_config(create_default_config(master_host="192.0.2.10", worker_hosts=self.hosts), self.cfg)
         env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(self.root / "t"),
                "PC_TEST_ROOT": str(self.root), "PC_TEST_PHONES": json.dumps(phones)}
@@ -189,6 +202,39 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertEqual(lines, self._report(1)[:1] + self._report(2) + self._report(3)[:1] + self._report(4))
         self.assertEqual({c["host"] for c in self._calls()} - {""}, set(self.hosts[:4]))
 
+    def test_a_phone_that_never_stops_sending_cannot_fill_the_master(self) -> None:
+        for command in ("config_transfer", "workertls ensure", "bash -s"):
+            for count in (1, 2):  # alone, and side by side with another phone
+                if (count, command) == (1, "bash -s"):
+                    continue  # goes to the terminal, nothing is kept
+                with self.subTest(command, phones=count):
+                    self._sync(count, {"192.0.2.20": "floods " + command})
+                    self.assertLess(int((self.root / "sent").read_text()), 20_000_000)
+
+    def test_a_phone_cannot_control_the_terminal(self) -> None:
+        for count in (1, 2):
+            with self.subTest(phones=count):
+                proc = self._start(count, {"192.0.2.20": "controls the terminal"})
+                out, err = proc.communicate(timeout=60)
+                for text in (out, err):
+                    self.assertIn("before", text)
+                    self.assertIn("after", text)
+                    self.assertNotIn("\x1b", text)
+                    self.assertNotIn("\x9b", text)
+
+    def test_progress_is_shown_while_the_sync_still_runs(self) -> None:
+        proc = self._start(1, {"192.0.2.20": "hang"})
+        try:
+            self.assertIn("Syncing 'node1'", proc.stdout.readline())  # the phone hangs until its socket goes
+            self.assertIsNone(proc.poll())
+        finally:
+            end = time.monotonic() + 30
+            while not (socks := list((self.root / "t").glob("pcs.*/[0-9]"))) and time.monotonic() < end:
+                time.sleep(0.02)
+            for sock in socks:
+                sock.unlink()
+            proc.communicate(timeout=60)
+
     def test_an_interrupted_sync_closes_every_connection(self) -> None:
         proc = self._start(3, dict.fromkeys(("192.0.2.20", "192.0.2.21", "192.0.2.22"), "hang"))
         end = time.monotonic() + 30
@@ -199,6 +245,73 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
         self.assertEqual(list((self.root / "t").iterdir()), [])
+
+
+# Runs the commands for real, in the phone's own HOME; "tar" there is the shim below.
+LOCAL_SSH = """
+import os, subprocess, sys
+root = os.environ["PC_TEST_ROOT"]
+if "-O" in sys.argv:
+    sys.exit(0)
+if sys.argv[-1].startswith("bash -s"):  # starts the worker: not needed here
+    sys.stdin.buffer.read()
+    sys.exit(0)
+env = {**os.environ, "HOME": root + "/phone", "PATH": root + "/phone-bin:" + os.environ["PATH"]}
+sys.exit(subprocess.run(["bash", "-c", sys.argv[-1]], env=env, cwd=root + "/phone").returncode)
+"""
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("tar") and shutil.which("gzip"), "needs bash, tar and gzip")
+class TestPhoneWithAFullDisk(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("bin", "phone-bin", "t", "phone/phonecluster/phonecluster"):
+            (self.root / name).mkdir(parents=True)
+        self._program("bin/ssh", LOCAL_SSH)
+        self.code = self.root / "phone" / "phonecluster"
+        (self.code / "phonecluster" / "worker.py").write_text("# the version that runs now\n", encoding="utf-8")
+        (self.code / "phonecluster" / "mine.txt").write_text("keep", encoding="utf-8")
+
+    def _program(self, name: str, source: str) -> None:
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        path.chmod(0o700)
+
+    def _sync(self) -> subprocess.CompletedProcess:
+        cfg = self.root / "cluster.json"
+        save_config(create_default_config(master_host="192.0.2.10", worker_hosts=["192.0.2.11"]), cfg)
+        env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+               "TMPDIR": str(self.root / "t"), "PC_TEST_ROOT": str(self.root)}
+        return subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
+                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_the_running_version_stays_whole_when_the_new_one_does_not_fit(self) -> None:
+        real_tar = shutil.which("tar")
+        self._program("phone-bin/tar", f"""
+import pathlib, subprocess, sys
+if "-C" not in sys.argv:
+    sys.exit(subprocess.run([{real_tar!r}, *sys.argv[1:]]).returncode)
+subprocess.run([{real_tar!r}, *sys.argv[1:]], check=True)
+(pathlib.Path(sys.argv[sys.argv.index("-C") + 1]) / "phonecluster" / "worker.py").write_text("")
+sys.exit("tar: phonecluster/worker.py: Cannot write: No space left on device")
+""")
+        res = self._sync()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("No space left on device", res.stderr)
+        self.assertEqual((self.code / "phonecluster" / "worker.py").read_text(encoding="utf-8"),
+                         "# the version that runs now\n")
+        self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [], "the phone's disk is still full")
+
+    def test_new_code_arrives_and_other_files_stay(self) -> None:
+        res = self._sync()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for name in ("phonecluster/worker.py", "phonecluster_cli.py", "scripts/02_termux_node_setup.sh"):
+            self.assertEqual((self.code / name).read_bytes(), (REPO / name).read_bytes(), name)
+            self.assertEqual((self.code / name).stat().st_mode & 0o111, (REPO / name).stat().st_mode & 0o111, name)
+        self.assertEqual((self.code / "phonecluster" / "mine.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [])
 
 
 class TestCopy(unittest.TestCase):

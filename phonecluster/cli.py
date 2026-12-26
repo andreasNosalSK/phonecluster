@@ -214,6 +214,43 @@ def _controller(cfg: Any, saved_state_only: bool) -> Any:
     return MasterController(cfg)
 
 
+# Colours (first group) stay. Everything else that a terminal would obey instead of show goes: whole sequences,
+# such as the ones that set the clipboard or the window title, single control characters, and text direction changes.
+_TERMINAL_CONTROL = (
+    "(\x1b\\[[0-9;]*m)"
+    "|(?:\x1b[\\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\\\|\x9c)?"
+    "|(?:\x1b\\[|\x9b)[0-?]*[ -/]*[@-~]?"
+    "|\x1b[ -/]*[0-~]?"
+    "|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+class _TerminalText:
+    """A terminal for text only: phones answer with names, errors and logs, and must not control the terminal."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._control = re.compile(_TERMINAL_CONTROL)
+
+    def write(self, text: str) -> int:
+        self._stream.write(self._control.sub(lambda m: m.group(1) or "", text))
+        return len(text)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _protect_terminal() -> None:
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is not None and stream.isatty():
+            setattr(sys, name, _TerminalText(stream))
+
+
 def _configure_logging(verbose: bool, is_daemon: bool = False) -> None:
     import logging  # not at the top: help and --version end before this
 
@@ -512,7 +549,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     try:
         while True:
             if sys.stdout.isatty():
-                print("\033[2J\033[H", end="")
+                getattr(sys.stdout, "_stream", sys.stdout).write("\033[2J\033[H")
             print(f"Live Cluster Monitor (every {watch_sec:g}s · Ctrl+C to exit) — {time.strftime('%H:%M:%S')}\n")
             _render_status_once(ctrl, args.json)
             time.sleep(max(0.5, watch_sec))
@@ -4603,7 +4640,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
 
     if action == "move":
         ingress_mgr = IngressManager(ctrl)
+        given = _parse_kv_env_list(args.env)
         try:
+            rec = ctrl.apps.load_apps_state(config_path=cfg_path).get(args.name) or {}
+            lost = [] if args.finish or args.cancel else [n for n in rec.get("private_env") or [] if n not in given]
+            if lost:
+                print(f"Note: only {rec.get('node_id')} knows the values you gave for {', '.join(lost)}. The new copy runs without them "
+                      f"until you give them again with --env.", file=sys.stderr)
             res = ctrl.apps.move_app(
                 args.name,
                 from_node=str(getattr(args, "from_node", "") or "") or None,
@@ -4614,7 +4657,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 prepare=args.prepare,
                 finish=args.finish,
                 cancel=args.cancel,
-                env_overrides=_parse_kv_env_list(args.env),
+                env_overrides=given,
                 config_path=cfg_path,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
@@ -7620,6 +7663,7 @@ def _cmd_cron(args: argparse.Namespace) -> int:
 
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
+    from .tls_ca import resolve_ca_dir
 
     action = getattr(args, "master_action", None) or "standby"
     if action == "promote":
@@ -7629,7 +7673,8 @@ def _cmd_master(args: argparse.Namespace) -> int:
             Path(args.bundle),
             Path(args.target_config_dir),
             key_bytes=key_bytes,
-            ca_dir=(Path(args.ca_dir) if getattr(args, "ca_dir", "") else None),
+            ca_dir=resolve_ca_dir(getattr(args, "ca_dir", "") or None),
+            state_dir=Path.home() / ".phonecluster",  # where `pc secrets` looks for the vault
             switch_to_wifi=switch_wifi,
             standby_ip=str(getattr(args, "standby_ip", "") or ""),
         )
@@ -7652,7 +7697,8 @@ def _cmd_master(args: argparse.Namespace) -> int:
     if sb_action == "sync":
         kp = Path(getattr(args, "key_file", "") or sb_cfg.keyfile_path)
         key_bytes = load_standby_key(kp)
-        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes)
+        res = sync_to_standby(_controller(cfg, saved_state_only=False), sb_cfg, config_dir=cfg_path.parent, key_bytes=key_bytes,
+                              ca_dir=resolve_ca_dir(None), state_dir=Path.home() / ".phonecluster")
         print(json.dumps(res, indent=2) if getattr(args, "json", False) else f"Standby sync: {'OK' if res.get('ok') else res.get('error', 'FAILED')}")
         return 0 if res.get("ok") else 1
     st = standby_status(sb_cfg)
@@ -9526,6 +9572,9 @@ def main(argv: list[str] | None = None) -> int:
         gc.freeze()  # what is loaded by now stays until the end: no need to search it again and again
         gc.enable()
     subcmd = getattr(args, "subcommand", None)
+    # Only for the program itself. The menu and the live view draw the whole screen and clean what phones send.
+    if argv is None and subcmd not in {None, "menu", "top", "btop"}:
+        _protect_terminal()
     _configure_logging(args.verbose, is_daemon=subcmd in {"worker", "dashboard", "gateway", "ingress"})
     if not subcmd:
         if sys.stdin.isatty():

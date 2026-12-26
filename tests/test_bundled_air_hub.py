@@ -177,6 +177,181 @@ class TestAirHub(unittest.TestCase):
         srv.stop()
         self.assertFalse(thread.is_alive())
 
+    def test_a_broken_sensor_ends_neither_the_watchdog_nor_the_mqtt_listener(self) -> None:
+        hub = self._hub(logging_enabled=False)
+        hub.ingest({"zone": "lab", "pm2_5": 900, "temp_c": 21, "humidity_pct": 40})
+        for value in (-273.15, -243.04, -243.6, -127.0, 1e308):
+            with self.subTest(value=value):
+                hub.handle_mqtt_message("printfarm/air/lab", json.dumps({"temp_c": value, "humidity_pct": 40}))
+                snap = hub.tick()
+                self.assertEqual((snap["target_pct"], snap["fused_metrics"]["temp_c"]), (100, 21.0))
+        json.dumps(hub.ingest({"pm2_5": 1e308, "pressure_hpa": 1e308}), allow_nan=False)
+        hub.handle_mqtt_message("phonecluster/aq/cmd/fan/percentage", "inf")
+        hub.handle_mqtt_message("printfarm/air/lab", "[" * 100_000)
+
+    def test_the_watchdog_goes_on_after_an_error(self) -> None:
+        hub = self._hub(logging_enabled=False)
+        second = threading.Event()
+
+        def tick() -> None:
+            if hub.tick.call_count > 1:
+                second.set()
+            raise ZeroDivisionError("float division by zero")
+
+        with mock.patch.object(hub, "tick", side_effect=tick), mock.patch("builtins.print"):
+            thread = threading.Thread(target=hub.watch, args=(0.001,), daemon=True)
+            thread.start()
+            self.assertTrue(second.wait(10))
+            hub._stop.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+
+    def _ozone_hub(self, answers: Any, **kwargs: Any) -> Any:
+        """A hub whose ozone generator records each command it gets; `answers()` says whether it is reachable."""
+        def http(_method: str, _url: str, _headers: Any, body: bytes) -> tuple[int, str]:
+            if not answers():
+                return 503, "unreachable"
+            self.commands.append(json.loads(body)["on"])
+            return 200, "{}"
+
+        self.commands: list[bool] = []
+        return self._hub(http_dispatch_fn=http, logging_enabled=False, **kwargs)
+
+    @staticmethod
+    def _start_ozone(hub: Any) -> None:
+        hub.register_device({
+            "id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest",
+            "url": "http://192.168.1.9/relay", "max_runtime_min": 15, "exhaust_purge_min": 20,
+        })
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+
+    def test_an_off_command_that_got_lost_is_sent_again_and_the_room_is_not_called_safe(self) -> None:
+        reachable = True
+        hub = self._ozone_hub(lambda: reachable)
+        self._start_ozone(hub)
+        reachable = False
+        for _ in range(8):  # two hours, far longer than the purge
+            self.now += 900
+            snap = hub.tick()
+        self.assertEqual(self.commands, [True])
+        self.assertEqual((snap["safe_to_enter"], snap["target_pct"]), (False, 100))
+        self.assertIn("DO NOT ENTER", snap["advisory"])
+
+        again = self._ozone_hub(lambda: reachable)  # a restart does not forget it either
+        self.assertFalse(again.tick()["safe_to_enter"])
+        reachable = True
+        self.now += 60
+        again.tick()
+        self.assertEqual(self.commands, [False])
+        self.now += 19 * 60
+        self.assertFalse(again.tick()["safe_to_enter"])  # the purge counts from the moment it was really off
+        self.now += 2 * 60
+        self.assertTrue(again.tick()["safe_to_enter"])
+        self.assertEqual(self.commands, [False])
+
+    def test_a_damaged_state_file_switches_the_sanitizer_off(self) -> None:
+        self._start_ozone(self._ozone_hub(lambda: True))
+        for damage in ("", "[]", '{"ozone": {"acti'):
+            with self.subTest(damage=damage), mock.patch("builtins.print"):
+                (self.db.parent / "sanitizer_state.json").write_text(damage, encoding="utf-8")
+                hub = self._ozone_hub(lambda: True)
+                self.assertEqual(self.commands, [False])
+                self.assertFalse(hub.status()["safe_to_enter"])
+
+    def test_a_sanitizer_does_not_start_when_its_state_cannot_be_saved(self) -> None:
+        hub = self._ozone_hub(lambda: True)
+        with mock.patch.object(self.mod, "_atomic_write_json", side_effect=OSError(28, "No space left on device")):
+            hub.devices["ozone"] = {"id": "ozone", "type": "air_sanitizer", "transport": "http_rest", "url": "http://192.168.1.9/relay"}
+            with self.assertRaisesRegex(PermissionError, "disk full"):
+                hub.control_sanitizer("ozone", "start")
+        self.assertEqual((self.commands, hub.status()["sanitizers"]["ozone"]["active"]), ([], False))
+
+    def test_a_corrected_system_clock_neither_ends_a_purge_nor_prolongs_a_run(self) -> None:
+        answers = {"http_dispatch_fn": lambda *_a: (200, "{}"), "logging_enabled": False}
+        with mock.patch.object(self.mod.time, "time", return_value=self.now) as clock:
+            hub = self.mod.AirQualityHub(self.db, **answers)
+            self.addCleanup(hub.close)
+            self._start_ozone(hub)
+            hub.close()
+            hub = self.mod.AirQualityHub(self.db, **answers)  # after a power cut: OFF, then a purge of 20 minutes
+            self.addCleanup(hub.close)
+            hub.ingest({"pm2_5": 4})
+            clock.return_value += 3 * 3600  # now the time arrives from the network
+            snap = hub.tick()
+            self.assertEqual((snap["safe_to_enter"], snap["purge_active"], snap["stale_sources"]), (False, True, []))
+            hub.close()
+            clock.return_value -= 30 * 86400
+            hub = self.mod.AirQualityHub(self.db, **answers)
+            self.addCleanup(hub.close)
+            left = hub._sanitizer_state["ozone"]["purge_until"] - hub._clock()
+            self.assertTrue(0 < left <= 20 * 60, left)
+            self.assertAlmostEqual(hub.ingest({"pm2_5": 4})["latest"]["ts"], clock.return_value, delta=1)
+
+
+class TestMqttPassword(unittest.TestCase):
+    """Every process of the phone's user can read the command lines of the others."""
+
+    PASSWORD = "pass word-" + "x" * 32
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.seen = self.folder / "seen"
+        for name in ("mosquitto_pub", "mosquitto_sub"):
+            program = self.folder / name
+            program.write_text(
+                "#!/bin/sh\n"
+                f'{{ echo "arguments $*"; ls -ld "$XDG_CONFIG_HOME/{name}"; cat "$XDG_CONFIG_HOME/{name}"; }} > "{self.seen}.new"\n'
+                f'mv "{self.seen}.new" "{self.seen}"\n'
+                "echo 'printfarm/air/lab {\"pm2_5\": 7}'\n"
+            )
+            program.chmod(0o755)
+        path = mock.patch.dict("os.environ", {"PATH": f"{self.folder}:/usr/bin:/bin"})
+        path.start()
+        self.addCleanup(path.stop)
+
+    def test_sending_starts_no_program(self) -> None:
+        login = {"mqtt_host": "127.0.0.1", "mqtt_username": "me", "mqtt_password": self.PASSWORD}
+        senders = {
+            "printfarm_hub": lambda m, at: m.PrintFarmHub(**at)._emit_alert("k", "m"),
+            "printfarm_fleet_ai": lambda m, at: m.PrintFarmFleetAI(**at)._emit_alert("k", "m"),
+            "tuya_local_bridge": lambda m, at: m.TuyaLocalBridge(self.folder, **at)._publish_mqtt("plug", {"on": True}),
+            "usb_pm_sds011_bridge": lambda m, at: m.Sds011Bridge(**at)._publish_mqtt("a/b", "{}"),
+        }
+        for name, send in senders.items():
+            with self.subTest(program=name):
+                broker = FakeBroker()
+                self.addCleanup(broker.close)
+                send(_load(name), {**login, "mqtt_port": broker.port})
+                broker.close()
+                self.assertEqual(len(broker.messages), 1)
+                self.assertFalse(self.seen.exists())
+
+    def test_the_listener_gets_the_login_from_a_private_file(self) -> None:
+        mod = _load("air_quality_hub")
+        got = threading.Event()
+        hub = mod.AirQualityHub(self.folder / "air.db", mqtt_host="127.0.0.1", mqtt_username="me", mqtt_password=self.PASSWORD)
+        self.addCleanup(hub.close)
+        with mock.patch.object(hub, "handle_mqtt_message", side_effect=lambda *_args: got.set()), mock.patch.object(
+            tempfile, "tempdir", str(self.folder)
+        ):
+            hub.start_mqtt_listener()
+            self.assertTrue(got.wait(10))
+        arguments, listing, *login = self.seen.read_text().splitlines()
+        self.assertNotIn("pass", arguments)
+        self.assertIn("printfarm/air/#", arguments)
+        self.assertTrue(listing.startswith("-rw-------"), listing)
+        self.assertEqual(login, ["-u me", f"-P {self.PASSWORD}"])
+        hub.close()
+        for _ in range(500):
+            if not list(self.folder.glob("airq-mqtt-*")):
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(list(self.folder.glob("airq-mqtt-*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

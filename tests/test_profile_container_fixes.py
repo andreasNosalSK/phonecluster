@@ -47,6 +47,53 @@ class TestCatalogRules(unittest.TestCase):
                             self.assertTrue(str(value).startswith("{{secret:") and str(value).endswith("}}"))
 
 
+    def test_apps_that_others_can_control_without_a_login_say_so(self) -> None:
+        for name in ("spoolman", "llama-server", "matter-server", "ros2-foxglove-edge", "ddns-updater"):
+            with self.subTest(app=name):
+                self.assertIn("no login", PROFILES[name]["hardware_notes"].lower())
+
+    def test_no_running_app_shows_its_password_in_the_process_list(self) -> None:
+        # Every program on the phone can read the arguments of all others. What comes after the last `exec` stays there
+        # for as long as the app runs.
+        exceptions = {
+            "owncast",  # has no other setting for them
+            "redis-cache", "valkey",  # both replace their arguments with "redis-server *:6379" as they start
+        }
+        for name, raw in PROFILES.items():
+            for kind, adapter in (raw.get("adapters") or {}).items():
+                env = {**(raw.get("env_defaults") or {}), **(adapter.get("env") or {})}
+                secrets = [key for key, value in env.items() if "{{secret:" in str(value)]
+                for field in ("command", "start_cmd"):
+                    value = adapter.get(field) or ""
+                    script = value if isinstance(value, str) else " ".join(value)
+                    with self.subTest(app=name, adapter=kind):
+                        shown = [key for key in secrets if re.search(r"\$\{?" + key + r"\b", script.rpartition("exec ")[2])]
+                        if name not in exceptions:
+                            self.assertEqual(shown, [])
+
+    def test_the_passwords_still_reach_the_apps(self) -> None:
+        show = 'for a in "$@"; do case "$a" in @/*) cat "${a#@}";; /*/login*) cat "$a";; esac; done\n'
+        secret = "s3cret-" + "x" * 20
+        with tempfile.TemporaryDirectory() as td:
+            for app, key, program, expected in (
+                ("marimo", "MARIMO_PW", "marimo", secret),
+                ("reposilite", "REPO_TOKEN", "java", f'"--token=phonecluster:{secret}"'),
+                ("copyparty", "COPYPARTY_ADMIN_PASSWORD", "/bin/ash", f"[accounts]\n  admin: {secret}"),
+            ):
+                with self.subTest(app=app):
+                    script = PROFILES[app]["adapters"]["tier3_docker"]["command"][1]
+                    stub = Path(td) / Path(program).name
+                    stub.write_text("#!/bin/sh\n" + show, encoding="utf-8")
+                    stub.chmod(0o755)
+                    script = script.replace("/tmp/login", f"{td}/login").replace("/bin/ash", str(stub)).replace("cd /work", "cd /")
+                    res = subprocess.run(["/bin/sh", "-c", script], env={"PATH": f"{td}:{os.environ['PATH']}", key: secret},
+                                         capture_output=True, text=True, timeout=30)
+                    self.assertEqual(res.stdout.strip(), expected, res.stderr)
+                    for file in Path(td).glob("login*"):
+                        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+                        file.unlink()
+
+
 class TestGeneratedLoginsAreUsed(unittest.TestCase):
     def _launch(self, app: str, env: dict[str, str], stubs: dict[str, str]) -> subprocess.CompletedProcess[str]:
         """Run an app's start command with stand-ins for its programs."""

@@ -765,7 +765,8 @@ class SftpTests(OffsiteFixture):
                 put, get = batch.split("get ", 1)
                 res = real(argv, **{**kw, "input": put})
                 stored = next(server.glob("backups/pc/pcbackup1.db.*"))
-                stored.write_bytes(stored.read_bytes()[:-1] + b"?")
+                good = stored.read_bytes()
+                stored.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))  # always another byte than before
                 return real(argv, **{**kw, "input": batch.splitlines()[0] + "\nget " + get}) if not res.returncode else res
             return real(argv, **kw)
 

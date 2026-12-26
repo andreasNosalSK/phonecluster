@@ -209,6 +209,13 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                "Remote access over Tailscale doesn't work until it is.", command="sudo tailscale up",
                                tab="network"))
 
+    for r in upgrades or []:
+        if r.get("interrupted"):
+            app = str(r["app"])
+            items.append(_item(f"upgrade:{app}", "bad", f"The upgrade of {app} was interrupted",
+                               "It may not be running. Finish the upgrade, or go back to the version before.",
+                               command=f"pc apps upgrade {shlex.quote(app)}", tab="apps"))
+
     outdated = sorted(str(r["app"]) for r in upgrades or [] if r.get("update_available"))
     if outdated:
         items.append(_item("app-updates", "info", f"{len(outdated)} app{' has an update' if len(outdated) == 1 else 's have updates'}",

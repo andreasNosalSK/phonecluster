@@ -65,7 +65,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "[ -f /app/config/glance.yml ] || cat > /app/config/glance.yml <<'YML'\npages:\n  - name: Home\n    columns:\n      - size: small\n        widgets:\n          - type: calendar\n          - type: clock\n            hour-format: 24h\n      - size: full\n        widgets:\n          - type: hacker-news\n          - type: bookmarks\n            groups:\n              - title: PhoneCluster\n                links:\n                  - title: Project page\n                    url: https://github.com/andreasNosalSK/phonecluster\nYML\nexec /app/glance --config /app/config/glance.yml"
+        "[ -s /app/config/glance.yml ] || cat > /app/config/glance.yml <<'YML'\npages:\n  - name: Home\n    columns:\n      - size: small\n        widgets:\n          - type: calendar\n          - type: clock\n            hour-format: 24h\n      - size: full\n        widgets:\n          - type: hacker-news\n          - type: bookmarks\n            groups:\n              - title: PhoneCluster\n                links:\n                  - title: Project page\n                    url: https://github.com/andreasNosalSK/phonecluster\nYML\nexec /app/glance --config /app/config/glance.yml"
       ]
     }
   }

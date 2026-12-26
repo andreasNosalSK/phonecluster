@@ -109,8 +109,14 @@ def export_cluster_stack(
 ) -> dict[str, Any]:
     """Export declarative, secret-free desired cluster state suitable for version control."""
     cfg_p = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    state_map = controller.apps.load_apps_state(config_path=cfg_p)
     warnings: list[str] = []
+    try:
+        state_map = controller.apps.load_apps_state(config_path=cfg_p, strict=True)
+    except (OSError, ValueError) as exc:
+        LOG.warning("export_cluster_stack: apps_state.json cannot be read: %s", exc)
+        warnings.append("The list of deployed apps (apps_state.json) cannot be read. This export has no settings of the apps, "
+                        "and leaves out apps on phones that are offline. Do not replace a good export with it.")
+        state_map = {}
     if live_svcs is None:
         try:
             live_svcs = controller.apps.list_deployed()
@@ -205,6 +211,9 @@ def validate_stack_document(raw: Any) -> dict[str, Any]:
     """Validate an imported `cluster-stack.json` document."""
     if not isinstance(raw, dict):
         raise ValueError("cluster-stack.json must be a JSON object")
+    version = raw.get("schema_version") or 1
+    if type(version) is not int:
+        raise ValueError("cluster-stack.json 'schema_version' must be a number")
     raw_apps = raw.get("apps")
     if raw_apps is None:
         raw_apps = []
@@ -264,7 +273,7 @@ def validate_stack_document(raw: Any) -> dict[str, Any]:
         )
 
     return {
-        "schema_version": int(raw.get("schema_version") or 1),
+        "schema_version": version,
         "cluster_name": str(raw.get("cluster_name") or ""),
         "apps": clean_apps,
         "ingress_routes": clean_routes,

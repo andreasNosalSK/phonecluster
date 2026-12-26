@@ -37,7 +37,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover - every supported Python build ships ssl
     ssl = None  # type: ignore[assignment]
 
 from .allowfrom import SourceAllowlist, validate_allow_from
-from .config import normalize_host, validate_app_name, validate_host
+from .config import is_loopback_or_unspecified_host, normalize_host, validate_app_name, validate_host
 from .forward_auth import (
     AUTH_PATH_PREFIX,
     MAX_LOGIN_FORM_BYTES,
@@ -62,7 +62,9 @@ from .tls_ca import (
     DEFAULT_VALID_DAYS,
     LocalCAError,
     LocalCANotInitializedError,
+    cert_validity,
     init_local_cluster_ca,
+    needs_renewal,
     resolve_ca_dir,
     validate_san,
 )
@@ -123,6 +125,10 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "upgrade",
     }
 )
+# Never dropped because a `Connection:` header names them: without them a body would look like the next request.
+_FRAMING_HEADERS: frozenset[str] = frozenset({"host", "content-length", "transfer-encoding"})
+# Not passed on after a chunked body, where they would get around the checks of the header block.
+_DROPPED_TRAILERS: frozenset[str] = _STRIPPED_PROXY_HEADERS | _HOP_BY_HOP_HEADERS | _FRAMING_HEADERS | {"cookie"}
 _ADGUARD_TLDS: tuple[str, ...] = ("home.arpa", "lan", "internal")
 
 
@@ -460,14 +466,18 @@ def mint_hostname_leaf_cert(
     exe = find_openssl(openssl_bin)
 
     with _ca_dir_lock(directory):
+        current: dict[str, Any] | None = None  # the certificate in use, when it is whole and from this CA
         if not force and cert_path.is_file() and key_path.is_file():
             try:
                 _tighten_key_permissions(key_path)
                 build_hostname_ssl_context(cert_path, key_path)
                 reusable = True
+                validity = cert_validity(cert_path, exe) if exe else None
                 if exe:
+                    # Checked for the time it was made: today's clock can be wrong after a power cut.
+                    at_time = ["-attime", str(int(validity[0]) + 1)] if validity else []
                     v_proc = subprocess.run(
-                        [exe, "verify", "-CAfile", str(ca_cert), str(cert_path)],
+                        [exe, "verify", *at_time, "-CAfile", str(ca_cert), str(cert_path)],
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
@@ -479,7 +489,7 @@ def mint_hostname_leaf_cert(
                     reusable = v_proc.returncode == 0 and sans == [("DNS", host)]
                 if reusable:
                     fp = fingerprint_pem(cert_path.read_text(encoding="ascii"))
-                    return {
+                    current = {
                         "hostname": host,
                         "cert_path": str(cert_path),
                         "key_path": str(key_path),
@@ -490,6 +500,8 @@ def mint_hostname_leaf_cert(
                         "created": False,
                         "reused": True,
                     }
+                    if not needs_renewal(validity):
+                        return current
             except (OSError, ValueError, UnicodeDecodeError, ssl.SSLError, LocalCAError):
                 pass
 
@@ -498,8 +510,9 @@ def mint_hostname_leaf_cert(
                 f"Cannot mint hostname certificate for {host}: openssl not found. {INSTALL_OPENSSL_HINT}"
             )
 
-        work = Path(tempfile.mkdtemp(prefix=".host-cert-", dir=str(hosts_dir)))
+        work: Path | None = None
         try:
+            work = Path(tempfile.mkdtemp(prefix=".host-cert-", dir=str(hosts_dir)))
             os.chmod(work, 0o700)
             req_cnf = work / "req.cnf"
             ext_cnf = work / "ext.cnf"
@@ -613,12 +626,16 @@ def mint_hostname_leaf_cert(
                 "created": True,
                 "reused": False,
             }
-        except LocalCAError:
-            raise
-        except (OSError, ValueError, ssl.SSLError, subprocess.SubprocessError) as exc:
+        except (LocalCAError, OSError, ValueError, ssl.SSLError, subprocess.SubprocessError) as exc:
+            if current is not None:  # for example a wrong clock or a full disk: a later start tries again
+                LOG.warning("The certificate of %s should be renewed, but: %s", host, exc)
+                return current
+            if isinstance(exc, LocalCAError):
+                raise
             raise LocalCAError(f"Failed minting hostname leaf certificate for {host}: {exc}") from exc
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            if work is not None:
+                shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +677,11 @@ class HostnameHTTPSRouter:
         return resolve_ca_dir(self._ca_dir)
 
     def register_route(self, route: HostnameRoute, *, force_cert: bool = False) -> dict[str, Any]:
-        """Validate `route`, mint its exact-hostname leaf cert, and insert it into the route table."""
+        """Validate `route`, mint its exact-hostname leaf cert, and insert it into the route table.
+
+        A name that is already served keeps its certificate when a new one cannot be made, so that the
+        route's other settings (login, `allow_from`, target) still take effect.
+        """
         if not isinstance(route, HostnameRoute):
             raise ValueError("route must be a HostnameRoute instance")
         if self._auto_init_ca:
@@ -668,14 +689,24 @@ class HostnameHTTPSRouter:
             if not ((ca_path / CA_CERT_FILENAME).is_file() and (ca_path / CA_KEY_FILENAME).is_file()):
                 init_local_cluster_ca(ca_dir=ca_path, openssl_bin=self._openssl_bin)
 
-        minted = mint_hostname_leaf_cert(
-            route.hostname,
-            ca_dir=self._ca_dir,
-            valid_days=self._valid_days,
-            force=force_cert,
-            openssl_bin=self._openssl_bin,
-        )
-        ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        try:
+            minted = mint_hostname_leaf_cert(
+                route.hostname,
+                ca_dir=self._ca_dir,
+                valid_days=self._valid_days,
+                force=force_cert,
+                openssl_bin=self._openssl_bin,
+            )
+            ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        except (LocalCAError, OSError, subprocess.SubprocessError) as exc:
+            with self._lock:
+                served = self._routes.get(route.hostname)
+            if served is None or force_cert:
+                raise
+            LOG.warning("%s keeps its current certificate: %s", route.hostname, exc)
+            ctx = served.ssl_context
+            minted = {"cert_path": served.cert_path, "key_path": served.key_path,
+                      "fingerprint_sha256": served.fingerprint_sha256, "created": False}
         allowlist = (
             SourceAllowlist(route.allow_from, field_name="hostname_route.allow_from")
             if route.allow_from
@@ -701,6 +732,24 @@ class HostnameHTTPSRouter:
             "cert_created": minted["created"],
             "warning": warning,
         }
+
+    def renew_certificate(self, hostname: str) -> bool:
+        """Replace the certificate of a served name when it ends soon. Returns whether there is a new one."""
+        before = self.lookup_entry(hostname)
+        exe = find_openssl(self._openssl_bin)
+        if before is None or not exe or not needs_renewal(cert_validity(before.cert_path, exe)):
+            return False
+        minted = mint_hostname_leaf_cert(hostname, ca_dir=self._ca_dir, valid_days=self._valid_days, openssl_bin=exe)
+        if minted["fingerprint_sha256"] == before.fingerprint_sha256:
+            return False
+        ctx = build_hostname_ssl_context(minted["cert_path"], minted["key_path"])
+        with self._lock:
+            entry = self._routes.get(hostname)
+            if entry is None:
+                return False  # removed meanwhile
+            self._routes[hostname] = replace(entry, ssl_context=ctx, cert_path=minted["cert_path"],
+                                             key_path=minted["key_path"], fingerprint_sha256=minted["fingerprint_sha256"])
+        return True
 
     def unregister_route(self, hostname: str) -> bool:
         """Remove a route from the in-memory router table (returns True if present)."""
@@ -878,8 +927,10 @@ class _BufferedSocketReader:
 
 
 def _read_http_head(
-    sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES, initial: bytes = b""
+    sock: socket.socket, *, max_bytes: int = MAX_HTTP_HEADER_BYTES, initial: bytes = b"", within_sec: float = 0.0
 ) -> tuple[bytes, bytes]:
+    """Read one header block. With `within_sec` all of it must arrive in that time, not only the next byte."""
+    deadline = time.monotonic() + within_sec
     buf = bytearray(initial)
     while True:
         idx = buf.find(b"\r\n\r\n")
@@ -888,6 +939,11 @@ def _read_http_head(
             return bytes(buf[:end]), bytes(buf[end:])
         if len(buf) >= max_bytes:
             raise _HttpProtocolError(431, "Request Header Fields Too Large")
+        if within_sec:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _HttpProtocolError(408, "Request Timeout", "The request headers took too long")
+            sock.settimeout(remaining)
         chunk = sock.recv(min(STREAM_CHUNK_BYTES, max_bytes - len(buf) + 1))
         if not chunk:
             if not buf:
@@ -1047,6 +1103,8 @@ def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket 
         if not raw_size or not _HEX_CHUNK_RE.fullmatch(raw_size):
             raise _HttpProtocolError(400, "Bad Request", "Malformed chunked size")
         chunk_len = int(raw_size, 16)
+        # Written anew, without chunk extensions: apps disagree about where a strange one ends.
+        size_line = b"%x\r\n" % chunk_len
         dst_sock.sendall(size_line)
         total += len(size_line)
         if chunk_len == 0:
@@ -1058,6 +1116,12 @@ def _stream_chunked_body(reader: _BufferedSocketReader, dst_sock: socket.socket 
                 trailer_total += len(tline)
                 if trailer_total > MAX_HTTP_HEADER_BYTES:
                     raise _HttpProtocolError(431, "Request Header Fields Too Large")
+                if tline != b"\r\n":
+                    name, colon, value = tline[:-2].decode("latin-1").partition(":")
+                    if not colon or not _HTTP_HEADER_NAME_RE.fullmatch(name) or BAD_HEADER_CHAR_RE.search(value):
+                        raise _HttpProtocolError(400, "Bad Request", "Malformed chunked trailer")
+                    if name.lower().replace("_", "-") in _DROPPED_TRAILERS:
+                        continue
                 dst_sock.sendall(tline)
                 total += len(tline)
                 if tline == b"\r\n":
@@ -1096,12 +1160,12 @@ def _build_forwarded_request_head(
     strip_auth_cookie: bool,
 ) -> bytes:
     """Strip client-spoofed proxy headers and emit authoritative forwarding headers."""
-    conn_extra_strip = _connection_tokens(headers)
+    conn_extra_strip = _connection_tokens(headers) - _FRAMING_HEADERS
 
     lines = [f"{method} {target} HTTP/1.1"]
     for name, val in headers:
         low = name.lower()
-        if low in _STRIPPED_PROXY_HEADERS:
+        if low.replace("_", "-") in _STRIPPED_PROXY_HEADERS:  # many apps read X_Real_IP as X-Real-IP
             continue
         if low in _HOP_BY_HOP_HEADERS:
             continue
@@ -1135,7 +1199,7 @@ def _build_forwarded_response_head(
     *,
     keep_alive_sec: float = 0.0,
 ) -> bytes:
-    conn_extra_strip = _connection_tokens(headers)
+    conn_extra_strip = _connection_tokens(headers) - _FRAMING_HEADERS
     if keep_alive_sec:
         version = "HTTP/1.1"  # an app that answers in HTTP/1.0 does not decide about the browser's connection
     status_line = f"{version} {status_code}" + (f" {reason}" if reason else "")
@@ -1446,11 +1510,15 @@ class HostnameHTTPSServer:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._sem = threading.BoundedSemaphore(self._max_connections)
+        # One device must not take every connection away from the others.
+        self._max_per_client = max(1, self._max_connections * 3 // 4)
+        self._per_client: dict[str, int] = {}
         self._sock: socket.socket | None = None
         self._ssl_ctx: Any = None
         self._accept_thread: threading.Thread | None = None
         # Sockets of open websocket relays and of browsers between two requests: stop() wakes them.
         self._waiting: set[socket.socket] = set()
+        self._websockets: dict[socket.socket, tuple[str, socket.socket]] = {}  # browser -> (hostname, app)
 
         self.bound_port = self.listen_port
         self.active_connections = 0
@@ -1470,6 +1538,13 @@ class HostnameHTTPSServer:
     def set_forward_auth(self, forward_auth: ForwardAuthManager) -> None:
         """Use another login manager from the next request on."""
         self._forward_auth = forward_auth
+
+    def close_websockets(self, hostname: str) -> None:
+        """End the open websockets of one name. Unlike requests, they are checked only when they start."""
+        with self._lock:
+            socks = [s for client, (name, app) in self._websockets.items() if name == hostname for s in (client, app)]
+        for s in socks:
+            _shutdown(s, socket.SHUT_RDWR)
 
     def register_route(self, route: HostnameRoute, *, force_cert: bool = False) -> dict[str, Any]:
         return self.router.register_route(route, force_cert=force_cert)
@@ -1530,26 +1605,39 @@ class HostnameHTTPSServer:
                     self.last_error = str(exc)[:180]
                 self._stop.wait(_ACCEPT_RETRY_SEC)
                 continue
-            if not self._sem.acquire(blocking=False):
+            client_ip = self._canonical_client_ip(addr)
+            with self._lock:
+                full = (self._per_client.get(client_ip, 0) >= self._max_per_client
+                        and not is_loopback_or_unspecified_host(client_ip))
+            if full or not self._sem.acquire(blocking=False):
                 with self._lock:
                     self.rejected_connections += 1
                 with contextlib.suppress(OSError):
                     client.close()
                 continue
             with self._lock:
+                self._per_client[client_ip] = self._per_client.get(client_ip, 0) + 1
                 self.active_connections += 1
                 self.total_connections += 1
             try:
-                t = threading.Thread(target=self._handle_conn, args=(client, addr), daemon=True)
+                t = threading.Thread(target=self._handle_conn, args=(client, addr, client_ip), daemon=True)
                 t.start()
             except RuntimeError as exc:
                 with self._lock:
                     self.active_connections = max(0, self.active_connections - 1)
                     self.rejected_connections += 1
                     self.last_error = str(exc)[:180]
+                    self._forget_client_locked(client_ip)
                 with contextlib.suppress(OSError):
                     client.close()
                 self._sem.release()
+
+    def _forget_client_locked(self, client_ip: str) -> None:
+        left = self._per_client.get(client_ip, 0) - 1
+        if left > 0:
+            self._per_client[client_ip] = left
+        else:
+            self._per_client.pop(client_ip, None)
 
     @staticmethod
     def _canonical_client_ip(addr: Any) -> str:
@@ -1572,7 +1660,7 @@ class HostnameHTTPSServer:
                 raw_up.close()
             raise
 
-    def _handle_conn(self, client: socket.socket, addr: Any) -> None:
+    def _handle_conn(self, client: socket.socket, addr: Any, client_ip: str) -> None:
         tls_sock: socket.socket | None = None
         negotiated_sni = ""
         try:
@@ -1604,6 +1692,7 @@ class HostnameHTTPSServer:
                 (tls_sock if tls_sock is not None else client).close()
             with self._lock:
                 self.active_connections = max(0, self.active_connections - 1)
+                self._forget_client_locked(client_ip)
             self._sem.release()
 
     def _wait_for_next_request(self, tls_sock: socket.socket) -> bytes:
@@ -1650,10 +1739,10 @@ class HostnameHTTPSServer:
                 _graceful_close(tls_sock)
                 return False
 
-            tls_sock.settimeout(self._idle_timeout)
             head_bytes, req_leftover = _read_http_head(
-                tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES, initial=received
+                tls_sock, max_bytes=MAX_HTTP_HEADER_BYTES, initial=received, within_sec=self._idle_timeout
             )
+            tls_sock.settimeout(self._idle_timeout)
             if not head_bytes:
                 return False
             method, target, version, headers = _parse_request_head(head_bytes)
@@ -1808,6 +1897,7 @@ class HostnameHTTPSServer:
                     self.websocket_upgrades += 1
                     self.bytes_in += len(resp_head_bytes)
                     self._waiting.update((tls_sock, upstream))
+                    self._websockets[tls_sock] = (route.hostname, upstream)
                 try:
                     b_in, b_out = _relay_bidirectional(
                         tls_sock,
@@ -1820,6 +1910,7 @@ class HostnameHTTPSServer:
                 finally:
                     with self._lock:
                         self._waiting.difference_update((tls_sock, upstream))
+                        self._websockets.pop(tls_sock, None)
                 with self._lock:
                     self.bytes_in += b_in
                     self.bytes_out += b_out

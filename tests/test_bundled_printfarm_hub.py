@@ -5,21 +5,33 @@ from __future__ import annotations
 import gzip
 import http.client
 import importlib.util
+import io
 import json
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
-_spec = importlib.util.spec_from_file_location("bundled_printfarm_hub", REPO / "scripts" / "apps" / "printfarm_hub.py")
-assert _spec is not None and _spec.loader is not None
-hub_mod: Any = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hub_mod)
+
+
+def _load(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(f"bundled_{name}", REPO / "scripts" / "apps" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hub_mod = _load("printfarm_hub")
+fleet_mod = _load("printfarm_fleet_ai")
 
 FULL_REPORT = {
     "gcode_state": "RUNNING", "nozzle_temper": 215.0, "bed_temper": 60.0, "mc_percent": 42,
@@ -262,6 +274,18 @@ class TestPolling(unittest.TestCase):
         self.assertEqual(finished, 30)
         self.assertLessEqual(most, hub_mod.PARALLEL_POLLS)
 
+    def test_polling_goes_on_after_the_phone_had_no_room_for_another_thread(self) -> None:
+        hub = hub_mod.PrintFarmHub(allow_loopback_urls=True)
+        polled: list[str] = []
+        busy: set[str] = set()
+        with mock.patch.object(hub_mod.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            hub._in_background(["a", "b"], busy, hub._poll_slots, polled.append)
+        self.assertEqual((polled, busy), ([], set()))
+        done = threading.Event()
+        hub._in_background(["a"], busy, hub._poll_slots, lambda pid: (polled.append(pid), done.set()))
+        self.assertTrue(done.wait(10))
+        self.assertEqual(polled, ["a"])
+
 
 class TestMemory(unittest.TestCase):
     def test_old_pictures_are_not_kept(self) -> None:
@@ -323,6 +347,19 @@ class TestWebAnswers(unittest.TestCase):
                 self.assertEqual(headers["x-content-type-options"], "nosniff")
                 self.assertNotIn(b"very-secret", plain)
 
+    def test_a_camera_cannot_send_a_page_with_scripts_as_its_picture(self) -> None:
+        for sent, served in (
+            ("image/svg+xml", "image/jpeg"), ("IMAGE/SVG+XML", "image/jpeg"), ("text/html", "image/jpeg"),
+            ("image/webp", "image/webp"), ("image/jpg", "image/jpg"),
+        ):
+            with self.subTest(sent=sent):
+                self.hub._http_bytes_override = lambda *_args, kind=sent: (200, b"<svg onload='alert(1)'/>", kind)
+                self.hub._snapshot_cache.clear()
+                self.hub.printers["a"]["camera_url"] = "http://127.0.0.1:9/snap"
+                status, headers, _ = self._get("/api/printers/a/snapshot")
+                self.assertEqual((status, headers["content-type"]), (200, served))
+                self.assertEqual(headers["x-content-type-options"], "nosniff")
+
     def test_nothing_is_sent_again_until_it_changes(self) -> None:
         _, headers, _ = self._get("/")
         self.assertIn("default-src 'self'", headers["content-security-policy"])
@@ -334,6 +371,177 @@ class TestWebAnswers(unittest.TestCase):
         self._add("b")
         status, _, body = self._get("/api/status", If_None_Match=headers["etag"])
         self.assertEqual((status, [p["id"] for p in json.loads(body)["printers"]]), (200, ["a", "b"]))
+
+
+class RecordingDriver:
+    """In place of a printer: keeps what it was asked to print."""
+
+    def __init__(self) -> None:
+        self.prints: list[bytes] = []
+        self.entered = threading.Event()
+        self.may_go_on = threading.Event()
+        self.may_go_on.set()
+
+    def upload(self, printer: dict[str, Any], filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
+        self.prints.append(data)
+        self.entered.set()
+        self.may_go_on.wait(10)
+        return {"ok": True, "print_started": start_print, "detail": ""}
+
+
+class TestUploads(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.data_dir = Path(folder.name)
+        self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, data_dir=self.data_dir)
+        self.hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
+        self.driver = RecordingDriver()
+        self.hub.drivers["moonraker"] = self.driver
+
+    def test_half_an_upload_is_not_printed(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        part = (
+            b"--B\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue\r\n"
+            b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"cube.gcode\"\r\n\r\nG28\nG1 X10\n"
+        )
+        whole = part + b"G1 X20\n\r\n--B--\r\n"
+        for body in (part, whole):
+            with socket.create_connection(server.server_address, timeout=10) as conn:
+                conn.sendall(
+                    b"POST /slicer/a/api/files/local HTTP/1.1\r\nHost: hub\r\nX-Api-Key: test-token\r\n"
+                    b"Content-Type: multipart/form-data; boundary=B\r\nContent-Length: %d\r\n\r\n" % len(whole) + body
+                )
+                conn.shutdown(socket.SHUT_WR)  # the slicer was closed, or the Wi-Fi went away
+                with conn.makefile("rb") as answer:
+                    status = answer.readline()
+            if body is part:
+                self.assertEqual(self.driver.prints, [])
+                self.assertIn(b"400", status)
+        self.assertEqual(self.driver.prints, [b"G28\nG1 X10\nG1 X20\n"])
+
+    def test_a_job_started_twice_at_once_is_printed_once(self) -> None:
+        job = self.hub.handle_upload("a", "cube.gcode", b"G28\n", enqueue=True)["job"]["id"]
+        self.driver.may_go_on.clear()
+        first = threading.Thread(target=self.hub.start_queued_job, args=(job,))
+        first.start()
+        try:
+            self.assertTrue(self.driver.entered.wait(10))
+            with self.assertRaisesRegex(ValueError, "already being started"):
+                self.hub.start_queued_job(job)
+        finally:
+            self.driver.may_go_on.set()
+            first.join(10)
+        self.assertEqual(len(self.driver.prints), 1)
+        self.hub.start_queued_job(job)  # printing it again afterwards is fine
+        self.assertEqual(len(self.driver.prints), 2)
+
+    def test_a_damaged_project_file_gets_an_answer(self) -> None:
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Metadata/plate_1.gcode", b"G1 X1 Y2\n" * 5000)
+        good = packed.getvalue()
+        flipped = bytearray(good)
+        flipped[60:90] = b"\xff" * 30
+        locked = bytearray(good)
+        for mark, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            locked[locked.index(mark) + at] |= 1  # says: encrypted
+        method = bytearray(good)
+        for mark, at in ((b"PK\x03\x04", 8), (b"PK\x01\x02", 10)):
+            method[method.index(mark) + at] = 99  # an unknown compression
+        for name, data in (("flipped", flipped), ("locked", locked), ("method", method)):
+            with self.subTest(name=name):
+                answer = self.hub.handle_upload("a", f"{name}.3mf", bytes(data), enqueue=True)
+                self.assertTrue(answer["ok"])
+
+    def test_a_queue_full_of_printed_jobs_takes_new_ones(self) -> None:
+        jobs = [self.hub.handle_upload("a", f"{n}.gcode", b"G28\n", enqueue=True)["job"]["id"] for n in range(3)]
+        with mock.patch.object(hub_mod, "MAX_QUEUE_ITEMS", 3):
+            with self.assertRaisesRegex(ValueError, "limit reached"):  # all of them still wait
+                self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
+            self.hub.start_queued_job(jobs[1])
+            self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
+            self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["0.gcode", "2.gcode", "new.gcode"])
+            self.hub.start_queued_job(jobs[0])
+            self.hub.enqueue_job({"printer_id": "a", "filename": "1.gcode"})
+            self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["2.gcode", "new.gcode", "1.gcode"])
+
+    def test_old_uploads_make_room_when_the_phone_is_nearly_full(self) -> None:
+        folder = self.data_dir / "uploads" / "a"
+        self.hub.handle_upload("a", "waiting.gcode", b"G28\n", enqueue=True)
+        for name in ("old.gcode", "newer.gcode"):
+            self.hub.handle_upload("a", name, b"G28\n")
+        for age, name in ((300, "waiting.gcode"), (200, "old.gcode"), (100, "newer.gcode")):
+            when = time.time() - age
+            os.utime(folder / name, (when, when))
+        (folder / ".half.gcode.x.tmp").write_bytes(b"G")  # being written by another upload right now
+        free = [hub_mod.KEEP_FREE_BYTES - 1, hub_mod.KEEP_FREE_BYTES + 100]
+
+        def disk_usage(_path: Any) -> Any:
+            return mock.Mock(free=free.pop(0) if len(free) > 1 else free[0])
+
+        with mock.patch.object(hub_mod.shutil, "disk_usage", disk_usage):
+            self.hub.handle_upload("a", "next.gcode", b"G28\n")
+        self.assertEqual(
+            sorted(p.name for p in folder.iterdir()), [".half.gcode.x.tmp", "newer.gcode", "next.gcode", "waiting.gcode"]
+        )
+        with mock.patch.object(hub_mod.shutil, "disk_usage", return_value=mock.Mock(free=0)):
+            self.hub.handle_upload("a", "last.gcode", b"G28\n")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [".half.gcode.x.tmp", "last.gcode", "waiting.gcode"])
+
+
+class TestOddAnswersFromOtherServices(unittest.TestCase):
+    """The AI phones and the air quality hub answer with numbers that are none."""
+
+    def _hub(self, answer: str) -> Any:
+        hub = hub_mod.PrintFarmHub(
+            allow_loopback_urls=True, air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args: (200, answer)
+        )
+        hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
+        return hub
+
+    def _assert_a_browser_can_read(self, status: dict[str, Any]) -> None:
+        def refuse(word: str) -> None:
+            raise AssertionError(f"{word} is no JSON: the status page stays empty")
+
+        json.loads(json.dumps(status), parse_constant=refuse)
+
+    def test_an_ai_phone_does_not_break_the_status_page(self) -> None:
+        for latency in ("NaN", "1e999", "1" + "0" * 400, "null", '"fast"'):
+            with self.subTest(latency=latency[:9]):
+                hub = self._hub(f'{{"score": 0.1, "latency_ms": {latency}}}')
+                hub.register_ai_worker({"url": "http://127.0.0.1:9"})
+                hub.run_ai_check("a", image_bytes=b"\xff\xd8" + bytes(5000))
+                self.assertEqual(len(hub.status()["ai_history"]), 1)
+                self._assert_a_browser_can_read(hub.status())
+
+    def test_nonsense_from_an_ai_phone_is_replaced_by_the_hubs_own_check(self) -> None:
+        for answer in ("[" * 30000, '{"score": 1' + "0" * 400 + "}"):
+            with self.subTest(answer=answer[:12]):
+                hub = self._hub(answer)
+                hub.register_ai_worker({"url": "http://127.0.0.1:9"})
+                self.assertIn("stdlib", hub.run_ai_check("a", image_bytes=b"\xff\xd8" + bytes(5000))["backend"])
+
+    def test_the_batch_message_is_not_lost(self) -> None:
+        for values in ('"severity": NaN', '"severity": null', '"target_pct": null', '"target_pct": 1e999'):
+            for make in (
+                self._hub,
+                lambda answer: fleet_mod.PrintFarmFleetAI(
+                    air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args: (200, answer)
+                ),
+            ):
+                with self.subTest(values=values):
+                    hub = make(f'{{"safe_to_enter": true, {values}}}')
+                    alert = hub._check_batch_finished_air_safety()
+                    self.assertIsNone(alert["safe_to_enter"])
+                    self.assertIn("verify ventilation", alert["message"])
+                    self._assert_a_browser_can_read(hub.status())
+
 
 
 if __name__ == "__main__":

@@ -135,6 +135,9 @@ _SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
 MAX_REMOTE_ARCHIVE_BYTES = 16 * 1024 * 1024  # 16 MiB transfer cap per HTTP snapshot call
 # A base64 archive in a JSON reply is ~4/3 the size, plus the manifest and other fields.
 BACKUP_REPLY_MAX_BYTES = MAX_REMOTE_ARCHIVE_BYTES * 4 // 3 + 4 * 1024 * 1024
+# A backup dated further ahead than this was made while the clock was wrong. Less can also mean that the clock is
+# behind right now, after a Pi was off for a while and has not asked the network for the time yet.
+WRONG_CLOCK_SEC = 30 * 86400
 MAX_CODE_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB max single code file
 
 VAULT_ENC_MAGIC = b"PCENC1\x00\x01"
@@ -377,9 +380,12 @@ def is_encrypted_vault_file(path: Path) -> bool:
         return False
 
 
-def normalize_relpath(raw: str) -> str:
-    """Normalize a repository-relative POSIX path and reject traversal/absolute/NUL paths."""
-    s = str(raw or "").strip()
+def normalize_relpath(raw: str, *, exact: bool = False) -> str:
+    """Normalize a repository-relative POSIX path and reject traversal/absolute/NUL paths.
+
+    `exact` keeps spaces and line ends around it, which the file names of an app may have.
+    """
+    s = str(raw or "") if exact else str(raw or "").strip()
     if not s or "\x00" in s or "\\" in s or s.startswith("/"):
         raise ValueError(f"Unsafe relative path: {raw!r}")
     parts = s.split("/")
@@ -766,7 +772,7 @@ class _SnapshotWriter:
 
     def __setitem__(self, rel: str, data: bytes) -> None:
         try:
-            name = normalize_relpath(rel)
+            name = normalize_relpath(rel, exact=True)
             if name == "manifest.json":
                 raise ValueError("Archive entry cannot overwrite manifest.json")
             if name in self.hashes:
@@ -856,6 +862,67 @@ def _store_archive(dest_file: Path, data: bytes, manifest: dict[str, Any]) -> di
 
 
 MAX_SNAPSHOT_EXTRACT_BYTES = 512 * 1024 * 1024
+MAX_SNAPSHOT_MEMBERS = 5000
+_MAX_TAR_HEADER_BYTES = 256 * 1024  # for one member. A long path needs about 6 KB
+_MAX_KEPT_JSON_BYTES = 16 * 1024 * 1024  # manifest.json and the settings of an app
+
+
+class UntrustedTar:
+    """Reads a tar archive that anyone may have made, member by member (`with UntrustedTar(raw) as tar: for m in tar`).
+
+    `tarfile` reads the headers in front of a member into memory whatever size they claim, and a few hundred KB of
+    gzip can hold gigabytes of them. Here such an archive is a ValueError, and so is one that jumps back or never ends.
+    """
+
+    def __init__(self, raw: bytes, *, max_total_bytes: int) -> None:
+        self._fh: Any = gzip.GzipFile(fileobj=io.BytesIO(raw)) if raw[:2] == b"\x1f\x8b" else io.BytesIO(raw)
+        self._limit = max_total_bytes + 64 * 1024 * 1024  # headers and padding of all members
+        self._header_left: int | None = _MAX_TAR_HEADER_BYTES
+        try:
+            self._tar = tarfile.open(fileobj=self, mode="r:")  # type: ignore[call-overload]
+        except gzip.BadGzipFile as exc:
+            raise tarfile.ReadError("not a gzip file") from exc
+        except RecursionError:
+            raise ValueError("The archive has too many headers in front of a file") from None
+
+    def __enter__(self) -> "UntrustedTar":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._tar.close()
+        self._fh.close()
+
+    def __iter__(self) -> Iterator[tarfile.TarInfo]:
+        while True:
+            self._header_left = _MAX_TAR_HEADER_BYTES
+            try:
+                member = self._tar.next()
+            except RecursionError:
+                raise ValueError("The archive has too many headers in front of a file") from None
+            self._header_left = None
+            if member is None:
+                return
+            yield member
+
+    def extractfile(self, member: tarfile.TarInfo) -> Any:
+        return self._tar.extractfile(member)
+
+    # What `tarfile` calls:
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        if whence != 0 or pos < self._fh.tell() or pos > self._limit:
+            raise ValueError("The archive has impossible sizes")
+        return self._fh.seek(pos)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._header_left is not None:
+            if size < 0 or size > self._header_left:
+                raise ValueError("The archive has too large headers in front of a file")
+            self._header_left -= size
+        return self._fh.read(size)
 
 
 def read_and_verify_snapshot_archive(
@@ -957,22 +1024,27 @@ def scan_snapshot_bytes(
     kept: dict[str, bytes] = {}
     hashes: dict[str, str] = {}
     total_read = 0
-    with tarfile.open(fileobj=io.BytesIO(plain_tar), mode="r:gz") as tf:
+    if plain_tar[:2] != b"\x1f\x8b":
+        raise tarfile.ReadError("not a gzip file")
+    with UntrustedTar(plain_tar, max_total_bytes=max_total_bytes) as tf:
         # Reading members in order decompresses the archive once. Listing them first would do it twice.
         for count, m in enumerate(tf, start=1):
-            if count > 5000:
-                raise ValueError("Snapshot archive has too many entries (more than 5000)")
+            if count > MAX_SNAPSHOT_MEMBERS:
+                raise ValueError(f"Snapshot archive has too many entries (more than {MAX_SNAPSHOT_MEMBERS})")
             # Strict member type defense: reject symlinks, hardlinks, FIFOs, devices
             if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
                 raise ValueError(f"Unsafe tar member type rejected: {m.name!r}")
             if m.isdir():
-                normalize_relpath(m.name.rstrip("/"))
+                normalize_relpath(m.name.rstrip("/"), exact=True)
                 continue
-            if not m.isreg():
+            if not m.isreg() or m.issparse():
                 raise ValueError(f"Unsupported tar member type rejected: {m.name!r}")
-            norm = normalize_relpath(m.name)
+            norm = normalize_relpath(m.name, exact=True)
             if m.size < 0 or total_read + m.size > max_total_bytes:
                 raise ValueError("Snapshot archive exceeds maximum allowed extraction size")
+            if m.size > _MAX_KEPT_JSON_BYTES and (
+                    norm == "manifest.json" or (norm.endswith("/meta.json") and norm.count("/") == 2)):
+                raise ValueError(f"{norm!r} in the snapshot archive is too large")
             if norm in hashes:
                 raise ValueError(f"Duplicate tar member rejected: {norm!r}")
             fobj = tf.extractfile(m)
@@ -1005,7 +1077,7 @@ def scan_snapshot_bytes(
         raise ValueError("Snapshot archive missing manifest.json")
     try:
         manifest = json.loads(kept.pop("manifest.json").decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"Corrupt manifest.json in snapshot archive: {exc}") from exc
     if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
         raise ValueError("Malformed manifest.json in snapshot archive")
@@ -1042,6 +1114,9 @@ def read_and_verify_snapshot_bytes(
     return manifest, entries, plain_tar
 
 
+_SNAPSHOT_TIME_RE = re.compile(r"snap-\d{8}T\d{6}Z(?=-)")
+
+
 def _archive_stem_and_group(filename: str) -> tuple[str, str]:
     """Return `(full_stem, logical_snapshot_id)` for a `snap-*.tar.gz[.pcenc]` archive filename."""
     if filename.endswith(".tar.gz.pcenc"):
@@ -1050,6 +1125,10 @@ def _archive_stem_and_group(filename: str) -> tuple[str, str]:
         stem = filename[: -len(".tar.gz")]
     else:
         stem = filename
+    # Only one snapshot runs at a time, so its second names it. A phone's name may have dashes, like the versions.
+    made = _SNAPSHOT_TIME_RE.match(stem)
+    if made:
+        return stem, made.group()
     # Strip trailing `-master` or `-<node_id>` so all archives from one cluster snapshot group together.
     if "-" in stem:
         prefix, suffix = stem.rsplit("-", 1)
@@ -1088,9 +1167,15 @@ def prune_old_snapshots(
         _stem, grp_id = _archive_stem_and_group(arc.name)
         groups.setdefault(grp_id, []).append(arc)
 
+    latest = time.time() + WRONG_CLOCK_SEC
+
+    def made(files: list[Path]) -> float:
+        at = max(p.stat().st_mtime for p in files)
+        return at if at <= latest else 0.0  # else it would stay the newest for years
+
     ordered_groups = sorted(
         groups.items(),
-        key=lambda kv: (max(p.stat().st_mtime for p in kv[1]), kv[0]),
+        key=lambda kv: (made(kv[1]), kv[0]),
         reverse=True,
     )
     removed: list[str] = []
@@ -1469,17 +1554,20 @@ class StateVault:
     def _index_path(self) -> Path:
         return self.state_dir / "snapshots_index.json"
 
-    def _load_index(self) -> list[dict[str, Any]]:
+    def _load_index(self, *, strict: bool = False) -> list[dict[str, Any]]:
         p = self._index_path()
-        if not p.is_file():
-            return []
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                return [item for item in raw if isinstance(item, dict)]
-        except (OSError, ValueError):
-            pass
-        return []
+            if not isinstance(raw, list):
+                raise ValueError("it holds no list")
+            return [item for item in raw if isinstance(item, dict)]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"The list of snapshots cannot be read, so no new one is made: {p} ({exc}). Restore that "
+                                 "file, or move it away to start a new list") from None
+            return []
 
     def _save_index(self, records: list[dict[str, Any]]) -> None:
         ensure_secure_dir(self.state_dir)
@@ -1587,17 +1675,27 @@ class StateVault:
     ) -> dict[str, Any]:
         """Create coordinated pre-update snapshot across Master and Workers per `backup_target`."""
         with update_operation_lock(self.state_dir, reason="vault_snapshot"):
-            return self._create_pre_update_snapshot_locked(
-                from_ref=from_ref,
-                to_ref=to_ref,
-                nodes=nodes,
-                running_profiles_by_node=running_profiles_by_node,
-                current_version=current_version,
-                app_filter=app_filter,
-            )
+            unrecorded: list[Path] = []
+            try:
+                return self._create_pre_update_snapshot_locked(
+                    unrecorded,
+                    from_ref=from_ref,
+                    to_ref=to_ref,
+                    nodes=nodes,
+                    running_profiles_by_node=running_profiles_by_node,
+                    current_version=current_version,
+                    app_filter=app_filter,
+                )
+            except BaseException:
+                # Half a snapshot is in no list. Left behind, it would take the place of a whole one.
+                for path in unrecorded:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                raise
 
     def _create_pre_update_snapshot_locked(
         self,
+        unrecorded: list[Path],
         *,
         from_ref: str = "",
         to_ref: str = "",
@@ -1611,6 +1709,7 @@ class StateVault:
         if target_mode not in VALID_BACKUP_TARGETS:
             raise ValueError(f"Unsupported backup_target: {target_mode!r}")
 
+        self._load_index(strict=True)  # a new list would forget the old snapshots
         snap_id = generate_snapshot_id(from_ref, to_ref)
         master_dir = self.resolve_master_backup_dir()
 
@@ -1655,32 +1754,14 @@ class StateVault:
             key_bytes=enc_key_bytes,
             skip_prune=True,
         )
+        unrecorded.append(Path(master_meta["archive_path"]))
         locations: list[str] = [f"master:{master_meta['archive_path']}"]
         worker_results: dict[str, dict[str, Any]] = {}
         warnings: list[str] = []
 
-        # Also stream Master snapshot to dedicated storage_node if configured
-        if target_mode == "storage_node" and storage_node_obj is not None:
-            m_b64 = base64.b64encode(Path(master_meta["archive_path"]).read_bytes()).decode("ascii")
-            sc, sresp = self._call_worker(
-                storage_node_obj,
-                "/backup/receive",
-                {
-                    "snapshot_id": snap_id,
-                    "filename": f"{snap_id}-master{ext}",
-                    "archive_b64": m_b64,
-                    "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
-                    "min_free_disk_mb": au.min_free_disk_mb,
-                    "keep_backups": au.keep_backups,
-                    "tier": int(storage_node_obj.tier or 0),
-                },
-                timeout_sec=60.0,
-            )
-            if sc != 200 or not sresp.get("stored"):
-                raise RuntimeError(
-                    f"Storage node '{storage_node_obj.id}' failed storing Master snapshot: {sresp.get('error', f'HTTP {sc}')}"
-                )
-            locations.append(f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}")
+        # For a storage phone, the archives wait here until every phone has delivered. It deletes its oldest snapshot
+        # with each one it receives, so half snapshots would cost it the whole ones.
+        to_storage: list[tuple[str, Path, list[str]]] = [("Master", Path(master_meta["archive_path"]), [])]
 
         # 3. Capture Worker snapshots according to `backup_target`
         # When encryption is enabled, NEVER leave an unencrypted plaintext `.tar.gz` on the worker's disk:
@@ -1743,6 +1824,7 @@ class StateVault:
                 if target_mode in {"both", "master"}:
                     dest_arc = master_dir / f"{snap_id}-{node.id}{ext}"
                     _atomic_write_bytes(dest_arc, raw_arc, mode=0o600)
+                    unrecorded.append(dest_arc)
                     loc = f"master:{dest_arc}"
                     locations.append(loc)
                     node_locs.append(loc)
@@ -1770,28 +1852,11 @@ class StateVault:
                     locations.append(loc)
                     node_locs.append(loc)
 
-                if target_mode == "storage_node" and storage_node_obj is not None:
-                    sc, sresp = self._call_worker(
-                        storage_node_obj,
-                        "/backup/receive",
-                        {
-                            "snapshot_id": snap_id,
-                            "filename": f"{snap_id}-{node.id}{ext}",
-                            "archive_b64": send_b64,
-                            "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
-                            "min_free_disk_mb": au.min_free_disk_mb,
-                            "keep_backups": au.keep_backups,
-                            "tier": int(storage_node_obj.tier or 0),
-                        },
-                        timeout_sec=60.0,
-                    )
-                    if sc != 200 or not sresp.get("stored"):
-                        raise RuntimeError(
-                            f"Storage node '{storage_node_obj.id}' failed storing '{node.id}' snapshot: {sresp.get('error', f'HTTP {sc}')}"
-                        )
-                    loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
-                    locations.append(loc)
-                    node_locs.append(loc)
+                if storage_node_obj is not None:
+                    waiting = master_dir / f"{snap_id}-{node.id}{ext}"
+                    unrecorded.append(waiting)
+                    _atomic_write_bytes(waiting, raw_arc, mode=0o600)
+                    to_storage.append((f"'{node.id}'", waiting, node_locs))
 
             worker_results[node.id] = {
                 "ok": True,
@@ -1802,21 +1867,33 @@ class StateVault:
                 "locations": node_locs,
             }
 
-        # Prune Master backup directory ONCE after all workers finish so current multi-node snapshot
-        # is never self-pruned and encrypted rollback baselines are protected via snapshots_index.
-        prot_ids: set[str] = {snap_id}
-        if current_version:
-            for prev_rec in self._load_index():
-                if str(prev_rec.get("from_ref") or "") == current_version or str(prev_rec.get("to_ref") or "") == current_version:
-                    psid = str(prev_rec.get("snapshot_id") or "").strip()
-                    if psid:
-                        prot_ids.add(psid)
-        prune_old_snapshots(
-            master_dir,
-            keep_backups=au.keep_backups,
-            protected_refs={current_version} if current_version else None,
-            protected_snapshot_ids=prot_ids,
-        )
+        if storage_node_obj is not None:
+            still_needed = sorted(self._last_of_each(self._load_index(strict=True)))
+            for owner, path, locs in to_storage:
+                sc, sresp = self._call_worker(
+                    storage_node_obj,
+                    "/backup/receive",
+                    {
+                        "snapshot_id": snap_id,
+                        "filename": path.name,
+                        "archive_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+                        "protected_snapshot_ids": still_needed,
+                        "backup_dir": self.resolve_worker_backup_dir_str(storage_node_obj),
+                        "min_free_disk_mb": au.min_free_disk_mb,
+                        "keep_backups": au.keep_backups,
+                        "tier": int(storage_node_obj.tier or 0),
+                    },
+                    timeout_sec=60.0,
+                )
+                if sc != 200 or not sresp.get("stored"):
+                    raise RuntimeError(
+                        f"Storage node '{storage_node_obj.id}' failed storing {owner} snapshot: {sresp.get('error', f'HTTP {sc}')}"
+                    )
+                loc = f"storage_node:{storage_node_obj.id}:{sresp.get('archive_path', '')}"
+                locations.append(loc)
+                locs.append(loc)
+            for _owner, path, _locs in to_storage[1:]:
+                path.unlink()
 
         record = {
             "snapshot_id": snap_id,
@@ -1833,11 +1910,49 @@ class StateVault:
             },
             "workers": worker_results,
             "warnings": warnings,
+            "app_filter": app_filter,
         }
-        idx = self._load_index()
+        idx = self._load_index(strict=True)
         idx.append(record)
         self._save_index(idx)
+        unrecorded.clear()
+
+        # Prune Master backup directory ONCE, after all workers finish and the snapshot is recorded, so current multi-node snapshot
+        # is never self-pruned and encrypted rollback baselines are protected via snapshots_index.
+        prot_ids: set[str] = {snap_id}
+        if current_version:
+            for prev_rec in idx:
+                if str(prev_rec.get("from_ref") or "") == current_version or str(prev_rec.get("to_ref") or "") == current_version:
+                    psid = str(prev_rec.get("snapshot_id") or "").strip()
+                    if psid:
+                        prot_ids.add(psid)
+        prot_ids |= self._last_of_each(idx)
+        prune_old_snapshots(
+            master_dir,
+            keep_backups=au.keep_backups,
+            protected_refs={current_version} if current_version else None,
+            protected_snapshot_ids=prot_ids,
+        )
         return record
+
+    def _last_of_each(self, idx: list[dict[str, Any]]) -> set[str]:
+        """The newest snapshot of every phone and every deployed app. Phones that were off, or snapshots of a single
+        app, must not cost the others their only one."""
+        with self.controller.config_lock:
+            wanted = {("phone", n.id) for n in self.controller.config.nodes if n.role == "worker"}
+        wanted |= {("app", app) for app in self.controller.apps.load_apps_state(config_path=self.config_path)}
+        keep: set[str] = set()
+        for rec in reversed(idx):
+            one_app = rec.get("app_filter") or (rec.get("from_ref") == "manual-backup" and rec.get("to_ref") != "all-profiles")
+            found: set[tuple[str, str]] = set()
+            for nid, worker in (rec.get("workers") or {}).items():
+                found |= {("app", str(app)) for app in worker.get("running_profiles") or []}
+                if not one_app:
+                    found.add(("phone", nid))
+            if found & wanted:
+                keep.add(str(rec.get("snapshot_id") or ""))
+                wanted -= found
+        return keep
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """List recorded snapshots newest-first."""
@@ -1940,7 +2055,12 @@ class StateVault:
                     "restore_app_data": True,
                 }
 
+                want_sha = str(w_meta.get("archive_sha256") or "").lower()
+
                 def _prepare_bytes_for_restore(raw_bytes: bytes, arc_name: str) -> str:
+                    # An archive proves only that it is whole. The phone that stored it could hand out another one.
+                    if want_sha and sha256_bytes(raw_bytes) != want_sha:
+                        raise ValueError(f"The archive {arc_name} is not the one that was stored for '{nid}'")
                     needs_key = raw_bytes.startswith(VAULT_ENC_MAGIC) or arc_name.endswith(".pcenc")
                     wk_bytes = self._load_encryption_key_bytes(require_if_configured=True) if needs_key else None
                     plain_tar = plain_snapshot_bytes(raw_bytes, key_bytes=wk_bytes, archive_name=arc_name)
@@ -1956,8 +2076,11 @@ class StateVault:
                     )
                     if fc != 200 or not fresp.get("ok") or not fresp.get("archive_b64"):
                         return False, str(fresp.get("error") or f"HTTP {fc}")
-                    raw_remote = base64.b64decode(str(fresp["archive_b64"]).encode("ascii"), validate=True)
-                    return True, _prepare_bytes_for_restore(raw_remote, Path(remote_path).name)
+                    try:
+                        raw_remote = base64.b64decode(str(fresp["archive_b64"]), validate=True)
+                        return True, _prepare_bytes_for_restore(raw_remote, Path(remote_path).name)
+                    except (ValueError, tarfile.TarError, EOFError) as exc:
+                        return False, str(exc)
 
                 if source == "worker" or (source == "auto" and worker_copy and not master_copy and storage_copy is None):
                     if not worker_copy:
@@ -1976,7 +2099,12 @@ class StateVault:
                 else:
                     if master_copy and Path(master_copy).is_file():
                         mc_p = Path(master_copy)
-                        payload["archive_b64"] = _prepare_bytes_for_restore(mc_p.read_bytes(), mc_p.name)
+                        try:
+                            payload["archive_b64"] = _prepare_bytes_for_restore(mc_p.read_bytes(), mc_p.name)
+                        except (ValueError, tarfile.TarError, EOFError, OSError) as exc:
+                            out["workers"][nid] = {"restored": False, "error": str(exc)}
+                            out["ok"] = False
+                            continue
                     elif storage_copy is not None:
                         snid, spath = storage_copy
                         s_node = node_map.get(snid)
@@ -2317,6 +2445,7 @@ def store_received_backup_archive(
     backup_dir: Path,
     min_free_disk_mb: int = 256,
     keep_backups: int = 7,
+    protected_snapshot_ids: Any = None,
 ) -> dict[str, Any]:
     """Verify an incoming snapshot archive (for `storage_node`) and store it atomically with `0600`."""
     clean_name = str(filename or "").strip()
@@ -2328,6 +2457,9 @@ def store_received_backup_archive(
         raw = base64.b64decode(archive_b64.encode("ascii"), validate=True)
     except Exception as exc:
         raise ValueError(f"Invalid base64 archive payload: {exc}") from exc
+    kept_ids = protected_snapshot_ids or []
+    if not isinstance(kept_ids, list) or len(kept_ids) > 1000 or not all(isinstance(i, str) for i in kept_ids):
+        raise ValueError("protected_snapshot_ids must be a list of at most 1000 names")
     if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
         raise ValueError(f"Received archive exceeds max transfer limit ({MAX_REMOTE_ARCHIVE_BYTES} bytes)")
 
@@ -2352,7 +2484,7 @@ def store_received_backup_archive(
     pruned = prune_old_snapshots(
         backup_dir,
         keep_backups=keep_backups,
-        protected_snapshot_ids={prot_stem, prot_grp},
+        protected_snapshot_ids={prot_stem, prot_grp, *kept_ids},
     )
     return {
         "stored": True,

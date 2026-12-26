@@ -8,8 +8,10 @@ updating an existing checkout, so the two implementations cannot drift apart.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import io
+import json
 import os
 import re
 import shutil
@@ -554,6 +556,60 @@ class PythonUpdaterTests(_UpdateScenarios, unittest.TestCase):
     def update(self, checkout, ref=None, *, require_signed=False):
         return _run_python_updater(self.fx, checkout, ref, require_signed=require_signed)
 
+    def test_an_old_signed_release_under_a_newer_name_is_refused(self):
+        self.requireSshSigning()
+        fx = self.fx
+        key = fx.ssh_key("release-key")
+        fx.tag("v1.0.0", fx.commit("old release with a known hole"), sign_key=key)
+        fx.push()
+        phone = fx.clone(at="v1.0.0")
+        fx.trust(phone, key)
+        fx.git(fx.origin, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.0.0")  # needs no key
+        self.assertRefused(self.update(phone, "v9.9.9", require_signed=True), "v9.9.9 was signed as 'v1.0.0'")
+
+    def interrupted(self) -> tuple[Path, str, str]:
+        """A phone whose switch from the first to the second version stopped before git recorded it."""
+        fx = self.fx
+        (fx.upstream / "kept.py").write_text("# kept\n", encoding="utf-8")
+        c1 = fx.commit("first")
+        (fx.upstream / "added.py").write_text("# a new file\n", encoding="utf-8")
+        c2 = fx.commit("second")
+        fx.tag("v0.2.0", c2)
+        fx.push()
+        phone = fx.clone(at=c1)
+        (phone / ".git" / "phonecluster-switch").write_text(json.dumps({"from": c1, "to": c2}), encoding="utf-8")
+        (phone / ".git" / "index.lock").touch()
+        (phone / "phonecluster_cli.py").write_text("", encoding="utf-8")  # git leaves empty and half files
+        (phone / "added.py").write_text("# a n", encoding="utf-8")
+        return phone, c1, c2
+
+    def test_an_update_that_a_power_cut_stopped_is_repaired_and_finished(self):
+        phone, _c1, c2 = self.interrupted()
+        outcome = self.update(phone)
+        self.assertTrue(outcome.ok, outcome.output)
+        self.assertIn("its files are repaired", outcome.output)
+        self.assertEqual(self.fx.head(phone), c2)
+        self.assertEqual(self.fx.git(phone, "status", "--porcelain"), "")
+        self.assertEqual((phone / "added.py").read_text(encoding="utf-8"), "# a new file\n")
+        self.assertNotIn("repaired", self.update(phone).output)
+
+    def test_the_repair_leaves_the_owners_changes_alone(self):
+        for name in ("phonecluster_cli.py", "kept.py"):
+            with self.subTest(name):
+                self.setUp()
+                phone, c1, _c2 = self.interrupted()
+                (phone / name).write_text("# my own work\n", encoding="utf-8")
+                self.assertRefused(self.update(phone), "has local changes")
+                self.assertEqual(self.fx.head(phone), c1)
+                self.assertEqual((phone / name).read_text(encoding="utf-8"), "# my own work\n")
+
+    def test_two_updates_at_once_do_not_mix(self):
+        phone, c1, _c2 = self.interrupted()
+        with open(phone / ".git" / "phonecluster-switch", "r+", encoding="utf-8") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertRefused(self.update(phone), "another pc update is running")
+        self.assertEqual(self.fx.head(phone), c1)
+
     def test_dry_run_verifies_and_lists_commits_without_switching(self):
         fx = self.fx
         c1 = fx.commit("first")
@@ -736,6 +792,55 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
         self.assertFalse(missing_dir.exists())
         self.assertEqual(list(empty_dir.iterdir()), [])
         self.assertFalse((Path(fx.env["HOME"]) / ".local" / "bin" / "pc").exists())
+
+    def test_an_install_cut_off_halfway_can_be_run_again(self):
+        fx = self.fx
+        fx.tag("v1.0.0", fx.commit("release"))
+        fx.push()
+
+        def cloned(target: Path) -> None:
+            _run(["git", "clone", "-q", "--no-checkout", str(fx.origin), str(target)], fx.env)
+
+        def writing_files(target: Path) -> None:
+            cloned(target)
+            (target / "phonecluster_cli.py").write_text("# hal", encoding="utf-8")
+            (target / ".git" / "index.lock").write_text("", encoding="utf-8")
+
+        def downloading(target: Path) -> None:
+            _run(["git", "init", "-q", str(target)], fx.env)
+            fx.git(target, "remote", "add", "origin", str(fx.origin))
+
+        for stopped_while in (cloned, writing_files, downloading):
+            with self.subTest(stopped_while.__name__):
+                target = fx.root / stopped_while.__name__
+                stopped_while(target)
+                (target / "mine.txt").write_text("keep", encoding="utf-8")
+                proc = _run_installer(fx, target)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(fx.git(target, "describe", "--tags", "HEAD"), "v1.0.0")
+                self.assertIn("# revision 1", (target / "phonecluster_cli.py").read_text(encoding="utf-8"))
+                self.assertEqual(fx.git(target, "status", "--porcelain"), "?? mine.txt")
+
+    def test_an_old_signed_release_under_a_newer_name_is_refused(self):
+        self.requireSshSigning()
+        fx = self.fx
+        key = fx.ssh_key("release-key")
+        old = fx.commit("old release with a known hole")
+        fx.tag("v1.0.0", old, sign_key=key)
+        fx.commit("current release")
+        fx.tag("v2.0.0", "HEAD", sign_key=key)
+        fx.push()
+        fx.trust(None, key)
+        fx.git(fx.origin, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.0.0")  # needs no key
+        target = fx.root / "fresh"
+        with mock.patch.dict(fx.env, {"PHONECLUSTER_REPO_URL": str(fx.origin)}):
+            proc = _run_installer(fx, target)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("v9.9.9 was signed as 'v1.0.0'", proc.stderr)
+        self.assertFalse(target.exists())
+        with mock.patch.dict(fx.env, {"PHONECLUSTER_REPO_URL": str(fx.origin)}):
+            pinned = _run_installer(fx, target, "v2.0.0", require_signed=True)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
 
     def test_fresh_install_requiring_signatures_refuses_an_untrusted_key(self):
         self.requireSshSigning()

@@ -174,6 +174,7 @@ class AdbClient:
                 stdin=None if stdin_text is not None else subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",  # what a phone answers need not be valid text
                 timeout=timeout or self.timeout,
                 shell=False,
             )
@@ -192,6 +193,7 @@ class AdbClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
             bufsize=1,
         )
 
@@ -320,10 +322,10 @@ def probe_phone(adb: AdbClient, serial: str) -> PhoneInfo:
     info.model = kv.get("model", "")[:64]
     info.release = kv.get("release", "")[:16]
     info.abi = kv.get("abi", "")[:32]
-    info.sdk = int(kv["sdk"]) if kv.get("sdk", "").isdigit() else 0
+    info.sdk = int(kv["sdk"]) if re.fullmatch(r"[0-9]{1,9}", kv.get("sdk", "")) else 0
     info.has_su = kv.get("su") == "1"
     info.has_python3 = kv.get("python3") == "1"
-    info.shell_uid = int(kv["uid"]) if kv.get("uid", "").isdigit() else -1
+    info.shell_uid = int(kv["uid"]) if re.fullmatch(r"[0-9]{1,9}", kv.get("uid", "")) else -1
     raw_hw = kv.get("hwserial") or kv.get("machine_id") or ""
     info.hw_serial = _HW_SERIAL_RE.sub("", raw_hw)[:64]
     wifi = kv.get("wifi", "")

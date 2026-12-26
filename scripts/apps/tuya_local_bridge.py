@@ -28,10 +28,8 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -154,6 +152,16 @@ def _redact_device(dev: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -163,6 +171,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -174,7 +184,7 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o600) -> None:
 
 
 def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
-    """One MQTT 3.1.1 message at QoS 0, for containers without the `mosquitto_pub` program."""
+    """One MQTT 3.1.1 message at QoS 0. Not through `mosquitto_pub`: its command line would show the password to every process."""
 
     def text(value: str) -> bytes:
         raw = value.encode("utf-8")
@@ -271,8 +281,8 @@ class TuyaLocalBridge:
                             "version": ver,
                             "category": _clean_text(v.get("category"), "generic", 32),
                         }
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            _keep_damaged(self.devices_path, exc)
 
     def _save_devices_locked(self) -> None:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
@@ -282,31 +292,9 @@ class TuyaLocalBridge:
             return
         try:
             raw = json.dumps(payload, allow_nan=False).encode("utf-8")
-            if not shutil.which("mosquitto_pub"):
-                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
-                                    f"phonecluster/tuya/{dev_id}/state", raw)
-                return
-            subprocess.run(
-                [
-                    "mosquitto_pub",
-                    "-h",
-                    self.mqtt_host,
-                    "-p",
-                    str(self.mqtt_port),
-                    *(
-                        ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                        if self.mqtt_username and self.mqtt_password
-                        else []
-                    ),
-                    "-t",
-                    f"phonecluster/tuya/{dev_id}/state",
-                    "-s",
-                ],
-                input=raw,
-                capture_output=True,
-                timeout=4.0,
-            )
-        except (OSError, ValueError, subprocess.SubprocessError):
+            mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                f"phonecluster/tuya/{dev_id}/state", raw)
+        except (OSError, ValueError):
             pass
 
     def register_device(self, raw: dict[str, Any]) -> dict[str, Any]:

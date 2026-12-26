@@ -19,14 +19,12 @@ from phonecluster.dashboard import DashboardHTTPServer
 from phonecluster.ingress import IngressManager
 from phonecluster.master import MasterController
 from phonecluster.selftest import not_ready_fix
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 TOKEN = "field-trial-token-0123456789"
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 class _Hello:

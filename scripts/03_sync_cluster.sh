@@ -186,18 +186,37 @@ stop_jobs() {
   for (( i = JOB_FIRST; i < JOB_NEXT; i++ )); do wait "${JOB_PIDS[i]}" 2>/dev/null || true; done
 }
 
+# Messages from a phone are shown, but must not control this terminal: no escape sequences or other controls.
+PRINTABLE_CODE='import codecs, os, re, signal
+signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C ends the sync, and that ends the input
+control = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\u202a-\\u202e\\u2066-\\u2069]")
+decoder = codecs.getincrementaldecoder("utf-8")("replace")
+data = b"-"
+while data:
+    data = os.read(0, 65536)
+    out = control.sub("?", decoder.decode(data, not data)).encode()
+    while out:
+        out = out[os.write(1, out):]'
+printable() { python3 -c "${PRINTABLE_CODE}"; }
+
 # Syncs the current node in a subshell, so a failure ends that node only. The status goes to SYNC_RC.
+# ssh asks its questions on the terminal itself, so they are not held back by the filter.
 sync_node_here() {
-  set +e
-  ( set -e; trap close_ssh EXIT; sync_remote_node )
-  SYNC_RC=$?
-  set -e
+  {
+    {
+      set +e
+      ( set -e; trap close_ssh EXIT; sync_remote_node )
+      echo "$?" > "${SSH_DIR}/rc"
+    } 2>&1 >&4 | printable >&2
+  } 4>&1 | printable
+  SYNC_RC="$(cat "${SSH_DIR}/rc")"
 }
 
 # Syncs the current node in the background. Nobody can answer a question there, so ssh must not ask one.
 start_job() {
   JOB_NODES[JOB_NEXT]="${NODE_ID}|${HOST}|${SSH_PORT}|${SSH_USER}|${ROLE}"
   (
+    ulimit -f 10240 2>/dev/null || true  # a phone that never stops sending must not fill this disk
     trap close_ssh EXIT
     SSH_ASK=(-o BatchMode=yes)
     sync_remote_node
@@ -221,8 +240,8 @@ report_oldest_job() {
     sync_node_here
     rc="${SYNC_RC}"
   else
-    cat "${SSH_DIR}/${job}.out"
-    cat "${SSH_DIR}/${job}.err" >&2
+    printable < "${SSH_DIR}/${job}.out"
+    printable < "${SSH_DIR}/${job}.err" >&2
   fi
   if [[ "${rc}" -ne 0 ]]; then
     FAILED_NODES+=" ${NODE_ID}"
@@ -344,6 +363,15 @@ with tarfile.open(archive, "r") as tf:
             if cur.is_symlink():
                 raise SystemExit(f"Refusing to extract through symlink: {cur}")'
 
+# Moves unpacked files over the installed ones. This needs no more disk space and replaces each file whole.
+ARCHIVE_MOVE='import os, sys
+stage, dest = sys.argv[1:]
+for folder, _, names in os.walk(stage):
+    target = os.path.join(dest, os.path.relpath(folder, stage))
+    os.makedirs(target, exist_ok=True)
+    for name in names:
+        os.replace(os.path.join(folder, name), os.path.join(target, name))'
+
 # Ends a Master worker that was started by hand or by an earlier sync, so the new one gets the port.
 stop_plain_local_worker() {
   local OLD_PID OLD_CMDLINE SHOULD_KILL NODE_ID_RE
@@ -407,8 +435,9 @@ sync_remote_node() {
   SSH_SHARED=(-o ControlMaster=auto -o ControlPath="${SSH_SOCKET}" -o ControlPersist=60)
   # ssh refuses a socket path that is too long (it adds 17 characters): use separate connections then.
   if (( ${#SSH_SOCKET} > 80 )); then SSH_SHARED=(-o ControlPath=none); fi
-  # Without a limit, a phone that is off can hold up the sync for two minutes. Questions may still take longer.
-  SSH_SHARED+=(-o ConnectTimeout=10 ${SSH_ASK[@]+"${SSH_ASK[@]}"})
+  # Without a limit, a phone that is off can hold up the sync for two minutes, and one that goes off during the
+  # sync holds it up forever. Questions may still take longer.
+  SSH_SHARED+=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 ${SSH_ASK[@]+"${SSH_ASK[@]}"})
 
   local SQ_NID="'${NODE_ID}'"  # load_config allows only letters, digits, dot, dash and underscore
 
@@ -417,7 +446,8 @@ sync_remote_node() {
   REMOTE_UNPACK="${REMOTE_PATH}
 mkdir -p \"\$RDIR/config\" \"\$RDIR/logs\"
 ARCHIVE=\$(mktemp \"\$RDIR/.phonecluster-sync.XXXXXX\")
-trap 'rm -f -- \"\$ARCHIVE\"' 0
+STAGE=\$(mktemp -d \"\$RDIR/.phonecluster-sync.XXXXXX\")
+trap 'rm -rf -- \"\$ARCHIVE\" \"\$STAGE\"' 0
 cat > \"\$ARCHIVE\"
 CHECKSUM=\$(python3 -c '${ARCHIVE_HASH_CODE}' \"\$ARCHIVE\")
 if [ \"\$CHECKSUM\" != '${ARCHIVE_SHA}' ]; then
@@ -430,14 +460,15 @@ if tar --help 2>&1 | grep -q -- '--warning'; then
     TAR_EXTRA='--warning=no-timestamp'
 fi
 if [ -n \"\$TAR_EXTRA\" ]; then
-    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+    tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$STAGE\"
 else
-    tar -xf \"\$ARCHIVE\" -C \"\$RDIR\"
+    tar -xf \"\$ARCHIVE\" -C \"\$STAGE\"
 fi
+python3 -c '${ARCHIVE_MOVE}' \"\$STAGE\" \"\$RDIR\"
 cd \"\$RDIR\"
 python3 -m phonecluster.config_transfer config/cluster.json"
   REMOTE_REVISION="$(
-    ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" "${REMOTE_UNPACK}" < "${SYNC_ARCHIVE}"
+    ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" "${REMOTE_UNPACK}" < "${SYNC_ARCHIVE}" | head -c 4096
   )"
   if [[ -n "${REMOTE_REVISION}" && ! "${REMOTE_REVISION}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Error: Invalid config revision returned by '${NODE_ID}'." >&2
@@ -449,7 +480,7 @@ python3 -m phonecluster.config_transfer config/cluster.json"
   # certificate on its port. A phone without openssl keeps working only as an explicit legacy HTTP node.
   TLS_JSON="$(
     ssh -p "${SSH_PORT}" "${SSH_SHARED[@]}" -- "${TARGET}" \
-      "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null || true
+      "${REMOTE_PATH}; cd \"\$RDIR\"; python3 -m phonecluster.workertls ensure --node-id ${SQ_NID}" < /dev/null | head -c 65536 || true
   )"
   pin_node_tls_from_json "${NODE_ID}" "${TLS_JSON}"
 

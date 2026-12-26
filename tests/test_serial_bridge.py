@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import errno
 import json
 import os
 import select
@@ -18,6 +19,10 @@ from unittest import mock
 
 from phonecluster import serial_bridge as sb
 from phonecluster.usb_hardening import generate_usb_isolation_rules
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 BY_ID = "usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_1234-if00-port0"
 
@@ -29,12 +34,6 @@ def _wait(pred, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.01)
     return pred()
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _recv_exact(sock: socket.socket, n: int, timeout: float = 10.0) -> bytes:
@@ -153,6 +152,41 @@ class TestRelay(unittest.TestCase):
         self.assertEqual(_read_fd_exact(self.radio, 4), b"ping")
 
 
+    def test_a_stick_pulled_out_while_it_is_opened_does_not_end_the_bridge(self) -> None:
+        import termios
+
+        real, failed = termios.tcsetattr, threading.Event()
+
+        def pulled_out(*args):
+            if not failed.is_set():
+                failed.set()
+                raise termios.error(5, "Input/output error")
+            return real(*args)
+
+        with mock.patch("termios.tcsetattr", pulled_out):
+            self.start()
+        self.assertTrue(failed.is_set())
+
+    def test_a_shortage_of_files_does_not_keep_the_processor_busy(self) -> None:
+        self.start()
+        real, tries, waits = socket.socket.accept, [], []
+        real_wait = self.stop.wait
+
+        def accept(sock):
+            if len(tries) < 3:
+                tries.append(1)
+                raise OSError(errno.EMFILE, "Too many open files")
+            return real(sock)
+
+        with mock.patch.object(socket.socket, "accept", accept), \
+                mock.patch.object(self.stop, "wait", lambda t=None: waits.append(t) or real_wait(0)):
+            sock = self.connect()
+            self.assertTrue(_wait(lambda: self.bridge.stats["clients"] == 1))
+        self.assertEqual(len(waits), 3)
+        os.write(self.radio, b"hi")
+        self.assertEqual(_recv_exact(sock, 2), b"hi")
+
+
 class TestConfigAndHelpers(unittest.TestCase):
     def test_device_references(self) -> None:
         self.assertEqual(sb.normalize_device("ttyUSB0"), "/dev/ttyUSB0")
@@ -173,7 +207,7 @@ class TestConfigAndHelpers(unittest.TestCase):
             sb.parse_allow(["10.77.0.0/99"])
 
     def test_cluster_nodes_are_allowed_by_default(self) -> None:
-        cfg = SimpleNamespace(nodes=[SimpleNamespace(host="10.77.1.2"), SimpleNamespace(host="phone2.lan"),
+        cfg = SimpleNamespace(nodes=[SimpleNamespace(host="10.77.1.2", wifi_host="192.168.1.41"), SimpleNamespace(host="phone2.lan"),
                                      SimpleNamespace(host="unresolvable.invalid")])
 
         def resolver(host, _port):
@@ -181,7 +215,7 @@ class TestConfigAndHelpers(unittest.TestCase):
                 return [(None, None, None, None, ("192.168.1.42", 0))]
             raise OSError("no such host")
 
-        self.assertEqual(sb.cluster_node_addresses(cfg, resolver=resolver), ["127.0.0.1", "::1", "10.77.1.2", "192.168.1.42"])
+        self.assertEqual(sb.cluster_node_addresses(cfg, resolver=resolver), ["127.0.0.1", "::1", "10.77.1.2", "192.168.1.41", "192.168.1.42"])
 
     def test_saved_bridges_round_trip_and_conflicts_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -295,6 +329,19 @@ class TestStatusAndSupervisor(unittest.TestCase):
                 stop.set()
                 th.join(timeout=15)
             self.assertEqual(sup.running, {})
+
+    def test_a_port_in_use_at_the_start_is_tried_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.create_server(("127.0.0.1", 0)) as other:
+            port = other.getsockname()[1]
+            board = sb.StatusBoard(Path(tmp) / "status.json")
+            sup = sb.BridgeSupervisor(["127.0.0.1"], status=board, retry_sec=0.05, dev_root=Path(tmp) / "dev")
+            self.addCleanup(sup.stop_all)
+            sup.sync([sb.BridgeConfig(name="zigbee", device="/dev/ttyUSB0", port=port, bind="127.0.0.1")])
+            state = lambda: sb.read_status(Path(tmp) / "status.json")["bridges"].get("zigbee", {}).get("state")  # noqa: E731
+            self.assertTrue(_wait(lambda: state() == "cannot open"))
+            other.close()
+            self.assertTrue(_wait(lambda: state() == "waiting for the adapter"))
+            sup.stop_all()
 
     def test_dashboard_view_and_add_remove_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

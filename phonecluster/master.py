@@ -2310,12 +2310,12 @@ class MasterController:
             LOG.warning("Battery guard evaluation error: %s", exc)
             bat_reports = {}
         try:
-            if self.charge_loop._get_config().enabled:
+            if self.charge_loop.anything_to_do():
                 self.charge_loop.tick(snapshots)
         except Exception as exc:
             LOG.warning("Charge-loop tick error: %s", exc)
         try:
-            if self.wan_failover._get_config().enabled:
+            if self.wan_failover.anything_to_do():
                 self.wan_failover.tick(snapshots=snapshots)
         except Exception as exc:
             LOG.warning("WAN failover tick error: %s", exc)
@@ -2336,6 +2336,8 @@ class MasterController:
                 self.offsite.tick()
             except Exception as exc:
                 LOG.warning("Offsite copy tick error: %s", exc)
+            if self._battery_ingress_manager is not None:
+                self._battery_ingress_manager.check_certificates_daily()
         try:
             if any(
                 snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")

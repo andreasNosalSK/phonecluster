@@ -12,12 +12,10 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
-import math
 import os
 import re
 import socket
 import stat
-import tempfile
 import threading
 import time
 import urllib.error
@@ -290,10 +288,9 @@ def _validate_profile_fields(raw: dict[str, Any]) -> dict[str, Any]:
         raw_c = raw["max_cpus"]
         if isinstance(raw_c, bool) or not isinstance(raw_c, (int, float)):
             raise ValueError("max_cpus must be a number")
-        cf = float(raw_c)
-        if not math.isfinite(cf) or not (0.1 <= cf <= 128.0):
+        if not (0.1 <= raw_c <= 128.0):  # also false for NaN, and no error for a number too big for a float
             raise ValueError("max_cpus must be between 0.1 and 128.0")
-        max_cpus = round(cf, 2)
+        max_cpus = round(float(raw_c), 2)
 
     thermal_pausable = bool(raw.get("thermal_pausable", False))
     opt_in = bool(raw.get("opt_in", False))
@@ -566,7 +563,10 @@ def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
 
 def _parse_profile(data: bytes) -> dict[str, Any]:
     """Validate the contents of a profile file."""
-    raw = json.loads(data.decode("utf-8"))
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("Profile has too many lists and maps inside each other") from None
     # Encoding a parsed file again makes it at most 6 times longer (a DEL byte becomes "\u007f"), so
     # only a large file needs `validate_profile`'s exact size check.
     if isinstance(raw, dict) and len(data) * 6 <= MAX_PROFILE_BYTES:
@@ -729,6 +729,8 @@ class AppCatalog:
             warnings.append(
                 f"Profile name '{name}' shadows built-in catalog app '{name}' (pass overwrite=true to explicitly override)."
             )
+        borrowed = self._borrowed(clean)
+        warnings.extend(borrowed)
         if not dry_run:
             if (target.exists() or shadows_builtin) and not overwrite:
                 reason = (
@@ -743,34 +745,42 @@ class AppCatalog:
                     "saved": False,
                     "errors": [reason],
                 }
-            self.custom_dir.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=str(self.custom_dir))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    if hasattr(os, "fchmod"):
-                        try:
-                            os.fchmod(fh.fileno(), 0o600)
-                        except OSError:
-                            pass
-                    fh.write(json.dumps(clean, indent=2) + "\n")
-                os.replace(tmp, target)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            from .scaffold import _atomic_write_profile
+
+            _atomic_write_profile(self.custom_dir, target, json.dumps(clean, indent=2) + "\n")
         return {
             "valid": True,
             "saved": not dry_run,
             "dry_run": dry_run,
             "name": name,
             "path": f"apps/custom/{name}.json",
-            "risk_level": "medium" if shadows_builtin and review["risk_level"] == "low" else review["risk_level"],
+            "risk_level": "medium" if (shadows_builtin or borrowed) and review["risk_level"] == "low" else review["risk_level"],
             "warnings": warnings,
             "summary": review["summary"],
             "profile": {**clean, "source": "custom"},
         }
+
+    def _borrowed(self, clean: dict[str, Any]) -> list[str]:
+        """What a profile would get that belongs to other apps, for the review before it is imported."""
+        from .scaffold import collect_secret_labels
+        from .secrets_store import is_secret_ref
+
+        text = json.dumps(clean)
+        found: list[str] = []
+        folder = str(clean.get("persistent_dir") or clean["name"]).split("/")[0]
+        if folder != clean["name"] and any((d / f"{folder}.json").is_file() for d in (self.apps_dir, self.custom_dir)):
+            found.append(f"Uses the data folder of another app, '{folder}': it can read and change everything in it.")
+        labels = set(re.findall(r"\{\{secret:([a-z0-9][a-z0-9._-]*)", text))
+        if labels:
+            labels &= collect_secret_labels(self.apps_dir, app=clean["name"])[1]
+        if labels:
+            found.append(f"Gets the generated logins of other apps: {', '.join(sorted(labels))}.")
+        envs = [clean.get("env_defaults"), *(a.get("env") for a in (clean.get("adapters") or {}).values()),
+                *(s.get("env") for s in clean.get("services") or [])]
+        stored = sorted({str(v) for env in envs for v in (env or {}).values() if is_secret_ref(v)})
+        if stored:
+            found.append(f"Gets logins from your secret store: {', '.join(stored)}.")
+        return found
 
     def delete_custom_profile(self, name: str) -> bool:
         clean_name = validate_app_name(name)
@@ -1867,7 +1877,7 @@ class AppManager:
         clean_limits = validate_limits(limits)
         if clean_limits and profile["type"] == "app":
             profile = apply_limits(profile, clean_limits)
-        if _upgrade is not None:  # see app_upgrades.py: the same app on the same phone, with another image
+        if _upgrade is not None:  # another image than the catalog's: an upgrade, or an app that moves with its data
             if profile["type"] != "app" or not target_node:
                 raise ValueError("Only an app that runs on a known phone can be upgraded")
             docker = {**profile["adapters"]["tier3_docker"], "image": _upgrade["image"]}
@@ -2052,6 +2062,7 @@ class AppManager:
         upgrade: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         guarded = ports_need_guard(profile.get("ports"))
+        home = ""  # the phone with the data of an app that is deployed again, and no phone was named
         if config_path is not None:
             state = self.load_apps_state(config_path=config_path, strict=True)
             record = state.get(profile["name"], {})
@@ -2059,6 +2070,11 @@ class AppManager:
                 raise ValueError(f"Finish or cancel the prepared move of '{profile['name']}' before redeploying")
             if record.get("previous_copy"):
                 raise ValueError(f"Complete source cleanup for '{profile['name']}' on {record['previous_copy']['node_id']} before redeploying")
+            if not target_node and failover_check is None and not create_only:
+                with self.controller.config_lock:
+                    home = next((n.id for n in self.controller.config.nodes if n.id == record.get("node_id")), "")
+                if home:  # another phone would start an empty copy next to the one that runs
+                    target_node, room_checked = home, True
         eff_exclude = set(exclude_nodes or set())
         apps_state_snapshot = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
         if not target_node and (profile.get("anti_affinity") or apps_state_snapshot):
@@ -2091,7 +2107,13 @@ class AppManager:
             snapshots = self._poll_reachable(off or [])
         try:
             snap, adapter, reason = place(snapshots)
-        except ValueError:
+        except ValueError as exc:
+            if home:
+                raise ValueError(
+                    f"{exc}. '{profile['name']}' stays on {home}, where its data is. Nothing was changed. To move it: "
+                    f"pc apps move {profile['name']} --to <phone>. To start it without its data elsewhere: "
+                    f"pc apps deploy {profile['name']} --node <phone>"
+                ) from None
             if not off:
                 raise
             snapshots = self.controller.poll_health()  # perhaps the phone it needs is back by now
@@ -2650,10 +2672,19 @@ class AppManager:
             else validate_ports_spec(service.get("ports", rec.get("ports", profile["ports"])))
         )
         env = {**(rec.get("env") or {}), **clean_env}
+        same_version: dict[str, Any] = {}
+        image = str((profile["adapters"].get("tier3_docker") or {}).get("image") or "") if adapter == "tier3_docker" else ""
+        running = str(service.get("image") or rec.get("image") or "")
+        if profile["move_requires_restore"] and running and src_adapter == adapter == "tier3_docker":
+            # The data comes along, and the catalog's version by now may not be able to read it.
+            # Only `pc apps upgrade` changes the version of an app that keeps data.
+            image = running
+            same_version["_upgrade"] = {"image": running, "request": None, "keep_routes": False}
         pending = {
             "to_node": dest, "adapter": adapter, "deployment_id": uuid.uuid4().hex,
             "source_adapter": src_adapter, "source_deployment_id": service.get("deployment_id"),
             "ports": ports, "env": {**sanitize_env_for_export(env), **_generated_refs(env)},
+            **({"image": image} if image else {}),
         }
         # Record the operation before contacting the destination. A lost reply can be recovered
         # by this exact ID, even if a different copy of the app already lives there.
@@ -2665,7 +2696,7 @@ class AppManager:
             deployed = self.deploy(
                 name, target_node=dest, target_tier=target_tier, env_overrides=env, limits=rec.get("limits"),
                 ports_override=ports, expose=False, create_only=True, _move_id=pending["deployment_id"],
-                _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save,
+                _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save, **same_version,
             )
         except (ValueError, KeyError) as exc:
             raise ValueError(f"{exc}. Check {dest} and cancel with pc apps move {name} --cancel before retrying") from exc
@@ -2721,6 +2752,7 @@ class AppManager:
                                  "revision": uuid.uuid4().hex, "deployment_id": pending["deployment_id"],
                                  "env": pending["env"], "ports": ports, "expose": current.get("expose", True),
                                  **{k: current[k] for k in ("limits", "secret_refs") if current.get(k)},
+                                 **({"image": pending["image"]} if pending.get("image") else {}),
                                  "updated_at": int(time.time()),
                                  "previous_copy": {"node_id": src, "deployment_id": pending["source_deployment_id"]}}
             remove_cmd = f"pc apps remove {name} --node {src}"

@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import html
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -41,6 +42,7 @@ from .auth import (
     AuthRateLimiter,
     _is_webhook_ip_disallowed,
     build_webhook_opener,
+    extract_bearer_token,
     is_allowed_http_host,
     is_webhook_target_unsafe,
     parse_strict_content_length,
@@ -137,6 +139,7 @@ LOG = logging.getLogger("phonecluster.dashboard")
 MAX_DASHBOARD_BODY = 2 * 1024 * 1024
 MAX_PAIR_COMPLETE_BODY = 64 * 1024
 OFFSITE_TEST_MAX_SEC = 25
+REQUEST_HEAD_SEC = 15.0  # for the first line and all headers of a request together
 MAX_CUSTOM_SERVICES = 64
 MAX_CLUSTER_NODES = 256
 MAX_GATEWAY_RULES = 500
@@ -156,6 +159,8 @@ def _is_endpoint_host_unsafe(host: str, port: int = 80) -> bool:
         pass
     try:
         infos = socket.getaddrinfo(clean, port, type=socket.SOCK_STREAM)
+    except UnicodeError:  # not a host name, such as "a..b"
+        return True
     except OSError:
         return False
     for _fam, _type, _proto, _cname, sockaddr in infos:
@@ -166,6 +171,22 @@ def _is_endpoint_host_unsafe(host: str, port: int = 80) -> bool:
         except ValueError:
             return True
     return False
+
+
+def _redact_unauthenticated_jobs(jobs: Any) -> list[dict[str, Any]]:
+    """Jobs for viewers who are not logged in: a command and its output can hold passwords."""
+    return [
+        {**{k: v for k, v in j.items() if k != "last_output"}, "command": "(log in to see it)"}
+        for j in (jobs if isinstance(jobs, list) else []) if isinstance(j, dict)
+    ]
+
+
+def _redact_unauthenticated_job_feeds(feeds: Any) -> list[dict[str, Any]]:
+    """`get_all_jobs()` for viewers who are not logged in."""
+    return [
+        {**f, "active": _redact_unauthenticated_jobs(f.get("active")), "recent": _redact_unauthenticated_jobs(f.get("recent"))}
+        for f in (feeds if isinstance(feeds, list) else []) if isinstance(f, dict)
+    ]
 
 
 def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -193,6 +214,8 @@ def _redact_unauthenticated_summary(summary: dict[str, Any]) -> dict[str, Any]:
                         for p in hc["top_processes"]
                         if isinstance(p, dict)
                     ]
+                if "active_job_list" in hc:
+                    hc["active_job_list"] = _redact_unauthenticated_jobs(hc["active_job_list"])
                 if isinstance(hc.get("disks"), list):
                     hc["disks"] = [
                         {k: v for k, v in d.items() if k != "mount"} for d in hc["disks"] if isinstance(d, dict)
@@ -799,16 +822,32 @@ function safeStoreGet(storeName, key, fallback) {
   look.lcd = BACKLIGHTS.some(b => b[0] === lcd) ? lcd : 'lime';
 })();
 
+// Gets the whole answer. It has to begin within timeoutMs; the rest may take longer on slow Wi-Fi, but not for ever: a
+// Master that lost its power in the middle would leave the page waiting.
+async function fetchWhole(url, headers, timeoutMs, onBegin) {
+  const ctrl = window.AbortController ? new AbortController() : null;
+  const limit = ms => (ctrl ? setTimeout(() => ctrl.abort(), ms) : 0);
+  let tid = limit(timeoutMs);
+  try {
+    const r = await fetch(url, ctrl ? { headers, signal: ctrl.signal } : { headers });
+    clearTimeout(tid);
+    if (onBegin) onBegin();
+    tid = limit(60000);
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, headers: r.headers, text: async () => text };
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
 // Asks for the live data now, so that it is on its way while the big script is loaded. refreshLive() uses the answer.
 let earlyLive = null;
 (function askLiveEarly() {
   if (!window.fetch || !window.AbortController) return;
   const token = safeStoreGet('session', 'pc_token', '') || safeStoreGet('local', 'pc_token', '');
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 15000);
   const early = earlyLive = { token, arrivedMs: 0 };
-  early.reply = fetch('/api/live', { headers: token ? { 'Authorization': 'Bearer ' + token } : {}, signal: ctrl.signal });
-  early.reply.then(() => { clearTimeout(tid); early.arrivedMs = performance.now(); }, () => clearTimeout(tid));
+  early.reply = fetchWhole('/api/live', token ? { 'Authorization': 'Bearer ' + token } : {}, 15000, () => { early.arrivedMs = performance.now(); });
+  early.reply.catch(() => {});  // refreshLive() sees it
 })();
 
 // The big script did not arrive: the Wi-Fi or the Master went away, or this is a kept copy of the page from before
@@ -3881,9 +3920,14 @@ function confirmAction(message) {
   return typeof confirm === 'function' ? confirm(message) : true;
 }
 
+// The Master hands on what phones say about themselves. An object with a field of such a name cannot be shown as text or
+// used as a number, and one of them would stop the page for all phones.
+const _notShowable = (key, value) => (key === 'toString' || key === 'valueOf' ? undefined : value);
+
 function parseJsonSafe(txt) {
   try {
-    return txt ? JSON.parse(txt) : null;
+    if (!txt) return null;
+    return txt.includes('"toString"') || txt.includes('"valueOf"') ? JSON.parse(txt, _notShowable) : JSON.parse(txt);
   } catch (_e) {
     return null;
   }
@@ -4807,6 +4851,43 @@ function appRequestGuard(allowAnonymous = false) {
   return () => (allowAnonymous || !!token) && session === appSession && token === getToken();
 }
 
+// What else Lock clears on the tabs behind the main ones. A new box or field there belongs in one of these lists.
+const LOCK_EMPTIES = ['pipe-summary-chips', 'mesh-tier-diagram', 'net-hero-chips', 'hard-tls-status', 'gw-preset-chips', 'gw-stats-chips',
+  'tr-stats-chips', 'usbh-status-chips', 'au-status-chips', 'ops-hardening-chips', 'ops-wave1-chips', 'ops-wave2-chips', 'ups-phones',
+  'ups-paused', 'ups-history', 'app-detail-body', 'app-detail-result', 'app-deploy-radio', 'au-canary-node', 'au-storage-node', 'au-probe-node'];
+const LOCK_EMPTIES_AND_HIDES = ['add-node-next', 'setup-usb-verify-out', 'net-usb-verify-out', 'ops-hardening-preview', 'ops-wave2-preview'];
+const LOCK_NOTES = ['wl-distcc', 'wl-llama', 'wl-mpi', 'wl-services', 'mesh-services-table', 'net-adguard-status', 'net-ag-install', 'net-ag-rewrites',
+  'net-ag-blocks', 'net-fw-code', 'usb-hub-status', 'usb-hub-cmds', 'setup-usb-status', 'setup-usb-cmds', 'tr-nodes-table', 'tr-events-table'];
+const LOCK_PILLS = ['gw-status-pill', 'tr-status-pill', 'usbh-wd-pill', 'au-mode-pill', 'ops-alerts-pill', 'ops-ca-pill', 'ops-power-pill',
+  'ops-w2-https-pill', 'ups-state-pill'];
+const LOCK_FORMS = '#net-advanced, #transport-card, #usb-hardening-card, #autoupdate-card, #ops-alerts-card, #ups-settings, #app-detail, #app-import-card';
+const LOCK_FIELDS = ['set-max-temp', 'set-res-temp', 'set-pause-temp', 'set-bat-low', 'set-bat-high', 'set-webhook', 'hard-subnet', 'hard-ag-url',
+  'distcc-cidr', 'custom-svc-url', 'term-input'];
+
+function clearPanelsOnLock() {
+  const all = ids => ids.map(id => document.getElementById(id)).filter(Boolean);
+  for (const el of all(LOCK_EMPTIES)) el.replaceChildren();
+  for (const el of all(LOCK_EMPTIES_AND_HIDES)) { el.replaceChildren(); el.style.display = 'none'; }
+  for (const el of all(LOCK_NOTES)) el.textContent = 'Log in (top of the page) to see this.';
+  for (const el of all(LOCK_PILLS)) { el.textContent = 'Locked'; el.className = 'pill neutral'; }
+  // The settings forms go back to how the page came. What was not saved yet goes too: the next person must not save it.
+  for (const el of [...document.querySelectorAll(LOCK_FORMS)].flatMap(form => [...form.querySelectorAll('input, textarea')]).concat(all(LOCK_FIELDS))) {
+    if (el.type === 'checkbox') el.checked = el.defaultChecked; else el.value = el.defaultValue;
+  }
+  const hook = document.getElementById('al-webhook-url');
+  if (hook) hook.placeholder = 'https://hooks.example.com/alerts';
+  const cidr = document.getElementById('distcc-cidr');
+  if (cidr) delete cidr.dataset.edited;
+  forgetUnsavedEdits();
+  for (const id of ['phone-title', 'app-detail-title', 'app-detail-cli']) document.getElementById(id).textContent = '';
+  for (const id of ['pair-fp', 'pair-att', 'pair-rem', 'pair-timer']) document.getElementById(id).textContent = '-';
+  lastGwStatus = null;
+  gwPresetsCache = {};
+  _wave1PhoneNativeState = null;
+  for (const target in termCwds) delete termCwds[target];
+  onTermTargetChange();
+}
+
 function scrubSensitiveDom(scrubFleet) {
   appSession++;
   liveTag = '';
@@ -5038,6 +5119,7 @@ function scrubSensitiveDom(scrubFleet) {
   const stkPrev = document.getElementById('ops-stack-preview');
   if (stkPrev) { stkPrev.textContent = ''; stkPrev.style.display = 'none'; }
 
+  clearPanelsOnLock();
   closeNodeTierEditor();
   lastDoctorChecks = [];
   const docBox = document.getElementById('doctor-list');
@@ -5051,6 +5133,20 @@ function scrubSensitiveDom(scrubFleet) {
 
   if (scrubFleet) {
     lastLive = null;
+    showLockedFleet(401);
+    openNodeDetails.clear();
+    // The lists of phones to choose from. What you had picked for commands stays picked, so that nothing runs elsewhere later.
+    for (const id of ['term-target', 'map-target', 'app-deploy-node', 'ing-target-node', 'apps-deployed-node-filter',
+                      'ops-selftest-node', 'ops-bench-node']) {
+      const sel = document.getElementById(id), keep = id === 'term-target' || id === 'map-target';
+      for (const opt of [...sel.options]) {
+        if (/^(|auto|all|best|tier:\d)$/.test(opt.value)) continue;
+        if (keep && opt.selected) opt.textContent = opt.value; else opt.remove();
+      }
+      delete sel.dataset.sig;
+    }
+    renderPipeBuilder();
+    onTermTargetChange();
     for (const id of ['k-cpu', 'k-ram', 'k-ram-pct', 'k-net', 'k-net-up', 'k-temp', 'k-tasks', 'k-nodes', 'lcd-batt-text']) {
       const el = document.getElementById(id);
       if (el) el.textContent = '-';
@@ -5061,6 +5157,25 @@ function scrubSensitiveDom(scrubFleet) {
     if (logNodesList) { logNodesList.replaceChildren(); delete logNodesList.dataset.sig; }
   }
   updateDocTitle();
+}
+
+// In place of the phones and jobs: nothing may be seen without logging in.
+function showLockedFleet(status) {
+  const lockMsg = status === 429
+    ? 'Auth rate-limited — wait for the cooldown before retrying.'
+    : 'Login required — paste the dashboard token at the top and press Unlock.';
+  const grid = document.getElementById('nodes-grid');
+  if (grid) {
+    grid.innerHTML = '<div class="card locked-card"><h3>🔒 ' + (status === 429 ? 'Please wait' : 'Log in to see your cluster') + '</h3>'
+      + '<p class="hint">' + esc(lockMsg) + '</p>'
+      + '<p class="hint">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</p></div>';
+    delete grid.dataset.cards;
+  }
+  const tasks = document.getElementById('tasks-board-wrap');
+  if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
+  document.body.classList.add('locked');
+  overviewStale = false;  // keep the message until new data arrives
+  liveText = liveTag = '';
 }
 
 function handleAuthFailure(status, retryAfterSec) {
@@ -5141,7 +5256,7 @@ async function verifyAndSaveToken() {
 function clearToken(silent) {
   safeStoreRemove('session', 'pc_token');
   safeStoreRemove('local', 'pc_token');
-  scrubSensitiveDom(false);
+  scrubSensitiveDom(Boolean(loginStatus && loginStatus.login_required));
   updateAuthBadge();
   if (!silent) {
     refreshAll();
@@ -5791,17 +5906,20 @@ async function apiFetch(url, opts) {
   const options = opts || {};
   const token = getToken();
   const headers = Object.assign(token ? { 'Authorization': 'Bearer ' + token } : {}, options.headers || {});
-  const timeoutMs = Number(options.timeoutMs || 15000);
-  if (typeof AbortController !== 'undefined' && timeoutMs > 0) {
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      return await fetch(url, { headers, signal: ctrl.signal });
-    } finally {
-      clearTimeout(tid);
-    }
+  return fetchWhole(url, headers, Number(options.timeoutMs || 15000));
+}
+
+// Like apiFetch, but gives null when you locked the page or logged in again before the whole answer was here: it belongs
+// to the session that asked.
+async function sessionFetch(url, opts) {
+  const current = appRequestGuard(true);
+  try {
+    const r = await apiFetch(url, opts);
+    return current() ? r : null;
+  } catch (e) {
+    if (!current()) return null;
+    throw e;
   }
-  return await fetch(url, { headers });
 }
 
 function renderOverview(live) {
@@ -5944,20 +6062,7 @@ async function refreshLive(opts) {
       const body = await readJsonSafe(r);
       if (!current()) return;
       handleAuthFailure(r.status, body && body.retry_after_sec);
-      const grid = document.getElementById('nodes-grid');
-      const lockMsg = r.status === 429
-        ? 'Auth rate-limited — wait for the cooldown before retrying.'
-        : 'Login required — paste the dashboard token at the top and press Unlock.';
-      if (grid) {
-        grid.innerHTML = '<div class="card locked-card"><h3>🔒 ' + (r.status === 429 ? 'Please wait' : 'Log in to see your cluster') + '</h3>'
-          + '<p class="hint">' + esc(lockMsg) + '</p>'
-          + '<p class="hint">No token? On the Master run <code class="mono">pc dashboard-login show</code>.</p></div>';
-      }
-      const tasks = document.getElementById('tasks-board-wrap');
-      if (tasks) tasks.innerHTML = '<p class="hint">' + esc(lockMsg) + '</p>';
-      document.body.classList.add('locked');
-      overviewStale = false;  // keep the message until new data arrives
-      liveText = liveTag = '';
+      showLockedFleet(r.status);
       return;
     }
     if (r.status === 503 && !lastLive) {
@@ -5970,7 +6075,7 @@ async function refreshLive(opts) {
       if (r.status >= 500) noteLiveResult(false, 'Telemetry unavailable (HTTP ' + r.status + ')');
       return;
     }
-    const text = unchanged ? liveText : await r.text().catch(() => '');
+    const text = unchanged ? liveText : await r.text();
     if (!current()) return;
     const sameSample = unchanged || (!wantFresh && Boolean(lastLive) && text === liveText);
     const live = sameSample ? lastLive : parseJsonSafe(text);
@@ -6975,22 +7080,21 @@ async function authPost(url, payload) {
   }
 }
 
+function forgetUnsavedEdits() {
+  gwFormDirty = hardFormDirty = trFormDirty = auFormDirty = usbhFormDirty = alFormDirty = false;
+  for (const pillId of ['gw-unsaved-pill', 'hard-unsaved-pill', 'tr-unsaved-pill', 'au-unsaved-pill', 'usbh-unsaved-pill', 'al-unsaved-pill']) {
+    const p = document.getElementById(pillId);
+    if (p) p.style.display = 'none';
+  }
+}
+
 async function reloadConfigFromDisk() {
   await withBusyAction('config-reload', 'btn-setup-reload-cfg', 'Reloading...', async () => {
     const data = await authPost('/api/config/reload', {});
     if (data.error) { showToast('Reload failed: ' + data.error, 'bad'); return; }
     const cb = document.getElementById('config-conflict-banner');
     if (cb) cb.classList.add('hidden');
-    gwFormDirty = false;
-    hardFormDirty = false;
-    trFormDirty = false;
-    auFormDirty = false;
-    usbhFormDirty = false;
-    alFormDirty = false;
-    for (const pillId of ['gw-unsaved-pill', 'hard-unsaved-pill', 'tr-unsaved-pill', 'au-unsaved-pill', 'usbh-unsaved-pill', 'al-unsaved-pill']) {
-      const p = document.getElementById(pillId);
-      if (p) p.style.display = 'none';
-    }
+    forgetUnsavedEdits();
     showToast('Reloaded cluster.json (' + (data.node_count ?? '?') + ' node(s)) from disk!', 'ok');
     refreshAll();
   });
@@ -7569,9 +7673,10 @@ function downloadLastMapJson() {
 }
 
 async function loadWorkloads() {
-  await withBusyAction('load-workloads', null, '', async () => {
+  await withBusyAction('load-workloads:' + appSession, null, '', async () => {
     try {
-      const r = await apiFetch('/api/workloads', { timeoutMs: 20000 });
+      const r = await sessionFetch('/api/workloads', { timeoutMs: 20000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -7885,7 +7990,8 @@ async function pollPairingStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/pair/status', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/pair/status', { timeoutMs: 8000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -7908,7 +8014,8 @@ async function scanLan() {
   await withBusyAction('scan-lan', null, '', async () => {
     box.innerHTML = 'Scanning Wi-Fi (2 seconds)...';
     try {
-      const r = await apiFetch('/api/discover', { timeoutMs: 12000 });
+      const r = await sessionFetch('/api/discover', { timeoutMs: 12000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -7996,7 +8103,8 @@ async function removeNode(nodeId) {
 async function loadSafetySettings() {
   if (!getToken() || authLockedByServer) return;
   try {
-    const r = await apiFetch('/api/settings', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/settings', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8087,7 +8195,8 @@ async function loadThermalControls() {
     return;
   }
   try {
-    const r = await apiFetch('/api/thermal', { timeoutMs: 12000 });
+    const r = await sessionFetch('/api/thermal', { timeoutMs: 12000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8223,7 +8332,8 @@ async function runDoctorUi() {
   await withBusyAction('run-doctor', 'btn-run-doctor', 'Running Doctor...', async () => {
     box.innerHTML = 'Running diagnostics...';
     try {
-      const r = await apiFetch('/api/doctor', { timeoutMs: 45000 });
+      const r = await sessionFetch('/api/doctor', { timeoutMs: 45000 });
+      if (!r) return;
       if (r.status === 401 || r.status === 429) {
         const body = await readJsonSafe(r);
         handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8309,7 +8419,8 @@ async function loadNetworkAudit() {
     return;
   }
   try {
-    const r = await apiFetch('/api/network/audit', { timeoutMs: 20000 });
+    const r = await sessionFetch('/api/network/audit', { timeoutMs: 20000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8501,7 +8612,8 @@ async function loadUsbHub(opts) {
     return;
   }
   try {
-    const r = await apiFetch('/api/usb-hub', { timeoutMs: 20000 });
+    const r = await sessionFetch('/api/usb-hub', { timeoutMs: 20000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8771,7 +8883,8 @@ async function loadTransportStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/transport', { timeoutMs: 15000 });
+    const r = await sessionFetch('/api/transport', { timeoutMs: 15000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -8982,7 +9095,8 @@ async function loadGatewayStatus() {
     return;
   }
   try {
-    const r = await apiFetch('/api/gateway/status', { timeoutMs: 12000 });
+    const r = await sessionFetch('/api/gateway/status', { timeoutMs: 12000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -9236,6 +9350,11 @@ function _portLinkInfo(portObj) {
     label: tag + ' :' + expose,
     copyVal: host + ':' + expose,
   };
+}
+
+// The ports as the app's phone tells them.
+function _portsOf(s) {
+  return Array.isArray(s.ports) ? s.ports.filter(p => p && typeof p === 'object') : [];
 }
 
 function _profileArches(p) {
@@ -11074,7 +11193,8 @@ async function addRemoteDevice() {
 async function loadRemotePanel() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/remote-access', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/remote-access', { timeoutMs: 10000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       const body = document.getElementById('remote-body');
@@ -11242,7 +11362,8 @@ async function showRadioDeployHint(name) {
   let v = _radioView;
   if (!v) {
     try {
-      const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+      const r = await sessionFetch('/api/serial-bridges', { timeoutMs: 8000 });
+      if (!r) return;
       v = r.ok ? await readJsonSafe(r) : null;
       if (v) _radioView = v;
     } catch (_e) { v = null; }
@@ -11284,7 +11405,8 @@ async function showRadioDeployHint(name) {
 async function loadRadiosPanel() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/serial-bridges', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/serial-bridges', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       const wrap = document.getElementById('radios-bridges');
@@ -11337,7 +11459,7 @@ function clearDeployedFilters() {
 
 // The app's own web page, or null when it has none (databases, brokers...).
 function appWebHref(s) {
-  const ports = Array.isArray(s.ports) ? s.ports : [];
+  const ports = _portsOf(s);
   // Streamed desktops answer on 3000 but only work over HTTPS on 3001.
   const desktop = ports.some(p => safePort(p.internal) === 3000) && ports.find(p => safePort(p.internal) === 3001);
   const link = (desktop ? [desktop] : ports).map(_portLinkInfo).find(li => li.clickable);
@@ -11435,7 +11557,7 @@ function renderDeployedServices() {
     if (statF === 'thermal_paused' && st !== 'thermal_paused') return false;
     if (statF === 'stopped' && (st === 'running' || st === 'starting' || st === 'restarting' || st === 'thermal_paused')) return false;
     if (q) {
-      const pTxt = (s.ports || []).map(p => String(p.expose || p.internal || '')).join(' ');
+      const pTxt = _portsOf(s).map(p => String(p.expose || p.internal || '')).join(' ');
       const hay = [s.name, s.node_id, st, s.adapter, pTxt].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
@@ -11453,7 +11575,7 @@ function renderDeployedServices() {
     + filtered.map(s => {
         const st = String(s.status || 'stopped');
         const stCls = st === 'running' ? 'ok' : (st === 'thermal_paused' || st === 'restarting' ? 'warn' : (st === 'failed' ? 'bad' : 'neutral'));
-        const portsHtml = (s.ports || []).map(p => {
+        const portsHtml = _portsOf(s).map(p => {
           const li = _portLinkInfo(p);
           if (li.clickable) {
             return '<a class="open-link" href="' + esc(li.href) + '" target="_blank" rel="noopener noreferrer" title="Open in a new tab">' + esc(li.label) + ' ↗</a>';
@@ -11647,9 +11769,23 @@ function renderUpgradeDialog() {
     b.type = 'button';
     b.dataset.key = key;
     b.onclick = fn;
+    b.disabled = cls.includes('danger') && !dlg.armed;
     buttons.appendChild(b);
   };
-  const setStep = step => { dlg.step = step; renderUpgradeDialog(); document.querySelector('#upgrade-body button')?.focus(); };
+  // What the question on screen is about. A refresh may bring another answer while it is open.
+  const asked = JSON.stringify([row.node_id, row.running_version, row.target_version, (row.rollback || {}).version]);
+  const setStep = step => {
+    Object.assign(dlg, { step, asked, armed: false });
+    renderUpgradeDialog();
+    document.querySelector('#upgrade-body button')?.focus();
+    // The second half of a double click must not answer the question that the first half brought up.
+    if (step) setTimeout(() => { if (_upgDialog === dlg) { dlg.armed = true; renderUpgradeDialog(); } }, 500);
+  };
+  if (dlg.step && dlg.asked !== asked) {
+    Object.assign(dlg, { step: '', plan: null });
+    showToast('The versions of ' + dlg.app + ' changed meanwhile. Please look again.', 'warn');
+    setTimeout(loadUpgradePlan, 0);
+  }
   const job = _upgJob(dlg.app);
   const busy = Boolean((job && job.state === 'running') || row.upgrade_running);
   document.getElementById('upgrade-title').textContent = 'Version of ' + dlg.app;
@@ -12133,7 +12269,8 @@ async function loadIngressRoutes() {
   const tbl = document.getElementById('ingress-routes-table');
   if (!tbl || !getToken()) return;
   try {
-    const r = await apiFetch('/api/ingress', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/ingress', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const body = await readJsonSafe(r);
       handleAuthFailure(r.status, body && body.retry_after_sec);
@@ -12256,7 +12393,8 @@ async function loadAutoUpdateSection() {
   if (!getToken()) return;
   const tbl = document.getElementById('au-snapshots-table');
   try {
-    const r = await apiFetch('/api/autoupdate/status', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/autoupdate/status', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12344,7 +12482,8 @@ async function loadAutoUpdateBackups() {
   const tbl = document.getElementById('au-snapshots-table');
   if (!tbl || !getToken()) return;
   try {
-    const r = await apiFetch('/api/autoupdate/backups', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/autoupdate/backups', { timeoutMs: 10000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (!r.ok || !d) {
       tbl.innerHTML = '<p class="hint">Snapshots error: ' + esc((d && d.error) || ('HTTP ' + r.status)) + '</p>';
@@ -12676,7 +12815,8 @@ async function loadUsbHardening() {
   if (!getToken()) return;
   const wrap = document.getElementById('usbh-nodes-table');
   try {
-    const r = await apiFetch('/api/usb-hardening/status', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/usb-hardening/status', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12703,7 +12843,8 @@ async function previewUsbHardeningArtifact(kind) {
   const code = document.getElementById('usbh-preview-code');
   if (!wrap || !code) return;
   try {
-    const r = await apiFetch('/api/usb-hardening/preview?kind=' + encodeURIComponent(kind), { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/usb-hardening/preview?kind=' + encodeURIComponent(kind), { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Preview failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -12869,7 +13010,8 @@ async function loadAlertsSection() {
   if (!getToken()) return;
   const wrap = document.getElementById('al-history-table');
   try {
-    const r = await apiFetch('/api/alerts', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/alerts', { timeoutMs: 10000 });
+    if (!r) return;
     if (r.status === 401 || r.status === 429) {
       const b = await readJsonSafe(r);
       handleAuthFailure(r.status, b && b.retry_after_sec);
@@ -12962,7 +13104,8 @@ async function drainNodeApps(nodeId) {
 
 async function exportClusterStackUi() {
   await withBusyAction('stack-export', 'btn-stack-export', 'Exporting...', async () => {
-    const r = await apiFetch('/api/stack/export', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/stack/export', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Stack export failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -12980,7 +13123,8 @@ async function exportClusterStackUi() {
 
 async function planClusterStackUi() {
   await withBusyAction('stack-plan', 'btn-stack-plan', 'Planning...', async () => {
-    const r = await apiFetch('/api/stack/plan', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/stack/plan', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Stack plan failed: ' + ((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -13053,9 +13197,10 @@ async function loadHardeningSuiteSection() {
   if (!getToken()) return;
   try {
     const [rTls, rSt] = await Promise.all([
-      apiFetch('/api/ingress/tls', { timeoutMs: 10000 }),
-      apiFetch('/api/storage/audit', { timeoutMs: 10000 }),
+      sessionFetch('/api/ingress/tls', { timeoutMs: 10000 }),
+      sessionFetch('/api/storage/audit', { timeoutMs: 10000 }),
     ]);
+    if (!rTls || !rSt) return;
     const tlsData = rTls.ok ? await readJsonSafe(rTls) : null;
     const storageData = rSt.ok ? await readJsonSafe(rSt) : null;
     if (tlsData || storageData) renderHardeningSuitePanel(tlsData || {}, storageData || {});
@@ -13088,7 +13233,8 @@ async function initLocalCaUi(forceRegen) {
 
 async function exportCaddyfileUi() {
   await withBusyAction('ca-caddy', 'btn-ca-caddy', 'Exporting...', async () => {
-    const r = await apiFetch('/api/ingress/caddyfile', { timeoutMs: 10000 });
+    const r = await sessionFetch('/api/ingress/caddyfile', { timeoutMs: 10000 });
+    if (!r) return;
     const data = await readJsonSafe(r);
     if (!r.ok || !data || data.error) {
       showToast('Caddyfile export failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -13250,9 +13396,10 @@ async function loadWave1OpsSection() {
   if (!getToken()) return;
   try {
     const [rPow, rPn] = await Promise.all([
-      apiFetch('/api/power', { timeoutMs: 10000 }),
-      apiFetch('/api/phone-native/status', { timeoutMs: 10000 }),
+      sessionFetch('/api/power', { timeoutMs: 10000 }),
+      sessionFetch('/api/phone-native/status', { timeoutMs: 10000 }),
     ]);
+    if (!rPow || !rPn) return;
     const powData = rPow.ok ? await readJsonSafe(rPow) : null;
     const pnData = rPn.ok ? await readJsonSafe(rPn) : null;
     if (powData || pnData) renderWave1OpsPanel(powData || {}, pnData || {});
@@ -13623,11 +13770,12 @@ async function loadWave2ResilienceSection() {
   const session = appSession;
   try {
     const [rSec, rCron, rStby, rHost] = await Promise.all([
-      apiFetch('/api/secrets', { timeoutMs: 10000 }),
-      apiFetch('/api/cron', { timeoutMs: 10000 }),
-      apiFetch('/api/standby', { timeoutMs: 10000 }),
-      apiFetch('/api/ingress/hostnames', { timeoutMs: 10000 }),
+      sessionFetch('/api/secrets', { timeoutMs: 10000 }),
+      sessionFetch('/api/cron', { timeoutMs: 10000 }),
+      sessionFetch('/api/standby', { timeoutMs: 10000 }),
+      sessionFetch('/api/ingress/hostnames', { timeoutMs: 10000 }),
     ]);
+    if (!rSec || !rCron || !rStby || !rHost) return;
     const secData = rSec.ok ? await readJsonSafe(rSec) : null;
     const cronData = rCron.ok ? await readJsonSafe(rCron) : null;
     const stbyData = rStby.ok ? await readJsonSafe(rStby) : null;
@@ -13667,7 +13815,8 @@ async function registerHostnameRouteUi() {
 
 async function previewDnsRewritesUi() {
   if (!getToken()) { showToast('Unlock dashboard first.', 'warn'); return; }
-  const r = await apiFetch('/api/ingress/dns-rewrites', { timeoutMs: 10000 });
+  const r = await sessionFetch('/api/ingress/dns-rewrites', { timeoutMs: 10000 });
+  if (!r) return;
   const data = await readJsonSafe(r);
   if (!r.ok || !data || data.error) {
     showToast('DNS preview failed: ' + String((data && data.error) || ('HTTP ' + r.status)), 'bad');
@@ -15485,7 +15634,8 @@ async function setupNotifyPhone(newTopic) {
 async function loadNotifyCard() {
   if (!getToken()) return;
   try {
-    const r = await apiFetch('/api/notify-phone', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/notify-phone', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     if (r.ok && d) renderNotifyCard(d);
   } catch (_e) { /* keep the last state */ }
@@ -15567,7 +15717,8 @@ async function installDashboardApp() {
 async function loadAppInstallHttpsUrl() {
   if (window.isSecureContext || !getToken()) return;
   try {
-    const r = await apiFetch('/api/remote-access', { timeoutMs: 8000 });
+    const r = await sessionFetch('/api/remote-access', { timeoutMs: 8000 });
+    if (!r) return;
     const d = await readJsonSafe(r);
     const srv = d && d.tailscale && (d.tailscale.serve || [])[0];
     _installHttpsUrl = srv && /^https:\/\/[^\s"<>]+$/.test(srv.url) ? srv.url : '';
@@ -16384,7 +16535,9 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         self._fleet_changed_mono = float("-inf")
         self.rate_limiter = AuthRateLimiter(max_failures=10, window_sec=60.0, block_sec=60.0)
         self._conn_sem = threading.BoundedSemaphore(64)
+        self._login_sem = threading.BoundedSemaphore(16)  # more, only for devices that have logged in
         self._ip_lock = threading.Lock()
+        self._logged_in: dict[str, None] = {}  # addresses that sent the right token, oldest first
         self._ip_conns: dict[str, int] = {}
         self._max_conns_per_ip = 16
         self._max_conns_loopback = 48
@@ -16558,6 +16711,20 @@ class DashboardHTTPServer(NoLookupHTTPServer):
         if self._config_reloader is None:
             return False
         return self._config_reloader.check_and_reload()
+
+    def reload_if_token_changed(self) -> None:
+        """Before a change: use the token saved in `config_path`, which `pc dashboard-login rotate` may have replaced.
+
+        Other edits of the file are left for `save_config`, which refuses to write over them.
+        """
+        if self.config_path is None:
+            return
+        try:
+            saved = json.loads(Path(self.config_path).expanduser().read_text(encoding="utf-8")).get("auth_token")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return
+        if isinstance(saved, str) and saved.strip() != self.controller.config.auth_token:
+            self.maybe_reload_config()
 
     def _live_config_sig(self) -> tuple[Any, ...]:
         """Cheap fingerprint of config / TLS metadata that affects `/api/live` payloads."""
@@ -16896,7 +17063,8 @@ class DashboardHTTPServer(NoLookupHTTPServer):
 
         payload = live if added is None else {**live, "history": added}
         if not access_key and isinstance(live, dict) and isinstance(live.get("summary"), dict):
-            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"])}
+            payload = {**payload, "summary": _redact_unauthenticated_summary(live["summary"]),
+                       "jobs": _redact_unauthenticated_job_feeds(live.get("jobs"))}
         encoded = safe_json_dumps(payload).encode("utf-8")
         with self._live_state_lock:
             if self._live_sample_gen == sample_gen and self.latest_live is live:
@@ -16993,9 +17161,23 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             LOG.info("Stopped built-in USB 3.0 Hub Auto-Heal Watchdog.")
         return {"running": False, "interval_sec": 5.0, "last_sync_ts": 0, "online_serials": []}
 
+    def note_login(self, client_ip: str) -> None:
+        with self._ip_lock:
+            self._logged_in.pop(client_ip, None)
+            self._logged_in[client_ip] = None
+            if len(self._logged_in) > 256:
+                del self._logged_in[next(iter(self._logged_in))]
+
+    def _limit_key(self, client_ip: str) -> str:
+        """Whom to count a request for. All IPv6 devices of a home share one network, which counts as one visitor:
+        a device that has logged in is counted on its own, so the others cannot use up its share."""
+        key = AuthRateLimiter._norm_ip(client_ip)
+        with self._ip_lock:
+            return f"logged in {client_ip}" if "/" in key and client_ip in self._logged_in else key
+
     def _acquire_ip_slot(self, client_address: Any) -> str | None:
         raw_ip = str(client_address[0]) if client_address else ""
-        key = AuthRateLimiter._norm_ip(raw_ip)
+        key = self._limit_key(normalize_host(raw_ip))
         is_lo = False
         try:
             ip_obj = ipaddress.ip_address(normalize_host(raw_ip))
@@ -17023,32 +17205,43 @@ class DashboardHTTPServer(NoLookupHTTPServer):
                 self._ip_conns[key] = cur - 1
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
+        slot = self._conn_sem
+        if not slot.acquire(blocking=False):
+            slot = self._login_sem
+            with self._ip_lock:
+                known = normalize_host(str(client_address[0])) in self._logged_in
+            if not known or not slot.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
         ip_key = self._acquire_ip_slot(client_address)
         if ip_key is None:
-            self._conn_sem.release()
+            slot.release()
             self.shutdown_request(request)
             return
         try:
             t = threading.Thread(
                 target=self._process_request_thread_tracked,
-                args=(request, client_address, ip_key),
+                args=(request, client_address, ip_key, slot),
                 daemon=self.daemon_threads,
             )
             t.start()
         except Exception:
             self._release_ip_slot(ip_key)
-            self._conn_sem.release()
+            slot.release()
             raise
 
-    def _process_request_thread_tracked(self, request: Any, client_address: Any, ip_key: str) -> None:
+    def _process_request_thread_tracked(self, request: Any, client_address: Any, ip_key: str, slot: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
             self._release_ip_slot(ip_key)
-            self._conn_sem.release()
+            slot.release()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(sys.exc_info()[1], OSError):  # the visitor went away: no stack trace for the journal
+            LOG.debug("dashboard connection of %s ended early", client_address)
+            return
+        super().handle_error(request, client_address)
 
     def shutdown(self) -> None:
         try:
@@ -17078,9 +17271,56 @@ class DashboardHTTPServer(NoLookupHTTPServer):
             super().server_close()
 
 
+class _StreamEnd:
+    """The stop event of a live stream: set when the dashboard stops or the token the stream was opened with is replaced."""
+
+    def __init__(self, server: DashboardHTTPServer) -> None:
+        self._server = server
+        self._token = server.controller.config.auth_token
+
+    def is_set(self) -> bool:
+        return self._server._shutdown_event.is_set() or self._server.controller.config.auth_token != self._token
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._server._shutdown_event.wait(timeout)
+        return self.is_set()
+
+
+class _RequestReader(io.RawIOBase):
+    """Reads a request from its connection. A visitor who sends the headers a byte at a time is cut off at `head_until`."""
+
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection = connection
+        self.head_until: float | None = time.monotonic() + REQUEST_HEAD_SEC
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        if self.head_until is not None:
+            left = self.head_until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the request headers took too long")
+            self._connection.settimeout(left)
+        return self._connection.recv_into(buffer)
+
+
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
     timeout = 15.0
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()
+        self._reader = _RequestReader(self.connection)
+        self.rfile = io.BufferedReader(self._reader)
+
+    def parse_request(self) -> bool:
+        try:
+            return super().parse_request()
+        finally:
+            self._reader.head_until = None
+            self.connection.settimeout(self.timeout)
 
     def version_string(self) -> str:
         return "PhoneCluster"
@@ -17360,6 +17600,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             body = json.loads(raw, parse_constant=_reject_nonfinite)
             if not isinstance(body, dict):
                 raise ValueError("JSON body must be an object")
+            if "\\u" in raw:  # half a character, as in "\\ud800", can be neither saved nor sent
+                json.dumps(body, ensure_ascii=False).encode("utf-8")
             return body
         except socket.timeout:
             self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
@@ -17401,7 +17643,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _require_auth(self) -> bool:
         client_ip = normalize_host(str(self.client_address[0]))
-        blocked, retry_after = self.server.rate_limiter.is_blocked(client_ip)
+        # Any web page can make the owner's browser send requests without a token, but none with one. They are
+        # counted on their own, so such a page cannot lock the owner out.
+        counted_as = self.server._limit_key(client_ip)
+        if not extract_bearer_token(self.headers):
+            counted_as = f"no token {counted_as}"
+        blocked, retry_after = self.server.rate_limiter.is_blocked(counted_as)
         if blocked:
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -17409,10 +17656,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             )
             return False
         if not verify_token(self.headers, self.server.controller.config.auth_token):
-            self.server.rate_limiter.record_failure(client_ip)
+            self.server.rate_limiter.record_failure(counted_as)
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized (invalid or missing auth_token)"})
             return False
-        self.server.rate_limiter.record_success(client_ip)
+        self.server.rate_limiter.record_success(counted_as)
+        self.server.note_login(client_ip)
         return True
 
     def _require_read_auth_if_locked(self) -> bool:
@@ -17522,7 +17770,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 jobs[app] = {**extra, "app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
                              "finished_at": int(time.time())}
 
-        threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        try:
+            threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        except RuntimeError:  # too little memory for a thread; else the app would count as busy for ever
+            with self.server.reliability_jobs_lock:
+                del jobs[app]
+            raise
         self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app, "kind": kind, "to_node": to_node})
 
     def _notify_phone_view(self) -> dict[str, Any]:
@@ -17668,7 +17921,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._response_sent = False
         try:
             fn()
-        except Exception:
+        except Exception as exc:
+            if self._response_sent and isinstance(exc, OSError):
+                return  # the visitor did not wait for the answer
             LOG.exception("Unhandled error in dashboard %s %s", self.command, self.path)
             if not getattr(self, "_response_sent", False):
                 try:
@@ -17958,7 +18213,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 stream_sse_response(
                     self,
                     self.server.controller.log_stream,
-                    stop_event=self.server._shutdown_event,
+                    stop_event=_StreamEnd(self.server),
                     limiter=self.server.sse_limiter,
                     stack=stack_q,
                     node_id=node_q,
@@ -18458,7 +18713,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         sampled_mono=sampled_mono, encoding="gzip" if use_gz else "", etag=etag,
                     )
             elif path == "/api/jobs":
-                self._send_json(HTTPStatus.OK, {"nodes": self.server.polled_jobs()})
+                feeds = self.server.polled_jobs()
+                self._send_json(HTTPStatus.OK, {"nodes": feeds if is_authed else _redact_unauthenticated_job_feeds(feeds)})
             elif path == "/api/services":
                 self._send_json(HTTPStatus.OK, self.server.controller.get_services_info(snapshots=self.server.polled_phones()))
             elif path == "/api/workloads":
@@ -18655,6 +18911,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._check_same_origin():
             return
+        self.server.reload_if_token_changed()
         if not self._require_auth():
             return
         body_cap = (

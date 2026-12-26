@@ -219,11 +219,20 @@ pc_is_signed() {
 }
 
 # Returns 0 when a trusted key verifies the signature. Otherwise sets PC_SIG_BAD=1 when the signature
-# does not match the content or its key was revoked, and PC_SIG_BAD=0 when the key is unknown/untrusted.
+# does not match the content or its key was revoked, PC_SIG_BAD=2 when the tag was signed under another
+# name, and PC_SIG_BAD=0 when the key is unknown/untrusted.
 pc_verify_signature() {
-  local mode="${1:-auto}" out rc=0 status=""
+  local mode="${1:-auto}" out rc=0 status="" signed_name
   PC_SIG_BAD=0
   if [[ "${mode}" != "commit" && "${PC_KIND}" == "tag" ]]; then
+    # The signature covers the name inside the tag, not the name it was fetched as: a server could offer a
+    # genuine but old release under a newer version number.
+    signed_name="$(pc_git cat-file tag "refs/tags/${PC_NAME}" | sed -n -e '/^$/q' -e 's/^tag //p' | pc_clean)"
+    if [[ "${signed_name}" != "${PC_NAME}" ]]; then
+      echo "Error: ${PC_NAME} was signed as '${signed_name:0:120}'; refusing a renamed release." >&2
+      PC_SIG_BAD=2
+      return 1
+    fi
     out="$(pc_git -c gpg.minTrustLevel=fully tag -v "${PC_NAME}" 2>&1 >/dev/null)" || rc=$?
   else
     out="$(pc_git -c gpg.minTrustLevel=fully verify-commit "${PC_COMMIT}" 2>&1 >/dev/null)" || rc=$?
@@ -237,6 +246,7 @@ pc_verify_signature() {
 }
 
 pc_untrusted_signature() {  # $1: refuse (1) or continue as unsigned (0)
+  [[ "${PC_SIG_BAD}" -ne 2 ]] || return 1  # a renamed release; already explained
   if [[ "${PC_SIG_BAD}" -eq 1 ]]; then
     echo "Error: the signature on ${PC_NAME} is invalid (it does not match the content, or its key was revoked); refusing to switch." >&2
     return 1
@@ -261,10 +271,18 @@ pc_print_incoming() {  # <from> <to>
   pc_git diff --shortstat "$1" "$2" | pc_clean
 }
 
-# $1: "fresh" for a new --no-checkout clone, "existing" for an installed checkout.
+# $1: "fresh" for a new --no-checkout clone, "existing" for an installed checkout, "resume" for a first
+# install that was cut off (power, a closed terminal) before git had written all files.
 pc_checkout_release() {
-  local mode="$1" head="" signed=0 fetch_log ahead
-  if [[ "${mode}" == "existing" ]]; then
+  local mode="$1" head="" signed=0 fetch_log ahead force=()
+  if [[ "${mode}" == "resume" ]]; then
+    force=(--force)  # over the half-written files of that attempt; other files are left alone
+    rm -f -- "${INSTALL_DIR}/.git/index.lock"
+    pc_git init --quiet || return 1
+    pc_git config remote.origin.url >/dev/null || pc_git config remote.origin.url "${REPO_URL}" || return 1
+    pc_git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*' || return 1
+  fi
+  if [[ "${mode}" != "fresh" ]]; then
     echo "Fetching PhoneCluster releases from origin..."
     if ! fetch_log="$(pc_git fetch --tags origin 2>&1)"; then
       if [[ "${fetch_log}" == *"would clobber existing tag"* ]]; then
@@ -277,7 +295,7 @@ pc_checkout_release() {
       printf '%s\n' "${fetch_log}" | pc_indent >&2
       return 1
     fi
-    if ! head="$(pc_git rev-parse --verify --quiet HEAD)"; then
+    if [[ "${mode}" == "existing" ]] && ! head="$(pc_git rev-parse --verify --quiet HEAD)"; then
       echo "Error: ${INSTALL_DIR} has no checked-out commit." >&2
       return 1
     fi
@@ -310,7 +328,7 @@ pc_checkout_release() {
     pc_verify_signature commit || pc_untrusted_signature 0 || return 1
   fi
 
-  if [[ "${mode}" == "fresh" ]]; then
+  if [[ "${mode}" != "existing" ]]; then
     [[ "${signed}" -eq 1 ]] || echo "Note: ${PC_NAME} is unsigned; a fresh install has no earlier checkout to compare it with."
     pc_git log -1 --no-decorate --date=short --format='  %h %ad %s (%an)' "${PC_COMMIT}" | pc_clean
   elif [[ "${head}" == "${PC_COMMIT}" ]]; then
@@ -342,7 +360,7 @@ pc_checkout_release() {
     echo "Error: ${INSTALL_DIR} has local changes to tracked files; commit or stash them first." >&2
     return 1
   fi
-  pc_git checkout --quiet --detach "${PC_COMMIT}" || return 1
+  pc_git checkout --quiet ${force[@]+"${force[@]}"} --detach "${PC_COMMIT}" || return 1
   echo "PhoneCluster is now at ${PC_NAME} (${PC_COMMIT:0:12})."
 }
 
@@ -460,7 +478,17 @@ if [[ "${INSTALL_DIR}" == *$'\n'* || "${INSTALL_DIR}" == *'"'* || "${INSTALL_DIR
   exit 2
 fi
 
-if [[ -d "${INSTALL_DIR}/.git" ]]; then
+if [[ -d "${INSTALL_DIR}/.git" && ! -e "${INSTALL_DIR}/.git/index" ]] && command -v git >/dev/null 2>&1; then
+  echo "An earlier installation in ${INSTALL_DIR} was not finished. Continuing it..."
+  if ! pc_valid_repo_url "${REPO_URL}"; then
+    echo "Error: Invalid PHONECLUSTER_REPO_URL '${REPO_URL}'." >&2
+    exit 2
+  fi
+  if ! pc_checkout_release resume; then
+    echo "Error: the installation in ${INSTALL_DIR} could not be finished. Check the internet connection and run this again." >&2
+    exit 1
+  fi
+elif [[ -d "${INSTALL_DIR}/.git" ]]; then
   if command -v git >/dev/null 2>&1; then
     echo "Existing installation found at ${INSTALL_DIR} — updating..."
     # `pc update require-signed on` (or `pc update trust-key --require-signed`) stores this in the checkout.

@@ -170,7 +170,9 @@ def _parse_line_timestamp(line: str, fallback_ts: float) -> float:
             tz_m = int(tz_clean[3:5])
             tzinfo = datetime.timezone(datetime.timedelta(hours=sign * tz_h, minutes=sign * tz_m))
         dt = datetime.datetime(year, month, day, hour, minute, second, micro, tzinfo=tzinfo)
-        return dt.timestamp()
+        ts = dt.timestamp()
+        # An app can print any time. One outside the years 1 to 9999 in UTC could not be shown, and stopped the whole view.
+        return ts if 0 <= ts < 253402300000 else fallback_ts
     except (ValueError, OverflowError):
         return fallback_ts
 

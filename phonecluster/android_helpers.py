@@ -272,6 +272,7 @@ def adb_run(
                 shell=False,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=eff_timeout,
             )
         return runner(
@@ -280,6 +281,7 @@ def adb_run(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=eff_timeout,
         )
 
@@ -297,6 +299,7 @@ def adb_run(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=eff_timeout,
         )
 
@@ -353,6 +356,7 @@ def adb_run_root(
             shell=False,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=eff_timeout,
         )
         err_low = f"{res_mm.stderr or ''} {res_mm.stdout or ''}".lower()
@@ -366,6 +370,7 @@ def adb_run_root(
         shell=False,
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=eff_timeout,
     )
 

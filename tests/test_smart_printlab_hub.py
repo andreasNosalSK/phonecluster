@@ -277,7 +277,8 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
     def test_sanitizer_safety_interlock_max_runtime_and_post_purge(self) -> None:
         clk = FakeClock(1700000000.0)
         with tempfile.TemporaryDirectory() as td:
-            hub = self.mod.AirQualityHub(Path(td) / "air.db", clock=clk)
+            # Its commands arrive: a room whose OFF got lost stays unsafe
+            hub = self.mod.AirQualityHub(Path(td) / "air.db", clock=clk, mqtt_publish_fn=lambda *_args: None)
             try:
                 hub.register_device(
                     {

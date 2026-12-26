@@ -20,11 +20,9 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import socket
 import statistics
-import subprocess
 import sys
 import threading
 import time
@@ -51,7 +49,7 @@ _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
-    """One MQTT 3.1.1 message at QoS 0, for containers without the `mosquitto_pub` program."""
+    """One MQTT 3.1.1 message at QoS 0. Not through `mosquitto_pub`: its command line would show the password to every process."""
 
     def text(value: str) -> bytes:
         raw = value.encode("utf-8")
@@ -283,33 +281,10 @@ class Sds011Bridge:
     def _publish_mqtt(self, topic: str, payload: str, *, retain: bool = False) -> None:
         if not self.mqtt_host:
             return
-        if not shutil.which("mosquitto_pub"):
-            try:
-                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
-                                    topic, payload.encode("utf-8"), retain=retain)
-            except (OSError, ValueError):
-                pass
-            return
-        cmd = [
-            "mosquitto_pub",
-            "-h",
-            self.mqtt_host,
-            "-p",
-            str(self.mqtt_port),
-            *(
-                ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                if self.mqtt_username and self.mqtt_password
-                else []
-            ),
-            "-t",
-            topic,
-            "-s",
-        ]
-        if retain:
-            cmd.append("-r")
         try:
-            subprocess.run(cmd, input=payload.encode("utf-8"), capture_output=True, timeout=4.0)
-        except (OSError, subprocess.SubprocessError):
+            mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                topic, payload.encode("utf-8"), retain=retain)
+        except (OSError, ValueError):
             pass
 
     def publish_reading(self, pm2_5: float, pm10_0: float) -> dict[str, Any]:

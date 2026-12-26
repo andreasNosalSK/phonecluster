@@ -9,7 +9,7 @@
     "ddns",
     "domain"
   ],
-  "hardware_notes": "Updates Cloudflare, DuckDNS and 50 other DNS services when your address changes. Put your settings in docker-data/ddns-updater/data/config.json; the page shows the state.",
+  "hardware_notes": "Updates Cloudflare, DuckDNS and 50 other DNS services when your address changes. Put your settings in docker-data/ddns-updater/data/config.json; the page shows the state. No login of its own.",
   "description": "DDNS Updater: keeps your domain pointed at home (9262/tcp)",
   "arch": "any",
   "arches": [

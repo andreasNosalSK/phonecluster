@@ -73,6 +73,7 @@ ANALYTICS_ROWS = 120  # readings behind the averages, the forecast and the graph
 DB_FLUSH_SEC = 300.0  # readings go to the database in one write per 5 minutes, to spare the phone's flash
 HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this long (the broker may have restarted)
 HA_STATE_RETRY_SEC = 10.0
+SANITIZER_OFF_RETRY_SEC = 10.0
 REDACTED_VALUE = "***REDACTED***"
 
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -178,6 +179,10 @@ _POLLUTANT_METRICS = frozenset(
         "ozone_ppb",
     }
 )
+
+# A sensor with a loose wire reports values like -273.15 or -127 degrees, or a huge number.
+CELSIUS_RANGE = (-100.0, 300.0)
+MAX_METRIC_VALUE = 1e7
 
 HIGH_VOC_MATERIALS = frozenset({"ABS", "ASA", "RESIN", "NYLON", "PC", "POLYCARBONATE", "HIPS"})
 VALID_OCCUPANCY = frozenset({"occupied", "empty", "unknown"})
@@ -357,6 +362,13 @@ def redact_secrets(obj: Any) -> Any:
     return obj
 
 
+def steady_clock() -> Callable[[], float]:
+    """Seconds that go on evenly, also when the system clock is corrected: a Pi has the wrong time after a power cut."""
+    source = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)  # BOOTTIME also counts while a phone sleeps
+    offset = time.time() - time.clock_gettime(source)
+    return lambda: offset + time.clock_gettime(source)
+
+
 def _validate_mqtt_topic(topic: str, *, allow_internal: bool = False) -> str:
     t = str(topic or "").strip()
     if not _MQTT_TOPIC_RE.fullmatch(t) or "+" in t or "#" in t or "\x00" in t or t.startswith(("-", "$")):
@@ -408,6 +420,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -417,6 +439,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -701,7 +725,8 @@ class AirQualityHub:
         self.ha_mqtt_discovery = bool(ha_mqtt_discovery)
         self.logging_enabled = bool(logging_enabled)
         self.allow_public_urls = bool(allow_public_urls)
-        self._clock = clock or time.time
+        self._clock = clock or steady_clock()  # for everything that is measured
+        self._wall_clock = clock or time.time  # for everything that is shown or stored with a date
         self._mqtt_publish_override = mqtt_publish_fn
         self._http_dispatch_override = http_dispatch_fn
         if async_dispatch is None:
@@ -772,40 +797,49 @@ class AirQualityHub:
         if self.ha_mqtt_discovery and self.mqtt_host:
             self.publish_ha_discovery()
 
-    def _save_sanitizer_state_locked(self) -> None:
+    def _save_sanitizer_state_locked(self) -> bool:
         try:
             _atomic_write_json(self.sanitizer_state_path, self._sanitizer_state, mode=0o600)
+            return True
         except OSError:
-            pass
+            return False
 
     def _load_sanitizer_state_and_failsafe(self) -> None:
         now = self._clock()
-        if self.sanitizer_state_path.is_file():
-            try:
-                raw = json.loads(self.sanitizer_state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for dev_id, st in raw.items():
-                        if isinstance(st, dict) and dev_id in self.devices:
-                            self._sanitizer_state[dev_id] = dict(st)
-            except (OSError, ValueError):
-                pass
+        try:
+            raw = json.loads(self.sanitizer_state_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+        except FileNotFoundError:
+            raw = {}
+        except (OSError, ValueError) as exc:
+            print(f"WARN: {self.sanitizer_state_path.name} is damaged ({exc}); switching every sanitizer off", flush=True)
+            raw = {k: {"active": True} for k, dev in self.devices.items() if dev.get("type") == "air_sanitizer"}
+        for dev_id, st in raw.items():
+            if isinstance(st, dict) and dev_id in self.devices:
+                self._get_sanitizer_state_locked(dev_id).update(st)
         # Fail-safe startup: send OFF to any previously active sanitizer & preserve active purge window
         changed = False
         for dev_id, dev in self.devices.items():
             if dev.get("type") != "air_sanitizer":
                 continue
             st = self._sanitizer_state.get(dev_id)
-            if st and st.get("active"):
+            if st and (st.get("active") or st.get("off_failed")):
                 st["active"] = False
                 st["armed"] = False
                 st["last_abort_reason"] = "hub_restart_failsafe"
+                st["off_retry_at"] = 0.0
                 if dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
                     purge_sec = max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                     st["state"] = "purging"
-                    st["purge_until"] = max(float(st.get("purge_until") or 0.0), now + purge_sec)
+                    st["purge_until"] = now + purge_sec
                 else:
                     st["state"] = "idle"
                 self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "startup_failsafe"}, force=True)
+                changed = True
+            elif st and st.get("state") == "purging":
+                # The saved time may come from a wrong clock. A full purge is right with any clock.
+                st["purge_until"] = now + max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
                 changed = True
         if changed:
             self._save_sanitizer_state_locked()
@@ -815,6 +849,26 @@ class AirQualityHub:
     # ------------------------------------------------------------------
 
     def _init_db(self) -> None:
+        """Open the history. A damaged or unreachable file loses history, not the control of fans and sanitizers."""
+        for last_try in (False, True):
+            try:
+                self._open_db()
+                return
+            except sqlite3.Error as exc:
+                with self._lock:
+                    if self._conn is not None:
+                        self._conn.close()
+                        self._conn = None
+                if last_try or isinstance(exc, sqlite3.OperationalError):  # full or read-only disk: nothing is damaged
+                    print(f"WARN: the history {self.db_path.name} cannot be used ({exc}); readings are only in memory", flush=True)
+                    return
+                try:
+                    Path(f"{self.db_path}-journal").unlink()  # belongs to the damaged file, not to the next one
+                except OSError:
+                    pass
+                _keep_damaged(self.db_path, exc)
+
+    def _open_db(self) -> None:
         with self._lock:
             if self._conn is not None:
                 self._flush_readings_locked()
@@ -870,7 +924,7 @@ class AirQualityHub:
                     rows,
                 )
                 # Never later than the server clock, so a future-dated packet cannot wipe history
-                cutoff_ts = min(self._clock(), max(row[0] for row in rows)) - RETENTION_SEC
+                cutoff_ts = min(self._wall_clock(), max(row[0] for row in rows)) - RETENTION_SEC
                 self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff_ts,))
         except sqlite3.Error as exc:
             print(f"WARN: could not save {len(rows)} readings: {exc}", flush=True)
@@ -903,8 +957,8 @@ class AirQualityHub:
                                 self.thresholds[k] = fv
                 if "logging_enabled" in raw and isinstance(raw["logging_enabled"], bool):
                     self.logging_enabled = raw["logging_enabled"]
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _keep_damaged(self.config_path, exc)
 
     def _save_config(self) -> None:
         _atomic_write_json(
@@ -922,8 +976,8 @@ class AirQualityHub:
                 for dev_id, cfg in raw.items():
                     if isinstance(cfg, dict) and _DEVICE_ID_RE.fullmatch(str(dev_id)):
                         self.devices[str(dev_id)] = cfg
-        except (OSError, ValueError, TypeError):
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _keep_damaged(self.devices_path, exc)
 
     def _save_devices(self) -> None:
         _atomic_write_json(self.devices_path, self.devices, mode=0o600)
@@ -974,11 +1028,14 @@ class AirQualityHub:
     # Low-Level Transport Helpers (MQTT & SSRF-Validated HTTP)
     # ------------------------------------------------------------------
 
-    def _mqtt_auth_args(self) -> list[str]:
-        """mosquitto_sub login flags for the cluster broker (password auth since PhoneCluster's MQTT hardening)."""
-        if self.mqtt_username and self.mqtt_password:
-            return ["-u", self.mqtt_username, "-P", self.mqtt_password]
-        return []
+    def _mqtt_login_env(self, folder: str) -> dict[str, str] | None:
+        """The broker login for mosquitto_sub in its own options file: on the command line every process could read it."""
+        if not (self.mqtt_username and self.mqtt_password):
+            return None
+        fd = os.open(os.path.join(folder, "mosquitto_sub"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"-u {self.mqtt_username}\n-P {self.mqtt_password}\n")
+        return {**os.environ, "XDG_CONFIG_HOME": folder}
 
     def _mqtt_publish(self, topic: str, payload: str, *, retain: bool = False) -> bool:
         try:
@@ -1062,7 +1119,7 @@ class AirQualityHub:
                 "printing_count": printing,
                 "paused_or_failed": paused_failed,
                 "active_materials": mats,
-                "updated_at": round(now, 2),
+                "updated_at": round(self._wall_clock(), 2),
             }
             snap = self._evaluate_and_dispatch_locked(now)
         self._publish_ha_if_enabled(snap)
@@ -1268,6 +1325,7 @@ class AirQualityHub:
                 "max_stop_at": 0.0,
                 "purge_until": 0.0,
                 "last_abort_reason": "",
+                "off_failed": False,  # the last OFF did not arrive: it is sent again until it does
             }
         return self._sanitizer_state[dev_id]
 
@@ -1329,6 +1387,10 @@ class AirQualityHub:
                 st["max_stop_at"] = now + max_rt_sec
                 st["purge_until"] = 0.0
                 st["last_abort_reason"] = ""
+                if not self._save_sanitizer_state_locked():
+                    # After a power cut nobody would know that it has to be switched off.
+                    st.update(active=False, state="idle", last_abort_reason="state_not_saved")
+                    raise PermissionError(f"Sanitizer '{clean_id}' not started: its state cannot be saved (disk full or read-only?)")
                 self._dispatch_device_locked(
                     dev,
                     {"on": True, "state": "on", "max_runtime_min": dev.get("max_runtime_min", 15.0)},
@@ -1395,6 +1457,14 @@ class AirQualityHub:
                     st["state"] = "idle"
                     st["purge_until"] = 0.0
                     changed = True
+            if st.get("off_failed") and not st["active"]:
+                # It may still be running, so no timer makes the room safe.
+                if is_open_hazard:
+                    any_purge = True
+                    safe_to_enter = False
+                if dispatch and now >= st.get("off_retry_at", 0.0):
+                    st["off_retry_at"] = now + SANITIZER_OFF_RETRY_SEC
+                    self._dispatch_device_locked(dev, {"on": False, "state": "off", "reason": "off_retry"}, force=True)
         if changed:
             self._save_sanitizer_state_locked()
         return any_purge, safe_to_enter
@@ -1414,9 +1484,11 @@ class AirQualityHub:
                     self._execute_device_dispatch(item[0], item[1], item[2])
                 except Exception as exc:
                     with self._lock:
+                        if item[0].get("type") == "air_sanitizer" and item[1].get("on") is False:
+                            self._note_sanitizer_off_locked(str(item[0].get("id")), False)
                         self.dispatch_log.appendleft(
                             {
-                                "ts": round(self._clock(), 2),
+                                "ts": round(self._wall_clock(), 2),
                                 "device_id": item[0].get("id", "?"),
                                 "type": item[0].get("type"),
                                 "transport": item[0].get("transport"),
@@ -1559,7 +1631,7 @@ class AirQualityHub:
                 )
 
         entry = {
-            "ts": round(self._clock(), 2),
+            "ts": round(self._wall_clock(), 2),
             "device_id": dev_id,
             "type": dev.get("type"),
             "transport": transport,
@@ -1569,9 +1641,25 @@ class AirQualityHub:
         }
         with self._lock:
             self.dispatch_log.appendleft(entry)
+            if dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False:
+                self._note_sanitizer_off_locked(dev_id, ok)
             if not ok and self._last_dispatched_sig.get(dev_id) == sig:
                 # Allow retry on next cycle if this dispatch failed transiently
                 self._last_dispatched_sig.pop(dev_id, None)
+
+    def _note_sanitizer_off_locked(self, dev_id: str, ok: bool) -> None:
+        """Remember an OFF that did not arrive. Once it does, the purge starts anew: the device ran until now."""
+        dev, st = self.devices.get(dev_id), self._sanitizer_state.get(dev_id)
+        if dev is None or st is None or st.get("active") or bool(st.get("off_failed")) == (not ok):
+            return
+        now = self._clock()
+        st["off_failed"] = not ok
+        if not ok:
+            st["off_retry_at"] = now + SANITIZER_OFF_RETRY_SEC
+        elif dev.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES:
+            st["state"] = "purging"
+            st["purge_until"] = now + max(10.0, float(dev.get("exhaust_purge_min", 20.0))) * 60.0
+        self._save_sanitizer_state_locked()
 
     def _dispatch_device_locked(self, dev: dict[str, Any], cmd_payload: dict[str, Any], *, force: bool = False) -> bool:
         """Dispatch command via device's configured transport with duplicate-command suppression."""
@@ -1612,7 +1700,7 @@ class AirQualityHub:
             self._last_fan_duty = target_pct
             self._mqtt_publish(
                 "printfarm/fan/cmd",
-                json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._clock())}),
+                json.dumps({"fan_duty_pct": target_pct, "reason": advisory, "ts": int(self._wall_clock())}),
             )
             if self.ha_mqtt_discovery:
                 self._mqtt_publish("phonecluster/aq/fan/percentage", str(target_pct), retain=True)
@@ -1689,7 +1777,7 @@ class AirQualityHub:
             return fv
 
         ts_opt = _opt_float(payload.get("ts"), "ts")
-        ts = ts_opt if ts_opt is not None else now_clock
+        ts = ts_opt if ts_opt is not None else self._wall_clock()
         raw_src = str(payload.get("zone") or payload.get("source") or "default").strip()[:48]
         source = raw_src if _ZONE_ID_RE.fullmatch(raw_src) else re.sub(r"[^A-Za-z0-9._-]", "_", raw_src)[:48] or "default"
 
@@ -1714,7 +1802,11 @@ class AirQualityHub:
             if canon == "humidity_pct":
                 fv = max(0.0, min(100.0, fv))
             elif canon in _POLLUTANT_METRICS:
-                fv = max(0.0, fv)
+                fv = max(0.0, min(MAX_METRIC_VALUE, fv))
+            elif canon.endswith("_c") and not CELSIUS_RANGE[0] < fv < CELSIUS_RANGE[1]:
+                continue  # the same as no reading; the formulas divide by zero near absolute zero
+            elif abs(fv) > MAX_METRIC_VALUE:
+                continue
             parsed_metrics[canon] = fv
 
         # Convert between hcho_ugm3 and hcho_ppb cleanly when only one is supplied
@@ -1964,7 +2056,13 @@ class AirQualityHub:
         )
 
         # Build human-readable advisory
-        if any_purge:
+        not_off = [
+            k for k, st in self._sanitizer_state.items()
+            if st.get("off_failed") and not st["active"] and self.devices.get(k, {}).get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES
+        ]
+        if not_off:
+            advisory = f"SANITIZER {', '.join(not_off)} DID NOT TAKE THE OFF COMMAND and may still run — DO NOT ENTER; cut its power by hand."
+        elif any_purge:
             advisory = "POST-SANITIZATION PURGE ACTIVE — Exhaust forced to 100%; DO NOT ENTER until purge completes."
         elif emergency_override:
             advisory = f"EMERGENCY HAZARD OVERRIDE ({dominant}) — Overrode manual hold; exhaust at 100%."
@@ -2039,6 +2137,14 @@ class AirQualityHub:
         self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
         return snap
+
+    def watch(self, interval_sec: float = 15.0) -> None:
+        """Call `tick()` until the hub closes. It ends sanitizer runs, so no error may end this loop."""
+        while not self._stop.wait(interval_sec):
+            try:
+                self.tick()
+            except Exception as exc:
+                print(f"WARN: watchdog: {type(exc).__name__}: {exc}", flush=True)
 
     # ------------------------------------------------------------------
     # Bidirectional Home Assistant MQTT Discovery
@@ -2206,7 +2312,9 @@ class AirQualityHub:
         def _loop() -> None:
             while not self._stop.is_set():
                 proc: subprocess.Popen[str] | None = None
+                login_dir = ""
                 try:
+                    login_dir = tempfile.mkdtemp(prefix="airq-mqtt-")
                     proc = subprocess.Popen(
                         [
                             "mosquitto_sub",
@@ -2214,7 +2322,6 @@ class AirQualityHub:
                             self.mqtt_host,
                             "-p",
                             str(self.mqtt_port),
-                            *self._mqtt_auth_args(),
                             "-v",
                             "-t",
                             "printfarm/air/#",
@@ -2223,9 +2330,12 @@ class AirQualityHub:
                             "-t",
                             "phonecluster/aq/cmd/#",
                         ],
+                        env=self._mqtt_login_env(login_dir),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                     )
                     self._mqtt_proc = proc
                     assert proc.stdout is not None
@@ -2237,8 +2347,8 @@ class AirQualityHub:
                             continue
                         topic, raw_msg = parts[0], parts[1].strip()
                         self.handle_mqtt_message(topic, raw_msg)
-                except OSError:
-                    pass
+                except Exception as exc:  # one odd message must not end the listener for good
+                    print(f"WARN: MQTT listener starts again: {type(exc).__name__}", flush=True)
                 finally:
                     if proc is not None:
                         if proc.stdout is not None:
@@ -2254,6 +2364,8 @@ class AirQualityHub:
                             proc.wait(timeout=3.0)
                         except (OSError, subprocess.SubprocessError):
                             pass
+                    if login_dir:
+                        shutil.rmtree(login_dir, ignore_errors=True)
                 self._stop.wait(5.0)
 
         threading.Thread(target=_loop, name="airq-mqtt", daemon=True).start()
@@ -2287,7 +2399,7 @@ class AirQualityHub:
                 if "source" not in obj and "zone" not in obj:
                     obj["zone"] = topic.rsplit("/", 1)[-1] or "mqtt"
                 self.ingest(obj)
-        except (ValueError, TypeError, json.JSONDecodeError, PermissionError):
+        except (ValueError, TypeError, ArithmeticError, RecursionError, PermissionError):
             pass
 
     def render_prometheus(self) -> str:
@@ -2859,13 +2971,7 @@ def main() -> None:
         tcp_srv.start()
 
     # Background 15s watchdog tick for staleness, sanitizer max runtime & post-purge completion
-    def _watchdog() -> None:
-        while not hub._stop.is_set():
-            hub._stop.wait(15.0)
-            if not hub._stop.is_set():
-                hub.tick()
-
-    threading.Thread(target=_watchdog, name="airq-watchdog", daemon=True).start()
+    threading.Thread(target=hub.watch, name="airq-watchdog", daemon=True).start()
 
     srv = _HardenedHTTPServer(("0.0.0.0", port), make_handler(hub))
     print(

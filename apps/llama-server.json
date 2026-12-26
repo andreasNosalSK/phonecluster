@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "ai",
   "tags": ["llm", "llama-cpp", "ai", "inference", "gguf"],
-  "hardware_notes": "Best on 6-8 GB phone with quantized 1.5B-3B GGUF model (set MODEL_PATH on Tier 1/2 or LLAMA_ARG_MODEL on Tier 3 Docker); thermal auto-pause enabled.",
+  "hardware_notes": "Best on 6-8 GB phone with quantized 1.5B-3B GGUF model (set MODEL_PATH on Tier 1/2 or LLAMA_ARG_MODEL on Tier 3 Docker); thermal auto-pause enabled. No login: limit it with --allow-from.",
   "description": "llama.cpp OpenAI-Compatible Local LLM Inference Server (8081/tcp, thermal auto-pausable)",
   "arch": "arm64",
   "min_ram_mb": 1536,

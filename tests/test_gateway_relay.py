@@ -7,8 +7,10 @@ import socket
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from phonecluster import gateway
+from phonecluster.config import NodeConfig
 
 _BULK = bytes((i * 11) % 251 for i in range(1024 * 1024)) * 4
 
@@ -157,16 +159,41 @@ class TestTunnel(unittest.TestCase):
         self.assertFalse(t.is_alive())
 
 
+class TestOwnNetwork(unittest.TestCase):
+    def test_public_addresses_of_the_home_are_not_the_internet(self) -> None:
+        """The kernel answers which address it would send from; here a stand-in with one IPv6 and one IPv4."""
+        probe = mock.MagicMock()
+        probe.__enter__.return_value = probe
+
+        def make(family, kind):
+            self.assertEqual(kind, socket.SOCK_DGRAM)
+            source = "2a00:1450:1:2::10" if family == socket.AF_INET6 else "93.184.216.34"
+            probe.getsockname.return_value = (source, 1)
+            return probe
+
+        def allowed(ip: str, block: bool = True) -> bool:
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            return gateway.resolve_and_validate_target(
+                ip, 443, block, lookup=lambda _h, _p: [(family, socket.SOCK_STREAM, 6, "", (ip, 443))])[0] is not None
+
+        with mock.patch.object(gateway.socket, "socket", make):
+            for ip, want in (("2a00:1450:1:2::10", False), ("2a00:1450:1:2::1", False), ("93.184.216.34", False),
+                             ("2a00:1450:1:3::1", True), ("93.184.216.35", True)):
+                self.assertEqual(allowed(ip), want, ip)
+            self.assertTrue(allowed("2a00:1450:1:2::1", block=False))
+
+
 class TestQuarantinedSource(unittest.TestCase):
     def test_source_address_lookup(self) -> None:
-        nodes = [SimpleNamespace(id="m", host="10.0.0.1", role="master"),
-                 SimpleNamespace(id="w1", host="10.0.0.2", role="worker")]
+        nodes = [NodeConfig(id="m", host="10.0.0.1", role="master"),
+                 NodeConfig(id="w1", host="10.0.0.2", wifi_host="10.0.1.2")]
         gw = SimpleNamespace(quarantined_nodes=[])
         server = SimpleNamespace(cluster_config=SimpleNamespace(nodes=nodes, gateway=gw))
         lookup = gateway.NetworkGuardServer.is_quarantined_source_ip
         self.assertIsNone(lookup(server, "10.0.0.2"))
         gw.quarantined_nodes = ["w1"]
-        for ip, want in (("10.0.0.2", "w1"), ("::ffff:10.0.0.2", "w1"), ("10.0.0.3", None), ("127.0.0.1", None)):
+        for ip, want in (("10.0.0.2", "w1"), ("::ffff:10.0.0.2", "w1"), ("10.0.1.2", "w1"),
+                         ("10.0.0.3", None), ("127.0.0.1", None)):
             self.assertEqual(lookup(server, ip), want, ip)
 
 

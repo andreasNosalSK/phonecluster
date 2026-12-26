@@ -70,7 +70,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "cd /work && exec marimo edit --host 0.0.0.0 -p 8080 --token --token-password \"$MARIMO_PW\""
+        "umask 077; printf '%s' \"$MARIMO_PW\" > /tmp/login; umask 022; cd /work && exec marimo edit --host 0.0.0.0 -p 8080 --token --token-password-file /tmp/login"
       ]
     }
   }

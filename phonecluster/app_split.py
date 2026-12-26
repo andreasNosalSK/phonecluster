@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,9 +25,14 @@ from typing import Any
 
 from .appsecrets import SECRET_REF_RE
 from .categories import DEFAULT_CATEGORY
-from .compose_import import _NOT_SECRET_KEY_RE, _SECRET_KEY_RE, ComposeError, _env_pairs, convert_compose_service, write_imported_profile
+from .compose_import import (
+    _NOT_SECRET_KEY_RE, _SECRET_KEY_RE, MAX_UNFOLDED_CHARS, ComposeError, _env_pairs, check_service, convert_compose_service,
+    write_imported_profile,
+)
 from .scaffold import RESERVED_CORE_PORTS, _atomic_write_profile, _resolve_apps_dir, collect_used_ports
 from .supervisor import HOSTS_ENV
+
+LOG = logging.getLogger("phonecluster.app_split")
 
 MAX_PARTS = 16
 MAX_COPIES = 8
@@ -69,19 +75,33 @@ def parse_env_text(text: str) -> dict[str, str]:
         if value[:1] in {'"', "'"} and value[1:].find(value[0]) >= 0:
             value = value[1:value.index(value[0], 1)]
         else:
-            value = re.split(r"\s+#", value, maxsplit=1)[0]
+            value = re.split(r"\s#", value, maxsplit=1)[0].rstrip()
         out[match.group(1)] = value
     return out
 
 
-def _fill(value: Any, variables: Mapping[str, str]) -> Any:
+class _Room:
+    """How much text `${VARIABLES}` may still write, so that a small file cannot unfold into a huge one."""
+
+    def __init__(self) -> None:
+        self.left = MAX_UNFOLDED_CHARS
+
+    def take(self, text: str) -> str:
+        self.left -= len(text)
+        if self.left < 0:
+            raise ComposeError(f"with its variables filled in, the file has more than {MAX_UNFOLDED_CHARS // 1024} KB of settings")
+        return text
+
+
+def _fill(value: Any, variables: Mapping[str, str], room: _Room) -> Any:
     """Replace `${VAR}` everywhere in a parsed compose file; names without a value stay for the converter to report."""
     if isinstance(value, dict):
-        return {k: _fill(v, variables) for k, v in value.items()}
+        return {k: _fill(v, variables, room) for k, v in value.items()}
     if isinstance(value, list):
-        return [_fill(v, variables) for v in value]
+        return [_fill(v, variables, room) for v in value]
     if not isinstance(value, str) or "$" not in value:
         return value
+    room.take(value)
 
     def one(match: re.Match[str]) -> str:
         name = match.group(1) or match.group(4)
@@ -92,7 +112,7 @@ def _fill(value: Any, variables: Mapping[str, str]) -> Any:
         if op.endswith("+"):
             return other if have else ""
         if have:
-            return variables[name]
+            return room.take(variables[name])
         return other if op.endswith("-") else match.group(0)
 
     return _VAR_RE.sub(one, value)
@@ -113,16 +133,16 @@ def load_settings(compose: dict[str, Any], base: Path | None, env: Mapping[str, 
     variables: dict[str, str] = dict(env or {})
     if base is not None and (base / ".env").is_file():
         variables = read_env_file(base / ".env")
-    out = _fill(compose, variables)
+    room = _Room()
+    out = _fill(compose, variables, room)
     for name, svc in out["services"].items():
-        if not isinstance(svc, dict):
-            raise ComposeError(f"service {name!r} must be a map of settings")
+        check_service(name, svc)
         own: dict[str, Any] = {}
         files = svc.pop("env_file", None) or []
         for item in files if isinstance(files, list) else [files]:
             entry = str(item.get("path") if isinstance(item, dict) else item)
             if base is None and env and entry.removeprefix("./") == ".env":
-                own.update(_fill(env, variables))
+                own.update(_fill(env, variables, room))
                 continue
             path = _inside(base, entry) if base is not None else None
             if path is None or not path.is_file():
@@ -132,7 +152,7 @@ def load_settings(compose: dict[str, Any], base: Path | None, env: Mapping[str, 
                     missing.append(f"{name}: {entry}")
                     continue
                 raise ComposeError(f"{name}: env_file {entry} was not found next to the compose file")
-            own.update(_fill(read_env_file(path), variables))
+            own.update(_fill(read_env_file(path), variables, room))
         raw = svc.get("environment") or {}
         if isinstance(raw, list):
             raw = {k: (v if sep else None) for k, sep, v in (str(i).partition("=") for i in raw)}
@@ -324,6 +344,8 @@ def split_compose(
             services[part]["environment"] = {**services[part]["environment"], **extra}
     if not services:
         raise ComposeError("no service is left")
+    if len(services) > MAX_PARTS:  # before each part is compared with every other one and the registries are asked
+        raise ComposeError(f"{len(services)} parts are more than a template can hold ({MAX_PARTS})")
     warnings: list[str] = []
     notes: list[str] = []
     for item in missing or []:
@@ -417,7 +439,7 @@ def split_compose(
         svc["expose"] = [*(svc.get("expose") or []), *(str(p) for p in wanted_ports[svc_name] if p not in declared)]
         try:
             result = convert_compose_service({**compose, "services": {**services, svc_name: svc}}, service=svc_name, name=names[svc_name],
-                                             category=category, apps_dir=apps_dir)
+                                             category=category, apps_dir=apps_dir, own_settings=(settings or {}).get(svc_name, {}), group=app)
         except ComposeError as exc:
             raise ComposeError(f"{exc}\n(leave this part out with --skip {svc_name}, if the app can do without it)") from exc
         profile = result["profile"]
@@ -556,7 +578,7 @@ def _copies(name: str, svc: Mapping[str, Any], scale: Mapping[str, int], profile
     raw = scale.get(name, (svc.get("deploy") or {}).get("replicas") or svc.get("scale") or 1)
     try:
         count = max(1, min(MAX_COPIES, int(raw)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         count = 1
     if count > 1 and svc.get("ports"):
         warnings.append(f"{name}: only one copy, because people open it on a fixed port")
@@ -592,13 +614,25 @@ def write_split(plan: Mapping[str, Any], *, apps_dir: Path | str | None = None, 
         if builtin.exists() or (custom.exists() and not overwrite):
             raise FileExistsError(f"a profile named '{profile['name']}' exists already; pick another --name"
                                   + ("" if builtin.exists() else " or pass --overwrite"))
-    saved = [write_imported_profile({"name": p["name"], "profile": p, "pinned": True}, apps_dir=apps_dir, overwrite=overwrite)
-             for p in plan["profiles"]]
-    if not stack:
-        return saved
-    path = base / "custom" / f"{stack['name']}.json"
-    _atomic_write_profile(base / "custom", path, json.dumps(stack, indent=2) + "\n")
-    return [*saved, path]
+    paths = [base / "custom" / f"{p['name']}.json" for p in everything]
+    before = {path: path.read_text(encoding="utf-8") if path.exists() else None for path in paths}
+    try:
+        for p in plan["profiles"]:
+            write_imported_profile({"name": p["name"], "profile": p, "pinned": True}, apps_dir=apps_dir, overwrite=overwrite)
+        if stack:
+            _atomic_write_profile(base / "custom", paths[-1], json.dumps(stack, indent=2) + "\n")
+    except Exception:
+        for path in sorted(paths, key=lambda path: before[path] is not None):  # new files first: a full disk needs the room
+            old = before[path]
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                elif path.read_text(encoding="utf-8") != old:
+                    _atomic_write_profile(base / "custom", path, old)
+            except (OSError, ValueError) as exc:
+                LOG.warning("Could not put back %s: %s", path, exc)
+        raise
+    return paths
 
 
 __all__ = ["load_settings", "parse_env_text", "read_env_file", "split_compose", "write_split"]

@@ -25,11 +25,8 @@ from phonecluster.config import IngressRouteConfig
 from phonecluster.ingress import TcpIngressProxy
 from phonecluster.tls_ca import build_ingress_server_ssl_context, init_local_cluster_ca
 
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 
 def _make_route(port: int, target_port: int, *, tls: bool = False, max_connections: int = 32) -> IngressRouteConfig:
@@ -969,7 +966,7 @@ class TestHostnameStreaming(unittest.TestCase):
         return out, src, writer, reader
 
     def test_small_chunks_are_joined_and_nothing_waits_for_later_data(self) -> None:
-        events = [b"5\r\nhello\r\n", b"3;ext=1\r\nabc\r\n" * 100, b"0\r\nX-T: 1\r\n\r\n"]
+        events = [b"5\r\nhello\r\n", b"3\r\nabc\r\n" * 100, b"0\r\nX-T: 1\r\n\r\n"]
         out, src, writer, reader = self._stream(events)
         total = hostname_mod._stream_chunked_body(reader, writer)
         writer.flush()

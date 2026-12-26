@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -66,6 +67,8 @@ DEFAULT_CHROOT_CANDIDATES: tuple[str, ...] = (
 )
 BACKOFF_STEPS_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
 HEALTHY_UPTIME_RESET_SEC = 60.0
+_SHORTAGE_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE})
+GROUP_STOP_SEC = 10.0  # what an app's own processes get to save their data, as with `docker stop`
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
 MAX_LOG_TAIL_LINES = 1000
@@ -924,8 +927,31 @@ def read_tail_bounded(path: Path, tail: int = 200) -> str:
 
 
 def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
+    """Stop a process and everything it started. Its first process is often just the shell of the start command."""
+    if proc.poll() is None:
+        _terminate_leader(proc)
+        if proc.poll() is None:
+            return
+    elif _process_start(proc.pid):
+        return  # that number belongs to a new process by now, so nothing of ours is left
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + GROUP_STOP_SEC
+    try:
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 1.0  # they end a moment later, and the next start needs their ports
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(0.01)
+    except OSError:
+        pass  # nothing left
+
+
+def _terminate_leader(proc: subprocess.Popen[bytes]) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -1226,6 +1252,10 @@ class ServiceSupervisor:
                 lk = threading.Lock()
                 self._op_locks[name] = lk
             return lk
+
+    def is_busy(self, name: str) -> bool:
+        """True while somebody deploys, starts or stops this app, which can take minutes."""
+        return self._service_op_lock(name).locked()
 
     def service_count(self) -> int:
         with self._lock:
@@ -1679,11 +1709,9 @@ class ServiceSupervisor:
         return None
 
     def _thermal_pause_service(self, name: str, temp_c: float, limit_c: float) -> bool:
-        with self._lock:
-            waiting = name in self._starting
         op_lock = self._service_op_lock(name)
-        # An app that is just starting can take minutes. The other hot apps do not wait for it; the next check gets it.
-        if not op_lock.acquire(blocking=not waiting):
+        # An app that starts or is deployed can take minutes. The other hot apps do not wait for it; the next check gets it.
+        if not op_lock.acquire(blocking=False):
             return False
         try:
             return self._thermal_pause_locked(name, temp_c, limit_c)
@@ -1716,7 +1744,10 @@ class ServiceSupervisor:
         return False
 
     def _thermal_resume_service(self, name: str, temp_c: float, resume_c: float) -> bool:
-        with self._service_op_lock(name):
+        op_lock = self._service_op_lock(name)
+        if not op_lock.acquire(blocking=False):
+            return False  # as above
+        try:
             with self._lock:
                 svc = self._services.get(name)
                 if svc is None or svc.status != "thermal_paused" or svc.desired_state != "thermal_paused":
@@ -1730,6 +1761,8 @@ class ServiceSupervisor:
             with self._lock:
                 self._mark_service_mutated_locked(name)
             return ok
+        finally:
+            op_lock.release()
 
     # ------------------------------------------------------------------
     # Public Service API (wired to Worker HTTP endpoints)
@@ -1792,6 +1825,8 @@ class ServiceSupervisor:
                 if svc.adapter == "tier3_docker" and self._last_inspect_ok.get(svc.name) is False:
                     summaries[-1]["inspection_ok"] = False
                     continue
+                if svc.desired_state == "thermal_paused" and svc._runtime_secret_env:
+                    continue  # has them, and starts again by itself once the phone has cooled down
                 hydration_rows.append(svc.to_status_dict())
             count = len(self._services)
             refreshed_mono = self._status_refreshed_mono
@@ -2405,6 +2440,8 @@ class ServiceSupervisor:
                     return 404, {"error": f"Managed service '{clean_name}' not found on {self.worker_state.node_id}"}
                 svc._runtime_secret_env = dict(clean_env)
                 adapter = svc.adapter
+                # Paused by heat or a power cut, or stopped, since the Master looked: it gets them at its next start.
+                recreate = recreate and svc.desired_state == "running"
             if adapter != "tier3_docker" and clean_env:
                 try:
                     from .secrets_store import write_tier2_ephemeral_secret_env
@@ -2811,7 +2848,13 @@ class ServiceSupervisor:
                             self._pull_errors.pop(next(iter(self._pull_errors)))
                 pull.done.set()
 
-        threading.Thread(target=run, name="image-pull", daemon=True).start()
+        try:
+            threading.Thread(target=run, name="image-pull", daemon=True).start()
+        except RuntimeError as exc:  # the phone is short of processes: the next request may try again
+            with self._lock:
+                self._pulls.pop(image, None)
+            pull.error = str(exc)
+            pull.done.set()
         return pull
 
     def _fetch_image(self, image: str) -> str:
@@ -2849,8 +2892,13 @@ class ServiceSupervisor:
             fresh = [i for i in dict.fromkeys(images) if i not in self._prefetch_queue and i not in self._pulls]
             self._prefetch_queue.extend(fresh)
             if fresh and self._prefetch_thread is None:
-                self._prefetch_thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
-                self._prefetch_thread.start()
+                thread = threading.Thread(target=self._prefetch_loop, name="image-prefetch", daemon=True)
+                try:
+                    thread.start()
+                    self._prefetch_thread = thread
+                except RuntimeError as exc:  # short of processes: each deploy downloads its image itself
+                    LOG.warning("Cannot download images ahead of time: %s", exc)
+                    self._prefetch_queue.clear()
         return 200, {"ok": True, "queued": len(fresh)}
 
     def _await_images(self, images: list[str], wait_sec: float) -> dict[str, dict[str, str]]:
@@ -3145,6 +3193,13 @@ class ServiceSupervisor:
                 svc.last_error = err
             return False, err
 
+        host_args: list[str] = []
+        if adapter_cfg["network_mode"] != "host":
+            try:  # before the old container goes: after a power cut the router may not answer yet, and that one runs
+                host_args = container_host_args(svc.env.get(HOSTS_ENV, ""))
+            except ValueError as exc:
+                return _fail(str(exc))
+
         cname = f"pc-app-{name}"
         # Prepare Snap-confined persistent directories (and stage bundled app script if included)
         try:
@@ -3200,7 +3255,7 @@ class ServiceSupervisor:
             return _fail(err)
 
         runtime_secret_env = dict(getattr(svc, "_runtime_secret_env", None) or {})
-        options = self._container_options(svc, adapter_cfg, ports, loopback_by_idx)
+        options = self._container_options(svc, adapter_cfg, ports, loopback_by_idx, host_args)
         tail = self._container_tail(adapter_cfg)
         cmd: list[str] = ["run", "-d", "--name", cname, *options]
         if not guards and not runtime_secret_env and not svc.bootstrap_pending:
@@ -3272,7 +3327,7 @@ class ServiceSupervisor:
 
     @staticmethod
     def _container_options(svc: ManagedService, adapter_cfg: dict[str, Any], ports: list[dict[str, Any]],
-                           loopback_by_idx: dict[int, int]) -> list[str]:
+                           loopback_by_idx: dict[int, int], host_args: list[str]) -> list[str]:
         """The `docker run` options that follow from the app's settings (without name, env and mounts)."""
         cmd: list[str] = [
             "--restart",
@@ -3309,7 +3364,7 @@ class ServiceSupervisor:
         if adapter_cfg["network_mode"] == "host":
             cmd.extend(["--network", "host"])
             return cmd
-        cmd.extend(container_host_args(svc.env.get(HOSTS_ENV, "")))
+        cmd.extend(host_args)
         for idx, p in enumerate(ports):
             internal = int(p["internal"])
             expose = int(p["expose"]) if p.get("expose") else internal
@@ -3347,8 +3402,9 @@ class ServiceSupervisor:
         images: dict[str, str] = {}
         seen: dict[str, tuple[ManagedService, int]] = {}
         with self._lock:
-            for name in names:
-                svc = self._services.get(name)
+            found = [(name, self._services.get(name), self._service_generations.get(name, 0)) for name in names]
+        if found:  # without the lock: looking up a phone's name can take long while the router still starts
+            for name, svc, generation in found:
                 if (svc is None or svc.adapter != "tier3_docker" or svc.secret_refs or svc._runtime_secret_env
                         or ports_need_guard(svc.ports) or not svc.manifest.get("_deployment_id")
                         or os.path.lexists(self.restored_dir / name)):
@@ -3356,11 +3412,12 @@ class ServiceSupervisor:
                 try:
                     cfg = validate_docker_adapter(svc.manifest["adapters"]["tier3_docker"])
                     mounts = self._mount_args(svc.persistent_dir, cfg, create=False)
+                    hosts = [] if cfg["network_mode"] == "host" else container_host_args(svc.env.get(HOSTS_ENV, ""))
                 except (KeyError, TypeError, OSError, ValueError):
                     continue
                 images[name] = str(cfg["image"])
-                seen[name] = svc, self._service_generations.get(name, 0)
-                wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}), mounts,
+                seen[name] = svc, generation
+                wanted[name] = self._run_fingerprint(svc, self._container_options(svc, cfg, svc.ports, {}, hosts), mounts,
                                                      {**cfg["env"], **svc.env}, self._container_tail(cfg))
         eng = self._container_engine() if wanted else None
         if eng is None:
@@ -3867,6 +3924,8 @@ class ServiceSupervisor:
         self._stop_local_supervisor_thread(name)
         stop_ev = threading.Event()
         with self._lock:
+            if self._monitor_stop.is_set():  # `stop` would miss it, and it would run on beside the next worker's copy
+                return False, "this phone's worker is shutting down"
             self._stop_events[name] = stop_ev
             svc.status = "running"
             svc.started_at = time.time()
@@ -3877,8 +3936,14 @@ class ServiceSupervisor:
                 name=f"svc-{name}",
                 daemon=True,
             )
+            try:
+                t.start()
+            except RuntimeError as exc:  # the phone is short of processes
+                self._stop_events.pop(name, None)
+                svc.status = "failed"
+                svc.last_error = str(exc)
+                return False, svc.last_error
             self._threads[name] = t
-            t.start()
         return True, ""
 
     def _stop_local_supervisor_thread(self, name: str) -> None:
@@ -3926,19 +3991,18 @@ class ServiceSupervisor:
                 use_chroot = svc.adapter == "tier2_debian" and not bool(adapter_cfg.get("direct_host"))
                 cpath = svc.chroot_path or resolve_chroot_path("")
 
-            if use_chroot:
-                chroot_env = {**svc.env, **runtime_sec} if runtime_sec else svc.env
-                argv = build_chroot_argv(cpath, polite_cmd, env=chroot_env, workdir=workdir or None)
-                cwd_arg = None
-            else:
-                service_home = self.state_dir / "services" / name
-                service_home.mkdir(parents=True, exist_ok=True)
-                argv = ["sh", "-c", polite_cmd]
-                cwd_arg = workdir if (workdir and Path(workdir).is_dir()) else str(service_home)
-
             started = time.monotonic()
             proc: subprocess.Popen[bytes] | None = None
             try:
+                if use_chroot:
+                    chroot_env = {**svc.env, **runtime_sec} if runtime_sec else svc.env
+                    argv = build_chroot_argv(cpath, polite_cmd, env=chroot_env, workdir=workdir or None)
+                    cwd_arg = None
+                else:
+                    service_home = self.state_dir / "services" / name
+                    service_home.mkdir(parents=True, exist_ok=True)
+                    argv = ["sh", "-c", polite_cmd]
+                    cwd_arg = workdir if (workdir and Path(workdir).is_dir()) else str(service_home)
                 proc = subprocess.Popen(
                     argv,
                     cwd=cwd_arg,
@@ -3948,14 +4012,20 @@ class ServiceSupervisor:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 logger.write_line(f"Failed spawning '{name}': {exc}")
+                # Short of memory or processes, often the very reason why the app just died: that passes.
+                passes = isinstance(exc, OSError) and exc.errno in _SHORTAGE_ERRNOS
                 with self._lock:
+                    if stop_ev.is_set():
+                        return
                     svc = self._services.get(name)
                     if svc is not None:
-                        svc.status = "failed"
+                        svc.status = "restarting" if passes else "failed"
                         svc.last_error = str(exc)[:200]
-                return
+                if not passes or stop_ev.wait(BACKOFF_STEPS_SEC[-1]):
+                    return
+                continue
 
             killed_early = False
             with self._lock:
@@ -4361,8 +4431,17 @@ class ServiceSupervisor:
                     self._await_start_locked(svc)
                 to_start = []
         for name in to_start:
+            op_lock = self._service_op_lock(name)
+            if not op_lock.acquire(timeout=APP_BUSY_WAIT_SEC):
+                continue  # somebody deploys, starts or removes it right now
             try:
-                self._start_service_internal(name)
+                with self._lock:
+                    svc = self._services.get(name)
+                    wanted = svc is not None and svc.desired_state == "running" and svc.status == "stopped"
+                if wanted:
+                    self._start_service_internal(name)
             except Exception as exc:
                 LOG.warning("Post-reload reconcile start failed for '%s': %s", name, exc)
+            finally:
+                op_lock.release()
         return {"reconciled": True, "services": self.list_services()}

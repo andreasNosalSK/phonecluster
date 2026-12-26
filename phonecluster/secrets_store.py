@@ -255,7 +255,7 @@ class EncryptedSecretsStore:
         resolved = validate_vault_keyfile(str(kp), repo_root=self._repo_root)
         return resolved.read_bytes()
 
-    def _read_vault_locked(self, *, allow_init_key: bool = False) -> dict[str, Any]:
+    def _read_vault_locked(self) -> dict[str, Any]:
         vp = self.vault_path
         if vp.is_symlink():
             raise ValueError(f"Refusing symlinked secrets vault: {vp}")
@@ -263,7 +263,7 @@ class EncryptedSecretsStore:
             return {"schema_version": 1, "secrets": {}}
         if not is_encrypted_vault_file(vp):
             raise ValueError(f"Secrets vault '{vp}' is not a valid PCENC1 encrypted file")
-        key_bytes = self._load_key_bytes(allow_init=allow_init_key)
+        key_bytes = self._load_key_bytes()  # a new key could not open this vault
         plain = decrypt_vault_bytes(vp.read_bytes(), key_bytes)
         try:
             data = json.loads(plain.decode("utf-8"))
@@ -295,7 +295,7 @@ class EncryptedSecretsStore:
         sha_prefix = sha256_bytes(clean_val.encode("utf-8"))[:12]
 
         with exclusive_file_lock(self._lock_path()):
-            vault = self._read_vault_locked(allow_init_key=True)
+            vault = self._read_vault_locked()
             secrets_map = vault["secrets"]
             existing = secrets_map.get(clean_name)
             if existing is None and len(secrets_map) >= MAX_SECRETS_COUNT:
@@ -325,7 +325,7 @@ class EncryptedSecretsStore:
     def list_secrets(self) -> list[dict[str, Any]]:
         """List all stored secrets as metadata dicts ONLY (never plaintext values)."""
         with exclusive_file_lock(self._lock_path()):
-            vault = self._read_vault_locked(allow_init_key=False)
+            vault = self._read_vault_locked()
             secrets_map = vault["secrets"]
             return [
                 _secret_metadata_view(name, entry)
@@ -339,7 +339,7 @@ class EncryptedSecretsStore:
         with exclusive_file_lock(self._lock_path()):
             if not self.vault_path.exists():
                 return False
-            vault = self._read_vault_locked(allow_init_key=False)
+            vault = self._read_vault_locked()
             secrets_map = vault["secrets"]
             if clean_name not in secrets_map:
                 return False
@@ -351,7 +351,7 @@ class EncryptedSecretsStore:
         """Internal Master-only secret resolution for deploy, hydration, or rotation."""
         clean_name = validate_secret_name(name)
         with exclusive_file_lock(self._lock_path()):
-            vault = self._read_vault_locked(allow_init_key=False)
+            vault = self._read_vault_locked()
             entry = vault["secrets"].get(clean_name)
             if not isinstance(entry, Mapping) or "value" not in entry:
                 raise KeyError(f"Secret '{clean_name}' not found")
@@ -375,7 +375,7 @@ class EncryptedSecretsStore:
 
         needed_names = sorted(set(refs.values()))
         with exclusive_file_lock(self._lock_path()):
-            vault = self._read_vault_locked(allow_init_key=False)
+            vault = self._read_vault_locked()
             secrets_map = vault["secrets"]
             values_by_name: dict[str, str] = {}
             for sec_name in needed_names:
@@ -401,7 +401,7 @@ class EncryptedSecretsStore:
             names = [validate_secret_name(str(n)) for n in referenced_names]
             if names and self.vault_path.exists():
                 with exclusive_file_lock(self._lock_path()):
-                    vault = self._read_vault_locked(allow_init_key=False)
+                    vault = self._read_vault_locked()
                     secrets_map = vault["secrets"]
                     for sec_name in names:
                         entry = secrets_map.get(sec_name)
@@ -476,7 +476,6 @@ class EncryptedSecretsStore:
         all_ok = True
 
         for app_name, rec, ref_env in affected:
-            resolved_env, _used_refs = self.resolve_env_secrets(ref_env)
             adapter = str(rec.get("adapter") or "")
             tier = int(rec.get("tier") or (3 if adapter == "tier3_docker" else 2))
             is_tier3 = adapter == "tier3_docker" or tier == 3
@@ -484,6 +483,7 @@ class EncryptedSecretsStore:
             node_id = str(rec.get("node_id") or "")
 
             try:
+                resolved_env, _used_refs = self.resolve_env_secrets(ref_env)
                 if recreate_fn is not None:
                     cb_res = recreate_fn(app_name, rec, resolved_env)
                     ok = bool(cb_res.get("ok", True)) if isinstance(cb_res, Mapping) else bool(cb_res)
@@ -818,6 +818,9 @@ def reconcile_secret_hydration(
             rec = state_map.get(app_name)
             if not isinstance(rec, Mapping):
                 skipped.append({"node_id": node_id, "app": app_name, "reason": "not_in_apps_state"})
+                continue
+            if not node_id or rec.get("node_id") != node_id:  # the phone wrote this list: it may ask for its own apps only
+                skipped.append({"node_id": node_id, "app": app_name, "reason": "app_runs_on_another_node"})
                 continue
 
             env_map: dict[str, str] = {}

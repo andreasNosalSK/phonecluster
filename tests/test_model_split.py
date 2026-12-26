@@ -404,6 +404,7 @@ class ProfileTests(unittest.TestCase):
         for plan, name, url, sha in (
             (refused, "big-chat", URL, SHA), (self.plan, "Big Chat", URL, SHA), (self.plan, "a" * 40, URL, SHA),
             (self.plan, "big-chat", "http://example.org/m.gguf", SHA), (self.plan, "big-chat", URL + "'$(id)", SHA),
+            (self.plan, "big-chat", "https://example.org/{{secret:mqtt}}/m.gguf", SHA),  # sent to that server, filled in
             (self.plan, "big-chat", URL, ""), (self.plan, "big-chat", URL, "Z" * 64),
         ):
             with self.subTest(name=name, url=url, sha=sha), self.assertRaises(ValueError):
@@ -483,6 +484,11 @@ class StartScriptTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertIn(message, res.stderr)
         self.assertIn("usage", self._run().stderr)
+
+    def test_brackets_in_the_address_of_a_model(self) -> None:
+        res = self._run("head", MODEL_URL="https://127.0.0.1:1/model[Q4].gguf", MODEL_SHA256=SHA, LLAMA_API_KEY="sk-abc")
+        self.assertIn("download stopped", res.stderr)
+        self.assertNotIn("bad range", res.stderr)
 
 
 if __name__ == "__main__":

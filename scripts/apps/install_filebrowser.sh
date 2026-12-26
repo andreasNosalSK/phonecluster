@@ -37,12 +37,14 @@ if [ "${1:-install}" = "start" ]; then
       exit 1
       ;;
   esac
-  if [ ! -f "${FB_DB}" ]; then
+  # An empty database (a power cut during the first start) counts as none for File Browser: admin/admin again.
+  if [ ! -s "${FB_DB}" ]; then
     mkdir -p "$(dirname "${FB_DB}")"
     TMP_DB="${FB_DB}.new.$$"
     rm -f -- "${TMP_DB}"
     "${FB_BIN}" config init --database "${TMP_DB}" >/dev/null
     "${FB_BIN}" users add "${FB_USER}" "${FB_PASSWORD}" --perm.admin --database "${TMP_DB}" >/dev/null
+    sync
     mv -f -- "${TMP_DB}" "${FB_DB}"
     echo "phonecluster: created File Browser admin '${FB_USER}'."
   fi

@@ -715,6 +715,9 @@ class PairingManager:
         if not re.fullmatch(r"[0-9a-f]+", peer_pub_hex):
             self._dh_rate_limiter.record_failure(client_ip)
             return HTTPStatus.BAD_REQUEST, {"error": "Invalid dh_pub hex format."}
+        if not client_proof.isascii():  # compare_digest cannot compare it, so it would never count as a failure
+            self._dh_rate_limiter.record_failure(client_ip)
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid client_proof."}
 
         # Snapshot immutable session DH parameters and compute shared secret OUTSIDE `_attempt_lock`
         # so unauthenticated bad-DH requests cannot stall legitimate pairing completions.
@@ -1376,12 +1379,12 @@ def join_cluster_via_pairing(
         raise RuntimeError("Master sent invalid DH public key (failed safe-prime subgroup check).")
     actual_fp = fingerprint_public_key(pub_a)
     hello_fp = str(hello.get("fingerprint") or "").strip().upper()
-    if hello_fp and not hmac.compare_digest(hello_fp, actual_fp):
+    if hello_fp and hello_fp != actual_fp:  # public values
         raise RuntimeError(
             f"Master hello fingerprint mismatch ({hello_fp} != {actual_fp}) — possible spoofed Master!"
         )
     exp_fp = str(expected_fingerprint or "").strip().upper()
-    if exp_fp and not hmac.compare_digest(exp_fp, actual_fp):
+    if exp_fp and exp_fp != actual_fp:
         raise RuntimeError(
             f"Master DH key fingerprint mismatch (expected {exp_fp}, got {actual_fp}) — aborting before sending PIN proof!"
         )
@@ -1459,7 +1462,8 @@ def join_cluster_via_pairing(
     expected_server_proof = compute_proof(
         k_auth, "server", session_id, pub_a_hex, pub_b_hex, meta_canonical
     )
-    if not hmac.compare_digest(str(reply.get("server_proof", "")).lower(), expected_server_proof):
+    server_proof = str(reply.get("server_proof", "")).lower()
+    if not server_proof.isascii() or not hmac.compare_digest(server_proof, expected_server_proof):
         raise RuntimeError("Master authentication proof failed! Possible rogue/spoofed Master — aborting.")
 
     raw_node_id = str(reply.get("node_id") or "").strip()

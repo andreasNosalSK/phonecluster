@@ -15,7 +15,6 @@ Zero pip dependencies (Python 3.9+ stdlib only).
 from __future__ import annotations
 
 import hmac
-import io
 import json
 import os
 import re
@@ -25,12 +24,14 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
 from .log_stream import redact_log_line
 from .state_vault import (
     VAULT_ENC_MAGIC,
+    UntrustedTar,
     decrypt_vault_bytes,
     is_encrypted_vault_file,
     sha256_bytes,
@@ -161,7 +162,7 @@ def verify_backup_archive(
             }
         try:
             plain_bytes = decrypt_vault_bytes(raw_bytes, key_bytes)
-        except ValueError as exc:
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             errors.append(f"Decryption/HMAC verification failed: {exc}")
             return {
                 "ok": False,
@@ -183,11 +184,11 @@ def verify_backup_archive(
     total_read = 0
 
     try:
-        with tarfile.open(fileobj=io.BytesIO(plain_bytes), mode="r:*") as tf:
-            members = tf.getmembers()
-            if len(members) > MAX_TAR_MEMBERS:
-                errors.append(f"Archive has too many members ({len(members)} > {MAX_TAR_MEMBERS})")
-            for m in members[:MAX_TAR_MEMBERS]:
+        with UntrustedTar(plain_bytes, max_total_bytes=max_total_bytes) as tf:
+            for count, m in enumerate(tf, start=1):
+                if count > MAX_TAR_MEMBERS:
+                    errors.append(f"Archive has too many members (more than {MAX_TAR_MEMBERS})")
+                    break
                 if m.issym() or m.islnk() or m.isdev() or m.isfifo() or m.ischr() or m.isblk():
                     msg = f"Unsafe tar member type (symlink/hardlink/device/FIFO) rejected: {m.name!r}"
                     path_errors.append(msg)
@@ -200,7 +201,7 @@ def verify_backup_archive(
                         path_errors.append(str(exc))
                         errors.append(str(exc))
                     continue
-                if not m.isreg():
+                if not m.isreg() or m.issparse():
                     msg = f"Unsupported tar member type rejected: {m.name!r}"
                     path_errors.append(msg)
                     errors.append(msg)
@@ -245,7 +246,7 @@ def verify_backup_archive(
                             errors.append(s_err)
                         else:
                             sqlite_blobs.append((norm, data))
-    except (tarfile.TarError, EOFError, OSError) as exc:
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error) as exc:
         errors.append(f"Archive read/decompression failed: {exc}")
 
     # Verify embedded manifest.json if present
@@ -268,7 +269,7 @@ def verify_backup_archive(
                     errors.append(f"Manifest SHA-256 mismatch for {rel!r}")
                     hash_bad = True
             manifest_verified = not (missing or extra or hash_bad)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (ValueError, RecursionError) as exc:
             manifest_verified = False
             errors.append(f"Invalid manifest.json: {exc}")
 
@@ -337,8 +338,12 @@ def verify_vault_backups(
     results = [verify_backup_archive(arc, key_bytes=key_bytes) for arc in selected]
     passed = sum(1 for r in results if r["ok"])
     failed = len(results) - passed
+    errors = [f"{Path(r['archive_path']).name}: {err}" for r in results for err in r["errors"]]
+    if not results:
+        errors.append(f"There is no backup in {base}. Is its drive mounted?")
     return {
-        "ok": failed == 0,
+        "ok": not errors and failed == 0,
+        "errors": errors,
         "vault_dir": str(base),
         "checked_count": len(results),
         "passed_count": passed,
@@ -481,6 +486,20 @@ def sync_backups_offsite(
             raise RuntimeError("Refusing to execute sync command: secret value detected in argv")
 
     run_fn = runner if runner is not None else subprocess.run
+    found = files_planned if clean_backend == "sftp" else any(files for _dir, _dirs, files in os.walk(src_resolved))
+    if not found:  # `rclone sync` makes the other side the same, so it would delete every copy there
+        return {
+            "ok": False,
+            "backend": clean_backend,
+            "destination": clean_dest,
+            "dry_run": bool(dry_run),
+            "returncode": -1,
+            "command_preview": [],
+            "files_planned": [],
+            "stdout": "",
+            "stderr": "",
+            "error": f"There is no backup in {src_resolved}, so nothing was changed. Is its drive mounted?",
+        }
     preview = [_redact_text(a, secret_vals) for a in argv]
 
     try:

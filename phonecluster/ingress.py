@@ -21,6 +21,7 @@ import logging
 import os
 import selectors
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -44,9 +45,9 @@ from .config import (
 )
 from .tls_ca import (
     LocalCAError,
-    LocalCANotInitializedError,
     build_ingress_server_ssl_context,
     init_local_cluster_ca,
+    server_cert_needs_care,
 )
 from .workertls import is_same_host_endpoint
 
@@ -160,8 +161,6 @@ sys.stdout.buffer.write(got)
 
 def _splice_works_in_child() -> bool:
     """Try splice in a separate Python process, which a system call filter may kill without harm."""
-    import subprocess
-
     if not sys.executable:
         return False
     try:
@@ -389,6 +388,10 @@ class TcpIngressProxy:
     @property
     def is_running(self) -> bool:
         return self._sock is not None and not self._stop.is_set()
+
+    def use_ssl_context(self, ctx: "ssl.SSLContext") -> None:
+        """Use a renewed certificate for new connections."""
+        self._ssl_context = ctx
 
     def start(self) -> None:
         bind_h = normalize_host(self.route.bind_host) or "0.0.0.0"
@@ -1256,6 +1259,7 @@ class IngressManager:
         self._hostname_router: Any | None = None
         self._hostname_server: Any | None = None
         self._hostname_token = ""  # the cluster token its login page checks
+        self._certificates_checked_at: float | None = None
 
     @property
     def ca_dir(self) -> Path | None:
@@ -1307,9 +1311,7 @@ class IngressManager:
             return None
         if route.proto != "tcp":
             raise ValueError("TLS termination is supported only for TCP ingress routes")
-        try:
-            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
-        except LocalCANotInitializedError:
+        if server_cert_needs_care(ca_dir=self._ca_dir):
             lock = getattr(self.controller, "config_lock", None)
             if lock is not None:
                 with lock:
@@ -1317,7 +1319,7 @@ class IngressManager:
             else:
                 cfg = self.controller.config
             init_local_cluster_ca(config=cfg, ca_dir=self._ca_dir)
-            return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
+        return build_ingress_server_ssl_context(ca_dir=self._ca_dir)
 
     def served_directly(self, route: IngressRouteConfig) -> bool:
         """True when the app already answers on this very port of this computer, because it runs here.
@@ -1475,7 +1477,8 @@ class IngressManager:
         if router is not None:
             for hostname in router.hostnames():
                 if hostname not in hostnames:
-                    router.unregister_route(hostname)
+                    self._drop_hostname_route(hostname)
+        self._refresh_hostname_login()  # also when a certificate or the CA folder has a problem
         if hostnames:
             self._start_hostname_listener_if_ready()
 
@@ -1509,6 +1512,40 @@ class IngressManager:
                 self._start_proxy_locked(route, ssl_context=ctx)
                 reloaded += 1
         return reloaded
+
+    def check_certificates_daily(self) -> None:
+        """Called in every health round: once a day, look in the background for certificates that end soon."""
+        now = time.monotonic()
+        with self._lock:
+            if self._certificates_checked_at is not None and now - self._certificates_checked_at < 86400.0:
+                return
+            self._certificates_checked_at = now
+        threading.Thread(target=self.renew_certificates, name="certificate-renewal", daemon=True).start()
+
+    def renew_certificates(self) -> int:
+        """Renew certificates in their last 30 days while everything keeps running. Returns how many.
+
+        Starting a listener does the same, but a Master can run for longer than that without a restart.
+        Open connections carry on; new ones get the new certificate.
+        """
+        renewed = 0
+        with self._lock:
+            proxies = [p for p in self._proxies.values() if isinstance(p, TcpIngressProxy) and p.route.tls]
+            router = self._hostname_router
+        try:
+            if proxies and server_cert_needs_care(ca_dir=self._ca_dir):
+                ctx = self._ensure_tls_context(proxies[0].route)
+                for proxy in proxies:
+                    proxy.use_ssl_context(ctx)
+                renewed += 1
+        except (LocalCAError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            LOG.warning("Could not renew the Ingress server certificate: %s", exc)
+        for hostname in router.hostnames() if router is not None else ():
+            try:
+                renewed += router.renew_certificate(hostname)
+            except (LocalCAError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                LOG.warning("Could not renew the certificate of %s: %s", hostname, exc)
+        return renewed
 
     def expose(
         self,
@@ -1837,6 +1874,38 @@ class IngressManager:
                 f"Hostname route '{route.hostname}' target_port {target_port} targets a protected PhoneCluster control/SSH port"
             )
 
+    def _apply_hostname_route(self, route: Any) -> None:
+        """Serve `route`. Websockets opened under other settings of the same name are closed."""
+        router = self._ensure_hostname_router()
+        before = router.get_route(route.hostname)
+        router.register_route(route)
+        if before is not None and before[0] != route and self._hostname_server is not None:
+            self._hostname_server.close_websockets(route.hostname)
+
+    def _drop_hostname_route(self, hostname: str) -> None:
+        router = self._hostname_router
+        if router is None or hostname not in router.hostnames():
+            return
+        router.unregister_route(hostname)
+        if self._hostname_server is not None:
+            self._hostname_server.close_websockets(hostname)
+
+    def _refresh_hostname_login(self) -> None:
+        """After the cluster token was replaced, the old one and every login made with it must stop working."""
+        from .forward_auth import ForwardAuthManager
+
+        with self._lock, self.controller.config_lock:
+            token = str(self.controller.config.auth_token)
+            server = self._hostname_server
+            if server is None or token == self._hostname_token:
+                return
+            server.set_forward_auth(ForwardAuthManager(token))
+            self._hostname_token = token
+        for hostname in server.router.hostnames():
+            entry = server.router.get_route(hostname)
+            if entry is None or entry[0].require_cluster_login:
+                server.close_websockets(hostname)
+
     def register_hostname_route(
         self,
         route_dict: dict[str, Any],
@@ -1851,11 +1920,12 @@ class IngressManager:
         route = HostnameRoute.from_dict(route_dict)
         self._validate_hostname_route_target(route)
         router = self._ensure_hostname_router()
+        before = router.get_route(route.hostname)
         if mint_cert:
             from .tls_ca import is_ca_initialized
 
             if is_ca_initialized(ca_dir=self._ca_dir):
-                router.register_route(route)
+                self._apply_hostname_route(route)
         with self._lock, self.controller.config_lock:
             prev = list(getattr(self.controller.config, "hostname_routes", []) or [])
             updated = [r for r in prev if str(r.get("hostname") or "").lower() != route.hostname] + [route.to_dict()]
@@ -1865,6 +1935,10 @@ class IngressManager:
                     save_fn()
             except Exception:
                 self.controller.config.hostname_routes = prev
+                if before is not None:
+                    self._apply_hostname_route(before[0])
+                else:
+                    self._drop_hostname_route(route.hostname)
                 raise
         out = route.to_dict()
         warn = forward_auth_warning_for_app(route.app_name) if route.require_cluster_login else None
@@ -1882,8 +1956,7 @@ class IngressManager:
 
         clean_host = validate_route_hostname(hostname)
         with self._lock:
-            if self._hostname_router is not None:
-                self._hostname_router.unregister_route(clean_host)
+            self._drop_hostname_route(clean_host)
             with self.controller.config_lock:
                 prev = list(getattr(self.controller.config, "hostname_routes", []) or [])
                 remaining = [r for r in prev if str(r.get("hostname") or "").lower() != clean_host]
@@ -1922,21 +1995,20 @@ class IngressManager:
             raw_routes = list(getattr(self.controller.config, "hostname_routes", []) or [])
         router = self._ensure_hostname_router()
         registered = 0
+        self._refresh_hostname_login()
         for item in raw_routes:
             if isinstance(item, dict) and item.get("enabled", True):
                 try:
                     hroute = HostnameRoute.from_dict(item)
                     self._validate_hostname_route_target(hroute)
-                    router.register_route(hroute)
+                    self._apply_hostname_route(hroute)
                     registered += 1
-                except ValueError as exc:
-                    LOG.warning("Skipping unsafe persisted hostname route %r: %s", item.get("hostname"), exc)
+                except (ValueError, LocalCAError, OSError, subprocess.SubprocessError) as exc:
+                    # One bad route must not take the other names down, nor stay served as it was before.
+                    self._drop_hostname_route(str(item.get("hostname") or "").lower())
+                    LOG.warning("Not serving hostname route %r: %s", item.get("hostname"), exc)
         with self._lock:
             if self._hostname_server is not None:
-                if token != self._hostname_token:
-                    # The cluster token was replaced: the old one and every login made with it must stop working.
-                    self._hostname_server.set_forward_auth(ForwardAuthManager(token))
-                    self._hostname_token = token
                 return {"running": True, "port": self._hostname_server.listen_port, "routes": registered}
             fwd_auth = ForwardAuthManager(token)
             srv = HostnameHTTPSServer(router, bind_host=bind_host, listen_port=port, forward_auth=fwd_auth)

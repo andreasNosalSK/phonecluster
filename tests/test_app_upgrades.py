@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from phonecluster import app_upgrades, supervisor
+from phonecluster import app_upgrades, attention, supervisor
 from phonecluster.app_upgrades import AppUpgradeManager, UpgradeRefused, compare_images
 from phonecluster.apps import validate_profile
 from phonecluster.config import AutoUpdateConfig, ClusterConfig, IngressRouteConfig, NodeConfig, load_config, save_config
@@ -767,6 +767,49 @@ class UpgradeTests(MasterFixture):
         res = self.up.rollback_app("db")
         self.assertEqual((res["result"], self.container()["image"], self.record("db")["image"]), ("rolled_back", "db:16.2", "db:16.2"))
 
+    def test_an_upgrade_that_was_cut_short_needs_attention(self) -> None:
+        """The Master died after the phone got a version that does not run, so nobody watched it and nobody was told."""
+        def cut(path, _payload, reply):
+            if path == "/services/deploy":
+                raise KeyboardInterrupt
+            return reply
+
+        def listed() -> dict:
+            rows = self.up.check_deployed_upgrades(ask_workers=False)
+            return {i["id"]: i for i in attention.collect(login_required=True, upgrades=rows)}
+
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        self.assertNotIn("upgrade:web", listed())
+        self.after = cut
+        with self.assertRaises(KeyboardInterrupt):
+            self.up.upgrade_app("web")
+        self.after = None
+        with mock.patch.object(app_upgrades, "_process_alive", return_value=False):
+            item = listed()["upgrade:web"]
+        self.assertEqual((item["severity"], item["command"], item["tab"]), ("bad", "pc apps upgrade web", "apps"))
+        self.assertTrue(self.up.upgrade_app("web")["ok"])
+        self.assertNotIn("upgrade:web", listed())
+
+    def test_a_new_deploy_ends_an_upgrade_that_was_cut_short(self) -> None:
+        """It is what the refusal tells people to do, so it must help."""
+        def unplug(path, _payload, reply):
+            if path == "/services/deploy":
+                self.online = False
+            return reply
+
+        self.deploy("web")
+        self.pin("web", "web:1.1")
+        self.after = unplug
+        self.assertEqual(self.up.upgrade_app("web")["result"], "uncertain")
+        self.after, self.online = None, True
+        self.deploy("web")
+        self.assertFalse(self.row("web").get("interrupted"))
+        self.pin("web", "web:1.2")
+        self.assertNotIn("interrupted", self.up.upgrade_app("web", dry_run=True))
+        self.assertEqual(self.up.upgrade_app("web")["result"], "upgraded")
+        self.assertNotIn("pending", self.history("web"))
+
     def test_other_ports_open_new_routes_and_going_back_restores_the_old_ones(self) -> None:
         manager = mock.Mock()
         manager.expose.side_effect = lambda route, **_k: {"ok": True}
@@ -1112,8 +1155,6 @@ class ApiTests(MasterFixture):
         self.assertEqual((code, "power cut" in reply["error"]), (409, True))
 
     def test_one_quiet_notice_for_all_outdated_apps(self) -> None:
-        from phonecluster import attention
-
         self.deploy("web")
         self.deploy("db")
         items = lambda: {i["id"]: i for i in self.req("/api/attention")[1]["items"]}  # noqa: E731

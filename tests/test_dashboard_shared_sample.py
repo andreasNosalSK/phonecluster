@@ -239,6 +239,28 @@ class SharedSampleTest(unittest.TestCase):
             self.assertIsNone(headers["ETag"])
             self.assertNotIn(b"summary", body)
 
+    def test_without_a_login_nobody_reads_commands_and_their_output(self) -> None:
+        job = {"job_id": "j1", "command": "mysql -psecret-word", "last_output": "secret-word accepted"}
+        feed = {"node_id": "up", "online": True, "active": [job], "recent": [job]}
+        health = self._health
+
+        def busy(node: NodeConfig) -> NodeSnapshot:
+            snap = health(node)
+            if snap.online:
+                snap.health["active_job_list"] = [job]
+            return snap
+
+        with mock.patch.object(self.ctrl, "check_node_health", busy), \
+                mock.patch.object(self.ctrl, "check_node_health_and_jobs", lambda n: (busy(n), dict(feed, node_id=n.id))), \
+                mock.patch.object(self.ctrl, "get_node_jobs", lambda n: dict(feed, node_id=n.id)):
+            self.sample()
+            for path in ("/api/live", "/api/live?history=new", "/api/jobs", "/api/status"):
+                status, _headers, body = self.get(path, token="")
+                self.assertEqual(status, 200, path)
+                self.assertIn(b"j1", body, path)
+                self.assertNotIn(b"secret-word", body, path)
+                self.assertIn(b"secret-word", self.get(path)[2], path)
+
     def test_login_and_lockout_come_before_any_kept_answer(self) -> None:
         self.ctrl.config.dashboard_require_auth = True
         self.sample()

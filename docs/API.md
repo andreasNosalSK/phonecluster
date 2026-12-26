@@ -310,7 +310,7 @@ The same operations are available as `pc tls show`, `pc tls pin`, `pc tls status
 - `POST /update/reload` — Reconcile `services.json` and `thermal.json` from disk non-destructively (keeps independent Tier 3 Docker containers and healthy supervised processes running).
 - `POST /backup/probe` — Validate a worker backup path (confinement, no symlinks, Tier 3 `$HOME` guard) and report writability & free disk MB.
 - `POST /backup/snapshot` — Create a SHA-256-verified `.tar.gz` snapshot of `services.json`, `thermal.json`, and bounded persistent app data (`store_local` and/or `return_archive_b64`).
-- `POST /backup/receive` — Verify and atomically store an incoming snapshot archive on a designated `storage_node` (`0600`).
+- `POST /backup/receive` — Verify and atomically store an incoming snapshot archive on a designated `storage_node` (`0600`). Deletes the oldest snapshots beyond `keep_backups`, except those in `protected_snapshot_ids`.
 - `POST /backup/restore` — Verify SHA-256 manifest, reject tar-slip/symlinks/devices, restore worker configs/app data, and reconcile services.
 
 ### Dashboard API (`/api/autoupdate/*`)

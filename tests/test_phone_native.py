@@ -960,6 +960,15 @@ class TestWave1Integration(unittest.TestCase):
             self.assertTrue(r_wan["ok"], r_wan)
             self.assertEqual(ran_cmds[-1], ["ip", "route", "replace", "default", "via", "10.77.1.2", "dev", "pcusb1", "metric", "600"])
 
+            # Switched off during a failover: the route can still be removed, but not made again
+            cfg.wan_failover = {**cfg.wan_failover, "enabled": False}
+            save_config(cfg, cfg_path)
+            wan_req = {"node_id": "phone-1", "serial": "SERPHONE001", "iface": "pcusb1", "metric": 600}
+            for action, allowed in (("wan_route_disable", True), ("wan_route_enable", False)):
+                ran_cmds.clear()
+                res = mod.execute_recovery_request({"action": action, **wan_req}, config_path=cfg_path, cmd_runner=fake_run)
+                self.assertEqual((res["ok"], bool(ran_cmds)), (allowed, allowed), res)
+
             r_on = mod.execute_recovery_request(
                 {"action": "uhubctl_on", "node_id": "phone-1", "serial": "SERPHONE001", "hub_location": "1-1", "port": 2},
                 config_path=cfg_path,

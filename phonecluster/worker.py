@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import contextlib
 import functools
 import hmac
 import http.client
@@ -31,7 +32,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import __version__ as PHONECLUSTER_VERSION
 from .auth import (
@@ -122,6 +123,7 @@ _CTRL_LOG_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 MAX_OUTPUT_BYTES = 512 * 1024  # 512 KiB per stream to protect 4 GB phones from OOM
 MAX_REQUEST_BYTES = 2 * 1024 * 1024  # 2 MiB max JSON payload (allows inline scripts)
+MAX_BIG_BODIES_PER_IP = 4  # requests above MAX_REQUEST_BYTES in memory at once whose signature is not checked yet
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
@@ -255,6 +257,7 @@ class WorkerState:
                 LOG.warning("Ignoring unreadable %s: %s", self._power_config_file, exc)
         self.autonomous_power_guard = WorkerAutonomousPowerGuard(ups_cfg)
         self._power_resume_thread: threading.Thread | None = None
+        self._powered = True  # as of the last battery check
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
@@ -349,6 +352,14 @@ class WorkerState:
         except ValueError:
             pass
         return False
+
+    def is_known_client(self, client_ip: str) -> bool:
+        """Like `is_client_ip_allowed`, but never waits for DNS: for the thread that accepts every connection."""
+        with self.lock:
+            if not self.allowed_client_ips:
+                return True
+            exact_ips, networks = self._allowed_exact_ips, self._allowed_networks
+        return self._match_allowed_client(client_ip, exact_ips, networks)
 
     def is_client_ip_allowed(self, client_ip: str) -> bool:
         """Return True if `client_ip` satisfies the optional Master source-IP allowlist."""
@@ -561,6 +572,7 @@ class WorkerState:
 
     def resume_after_power_cut(self, health: dict[str, Any], *, has_battery: bool) -> None:
         """Start the apps a power cut paused when the Master is not there to do it."""
+        self._powered = not has_battery or str(health.get("battery_status") or "").upper() != "DISCHARGING"
         held = self.supervisor.power_held()
         guard = self.autonomous_power_guard
         if not guard.resume_due(health, held=bool(held), has_battery=has_battery):
@@ -574,6 +586,8 @@ class WorkerState:
             for i, name in enumerate(held):
                 if i:
                     time.sleep(guard.config.resume_stagger_sec)
+                if not self._powered:
+                    return  # gone again: what is still off stays off until the next time
                 code, body = self.supervisor.service_action(name, {"action": "power_resume"})
                 if code == 200:
                     LOG.info("Power is back: started '%s' again", name)
@@ -1968,8 +1982,11 @@ class BatteryGuardLoop(threading.Thread):
         if auto_guard is not None and auto_guard.config.autonomous_shutdown_enabled:
             def _stop_managed_services() -> list[dict[str, Any]]:
                 stopped: list[dict[str, Any]] = []
+                self.state._powered = False
                 with self.state.supervisor.starts_paused(wait_sec=0):  # or the next app would start meanwhile
-                    for svc in self.state.supervisor.list_services():
+                    # An app that is being deployed comes last: the others must not wait for it on an empty battery.
+                    for svc in sorted(self.state.supervisor.list_services(),
+                                      key=lambda s: self.state.supervisor.is_busy(str(s.get("name") or ""))):
                         sname = str(svc.get("name") or "")
                         if sname and svc.get("status") not in {"stopped", "removed"}:
                             code, body = self.state.supervisor.service_action(sname, {"action": "stop", "reason": "power"})
@@ -2026,6 +2043,23 @@ def _atomic_write_tls_file(dest: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def _replace_tls_pair(cert_path: Path, key_path: Path, cert: bytes, key: bytes, build_context: Callable[[], Any]) -> Any:
+    """Write key and certificate and load them. When that fails, the old two return: one new and one old file
+    are useless together, and the Master could not reach the worker after its next start."""
+    old = [(p, p.read_bytes(), mode) for p, mode in ((key_path, 0o600), (cert_path, 0o644)) if p.is_file()]
+    try:
+        _atomic_write_tls_file(key_path, key, 0o600)
+        _atomic_write_tls_file(cert_path, cert, 0o644)
+        return build_context()
+    except Exception:
+        for path, data, mode in old:
+            try:
+                _atomic_write_tls_file(path, data, mode)
+            except (OSError, TLSIdentityError) as exc:
+                LOG.error("Could not put back %s: %s", path, exc)
+        raise
+
+
 def _read_regular_tls_bytes(path: Path) -> bytes:
     if path.is_symlink() or not path.is_file():
         raise TLSIdentityError(f"TLS artifact is missing or not a regular file: {path}")
@@ -2062,6 +2096,9 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(max(64, int(state.max_concurrency) * 2 + 16))
         self._ip_conns_lock = threading.Lock()
         self._ip_conns: dict[str, int] = {}
+        self._big_bodies: dict[str, int] = {}
+        self._big_bodies_changed = threading.Condition()
+        self._conn_keys: dict[Any, str] = {}  # which place each open connection holds
         self._max_conns_per_ip = max(16, int(state.max_concurrency) + 16)
         self._max_conns_loopback = max(48, int(state.max_concurrency) * 2 + 16)
         clean_host = normalize_host(str(server_address[0])) or "0.0.0.0"
@@ -2329,9 +2366,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
                         _atomic_write_tls_file(prev_dir / KEY_FILENAME, old_key_bytes, 0o600)
                         _atomic_write_tls_file(prev_dir / CERT_FILENAME, old_cert_bytes, 0o644)
                     # Swap active key & cert atomically, then build & hot-swap live SSLContext
-                    _atomic_write_tls_file(active_key, stg_key_bytes, 0o600)
-                    _atomic_write_tls_file(active_cert, stg_cert_bytes, 0o644)
-                    new_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+                    new_ctx = _replace_tls_pair(active_cert, active_key, stg_cert_bytes, stg_key_bytes,
+                                                lambda: self._build_live_context(tls_dir, active_cert, active_key))
                 except Exception as exc:
                     return HTTPStatus.INTERNAL_SERVER_ERROR, {
                         "ok": False,
@@ -2389,9 +2425,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             active_key = tls_dir / KEY_FILENAME
             try:
                 _private_dir(tls_dir)
-                _atomic_write_tls_file(active_key, prev_key_bytes, 0o600)
-                _atomic_write_tls_file(active_cert, prev_cert_bytes, 0o644)
-                restored_ctx = self._build_live_context(tls_dir, active_cert, active_key)
+                restored_ctx = _replace_tls_pair(active_cert, active_key, prev_cert_bytes, prev_key_bytes,
+                                                 lambda: self._build_live_context(tls_dir, active_cert, active_key))
             except Exception as exc:
                 return HTTPStatus.INTERNAL_SERVER_ERROR, {
                     "ok": False,
@@ -2417,6 +2452,8 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
     def _acquire_ip_slot(self, client_ip: str) -> str | None:
         key = AuthRateLimiter._norm_ip(client_ip)
         is_lb = key in {"127.0.0.1", "::1"} or key.startswith("127.")
+        if not is_lb and not self.state.is_known_client(client_ip):
+            key = "strangers"  # they only get a refusal, and share the places of one address for that
         dyn_cap = max(self._max_conns_per_ip, int(self.state.max_concurrency) + 16)
         cap = max(self._max_conns_loopback, dyn_cap) if is_lb else dyn_cap
         with self._ip_conns_lock:
@@ -2425,6 +2462,24 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
                 return None
             self._ip_conns[key] = cur + 1
             return key
+
+    @contextlib.contextmanager
+    def big_body_place(self, client_ip: str, wait_sec: float) -> Iterator[bool]:
+        """Wait for one of the few places for a large body of this address; yields False when none got free."""
+        with self._big_bodies_changed:
+            ok = self._big_bodies_changed.wait_for(
+                lambda: self._big_bodies.get(client_ip, 0) < MAX_BIG_BODIES_PER_IP, timeout=wait_sec)
+            if ok:
+                self._big_bodies[client_ip] = self._big_bodies.get(client_ip, 0) + 1
+        try:
+            yield ok
+        finally:
+            if ok:
+                with self._big_bodies_changed:
+                    self._big_bodies[client_ip] -= 1
+                    if not self._big_bodies[client_ip]:
+                        del self._big_bodies[client_ip]
+                    self._big_bodies_changed.notify_all()
 
     def _release_ip_slot(self, key: str) -> None:
         with self._ip_conns_lock:
@@ -2443,15 +2498,20 @@ class WorkerHTTPServer(TLSSniffingServerMixin, ThreadingHTTPServer):
             self._release_ip_slot(ip_key)
             self.shutdown_request(request)
             return
+        with self._ip_conns_lock:
+            self._conn_keys[client_address] = ip_key
         try:
             super().process_request(request, client_address)
         except Exception:
+            with self._ip_conns_lock:
+                self._conn_keys.pop(client_address, None)
             self._conn_sem.release()
             self._release_ip_slot(ip_key)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        ip_key = AuthRateLimiter._norm_ip(str(client_address[0]))
+        with self._ip_conns_lock:
+            ip_key = self._conn_keys.pop(client_address, "")
         try:
             super().process_request_thread(request, client_address)
         finally:
@@ -2640,18 +2700,27 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                 self.server.state.rate_limiter.record_failure(norm_ip)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: {reason}"})
                 return False, b""
-            raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
-            if raw_body is None:
-                self.server.state.rate_limiter.record_failure(norm_ip)
-                return False, b""
-            ok, reason = verify_hmac_request(
-                self.headers,
-                method,
-                path,
-                raw_body,
-                self.server.state.auth_token,
-                replay_cache=self.server.state.replay_cache,
-            )
+            size, _status, _msg = parse_strict_content_length(self.headers, max_body_bytes)
+            big = read_body and (size or 0) > MAX_REQUEST_BYTES
+            # Anybody can send 24 MiB with a made-up signature, and the whole body is needed to check it.
+            with self.server.big_body_place(norm_ip, body_deadline_sec) if big else contextlib.nullcontext(True) as place:
+                if not place:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many large transfers at once"})
+                    return False, b""
+                raw_body = self._read_raw_body(deadline_sec=body_deadline_sec, max_bytes=max_body_bytes) if read_body else b""
+                if raw_body is None:
+                    self.server.state.rate_limiter.record_failure(norm_ip)
+                    return False, b""
+                ok, reason = verify_hmac_request(
+                    self.headers,
+                    method,
+                    path,
+                    raw_body,
+                    self.server.state.auth_token,
+                    replay_cache=self.server.state.replay_cache,
+                )
+                if not ok:
+                    raw_body = b""
             if not ok:
                 if "clock skew" not in reason:
                     self.server.state.rate_limiter.record_failure(norm_ip)
@@ -3051,6 +3120,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     backup_dir=bdir,
                     min_free_disk_mb=int(payload.get("min_free_disk_mb") or 256),
                     keep_backups=int(payload.get("keep_backups") or 7),
+                    protected_snapshot_ids=payload.get("protected_snapshot_ids"),
                 )
                 res["node_id"] = self.server.state.node_id
                 self._send_json(HTTPStatus.OK, res)

@@ -500,3 +500,62 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **`pc sync` Reliability:** Local Master syncs/restarts directly without self-SSH; excludes `logs/`, `.git/`, `.phonecluster/`, `config/`, and `__pycache__/`; passes GNU tar `--warning=no-timestamp`; removes hardcoded `phablet:22` defaults for Android/Termux.
 - **`pc doctor` & `pc apps audit` Signal Quality:** Distinguishes non-root `nftables` permission errors when `/etc/phonecluster/usb_isolation.nft` exists, separates unmanaged external host Docker containers from PhoneCluster-managed containers, flags worker clock skew (`> 30s`), flags Tier 2 vs. Termux runtime mismatches, and adds ADB/USBGuard safety guidance.
 - **CLI, Ingress & Installer Polish:** Added `--node`/`--target` aliases, `--apply` on `pc tls require on`, host role banner + `OVERWRITE MASTER` guard in `install.sh`, `IngressManager.ca_dir` property, clean HTTP `400`/`431` half-close drain in hostname proxy, and `RuntimeError` guard around Tier 2 tmpfs secret cleanup.
+
+### Security
+Nine reviews of the whole project, each looking for real weak spots in one area. Every problem was shown before it was fixed, and nearly every fix has a test.
+
+**Failover, upgrades and power cuts**
+- An app whose data is restored or moved to another phone keeps the version that wrote its data. Before, it came back in the catalog's version, which often cannot read the files.
+- You are told when apps are down but cannot be moved: with a full or read-only SD card, or an unfinished move. The message about a moved app names the passwords from `--env` that only the old phone knew.
+- A Master whose clock jumps no longer moves apps too early, invents or hides a power cut, silences alerts, or thinks a phone was on the charger for days.
+- A charger that the Master switched off always comes on again, also after a restart. Phones with an older version start their apps again after a short power cut.
+- Deploying an app again ends an upgrade that was cut short, and such an upgrade is listed under "Needs attention".
+- An alert that could not be sent is sent once the network is back. Accents in the cluster name no longer stop ntfy alerts.
+
+**Phones**
+- Upgrading a phone to Debian a second time no longer deletes what its apps saved since the first time.
+- A hot phone pauses its other apps even while one is being deployed, and on an empty battery apps stop cleanly without waiting for that.
+- Changed secrets and updates no longer start an app that is paused or stopped, or start one twice. Stopping an app ends all of its processes.
+- Apps, downloads and the app status recover by themselves after a phone was briefly short of memory or processes.
+- Devices that are not allowed can no longer use up a phone's connections or fill its memory.
+
+**Backups and secrets**
+- A phone gets only the secrets of the apps that run on it.
+- A small hostile archive can no longer use up the Master's memory, and a storage phone cannot hand out another archive than the one it was given.
+- The newest snapshot of every phone and app is kept, on the Master and on a storage phone. A failed snapshot, a full disk or a damaged list of snapshots no longer costs an older good one.
+- Backups go on after the Master's clock was wrong, stay usable after encryption is turned off, and keep file names exactly.
+- `pc backup sync` refuses an empty source, which `rclone sync` would copy by deleting everything on the other side. `pc backup verify` no longer calls an empty folder OK.
+- The copy for the standby Master now includes the local certificate authority and the encrypted secrets, and damaged settings no longer replace its last good copy.
+- A lost secrets key is reported instead of being replaced, and changing a secret reaches all apps even if one names a missing one.
+
+**Dashboard**
+- Lock clears every tab, including typed passwords and unsaved settings. Answers that arrive after Lock no longer show up, and the phones are hidden at once when login is required.
+- A replaced login token stops working at once, also for open log streams. People who are not logged in no longer see the commands of jobs or their output.
+- Another web page open in your browser can no longer lock you out, and one device can no longer block the dashboard by holding connections open.
+- Nonsense data from one phone no longer stops the dashboard for all the others. The page no longer freezes when the Master goes away in the middle of an answer.
+- A double click no longer answers the question it brought up, such as going back to an older version.
+
+**Network and HTTPS names**
+- A request to an HTTPS name can no longer hide a second one. A new token, allowlist or removed name takes effect at once, also for open websockets.
+- Certificates renew themselves under the same authority, and a power cut or wrong clock no longer breaks them.
+- Stricter Network Guard rules also end open connections, and the block on private addresses covers the home's public IPv6 addresses.
+- One device can no longer use up all connections of the HTTPS names or the Network Guard (at most 96 and 20 per address).
+
+**Importing apps**
+- A compose file cannot ask for the passwords of other apps, and the review names what is borrowed. Crafted compose, `.env` and model files can no longer stall the dashboard or fill its memory.
+- Deploying an app with data again without naming a phone keeps it on the phone that has the data.
+- One damaged custom profile no longer hides the catalog, and splitting an app saves all parts or none.
+
+**Setup and updates**
+- An old signed release can no longer be offered under a newer version number, by `pc update`, the installer or automatic updates.
+- An update that a power cut stopped is repaired and finished by the next one. `pc update` leaves your own changes alone.
+- `pc sync` keeps the working version on a phone whose disk is full, and no longer waits forever for a phone that went off.
+- Text from phones can no longer control the terminal in which you run `pc`, and malformed pairing requests count as failed attempts.
+- The timer for automatic updates installed with `--system` now also works before the first backup. **Install it again to get this.**
+
+**3D-print hub, air hub and other apps**
+- An ozone or UV-C sanitizer counts as off only once it has confirmed it; until then the room stays "do not enter". A broken sensor or a clock correction no longer stops the fan control or the timer.
+- Half an upload is no longer printed, and a job started twice at once is printed once. Old uploads no longer fill the phone.
+- A camera cannot send a page with scripts in place of its picture.
+- A power cut during the first start no longer leaves File Browser and AdGuard Home without a login.
+- Passwords of Copyparty, Kopia, marimo, Reposilite, VictoriaMetrics and the bundled MQTT programs no longer show in the phone's process list.

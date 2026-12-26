@@ -44,6 +44,8 @@ if [ "${1:-install}" = "start" ]; then
     ""|*[!A-Za-z0-9._@-]*) echo "Error: ADGUARD_ADMIN_USER must be letters, digits, '.', '_', '@' or '-'." >&2; exit 1 ;;
   esac
   mkdir -p "${AGH_WORK}" "$(dirname "${AGH_CONF}")"
+  # An empty config (a power cut during the first start) has no admin: AdGuard would ask nobody for a login.
+  [ -s "${AGH_CONF}" ] || rm -f -- "${AGH_CONF}"
   if [ ! -f "${AGH_CONF}" ]; then
     # The first-run setup talks to AdGuard's local API with wget (busybox in the image, apt on Tier 2).
     if ! command -v wget >/dev/null 2>&1; then

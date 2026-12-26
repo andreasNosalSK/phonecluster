@@ -59,13 +59,10 @@ from phonecluster.supervisor import SERVICE_FEATURES, ServiceSupervisor, validat
 from phonecluster.tls_ca import export_caddyfile
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
+
 TEST_NET = "192.0.2.10"  # RFC 5737 documentation address: never the test client
-
-
-def _free_port(kind: int = socket.SOCK_STREAM) -> int:
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _tcp_roundtrip(port: int, payload: bytes = b"hello", timeout: float = 3.0) -> bytes:
@@ -392,7 +389,7 @@ class TestIngressAllowFrom(unittest.TestCase):
     def test_udp_drops_unlisted_senders_without_a_session(self) -> None:
         upstream = _CountingUdpServer()
         try:
-            open_port, closed_port = _free_port(socket.SOCK_DGRAM), _free_port(socket.SOCK_DGRAM)
+            open_port, closed_port = _free_port(), _free_port()
             self.mgr.expose(self._route(open_port, upstream.port, "udp", ["127.0.0.1"]))
             self.assertEqual(_udp_roundtrip(open_port, b"ping"), b"UDPECHO:ping")
 
@@ -503,7 +500,7 @@ class TestWorkerGuard(unittest.TestCase):
         self.assertEqual(rows["wiki"]["ports"][0]["allow_from"], [TEST_NET])
 
     def test_udp_port_guard(self) -> None:
-        pub, pub2 = _free_port(socket.SOCK_DGRAM), _free_port(socket.SOCK_DGRAM)
+        pub, pub2 = _free_port(), _free_port()
         code, res = self.sup.deploy_service(
             _docker_payload(
                 "voip",

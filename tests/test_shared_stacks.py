@@ -91,6 +91,32 @@ class Cluster(unittest.TestCase):
         return {a: r["node_id"] for a, r in self.apps.load_apps_state(config_path=self.path).items()}
 
 
+class RedeployTests(Cluster):
+    def test_an_app_that_is_deployed_again_stays_where_its_data_is(self) -> None:
+        self.temp["p1"] = 20.0
+        self.deploy("broker")
+        self.temp["p1"] = 38.0  # another phone would win now
+        self.free["p1"] = 10  # its own memory comes back when it is replaced
+        self.assertEqual(self.deploy("broker")["node_id"], "p1")
+        self.assertEqual(self.where(), {"broker": "p1"})
+        self.assertEqual(self.deploy("broker", target_node="p2")["node_id"], "p2", "a named phone still counts")
+
+    def test_nothing_starts_elsewhere_while_that_phone_is_off(self) -> None:
+        self.temp["p1"] = 20.0
+        self.deploy("broker")
+        self.off = {"p1"}
+        with self.assertRaisesRegex(ValueError, "p1: offline.*stays on p1.*Nothing was changed.*--node"):
+            self.deploy("broker")
+        self.assertEqual((self.sent, self.where()), ([], {"broker": "p1"}))
+
+    def test_an_app_of_a_phone_that_left_the_cluster_gets_a_new_one(self) -> None:
+        self.temp["p1"] = 20.0
+        self.deploy("broker")
+        self.cfg.nodes = self.cfg.nodes[1:]
+        self.assertTrue(self.deploy("broker")["ok"])
+        self.assertNotEqual(self.where()["broker"], "p1")
+
+
 class SharedAppTests(Cluster):
     def test_a_second_template_uses_the_app_that_runs_already(self) -> None:
         self.temp["p1"] = 25.0

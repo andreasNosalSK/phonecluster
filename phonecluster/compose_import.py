@@ -28,22 +28,27 @@ import hashlib
 import json
 import re
 import shlex
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from .apps import VALID_APP_CATEGORIES, analyze_profile_security, validate_profile
-from .appsecrets import SECRET_REF_RE
+from .appsecrets import _SECRET_IN_TEXT_RE, SECRET_REF_RE
 from .categories import DEFAULT_CATEGORY, normalize_category
 from .config import validate_app_name
 from .scaffold import (
     RESERVED_CORE_PORTS,
     _atomic_write_profile,
     _resolve_apps_dir,
+    collect_secret_labels,
     collect_used_ports,
 )
 
 MAX_COMPOSE_BYTES = 256 * 1024
 MAX_ALIAS_VALUES = 20_000
+MAX_UNFOLDED_CHARS = 2 * 1024 * 1024  # text that aliases or variables may add to a file
+MAX_DEPTH = 64  # lists and maps inside each other; real compose files need fewer than 10
+MAX_LIST = 256  # entries of one ports:, volumes: or expose: list; a profile can hold 16
 
 
 class ComposeError(ValueError):
@@ -54,7 +59,8 @@ class ComposeError(ValueError):
 # Minimal YAML reader for compose files
 # ---------------------------------------------------------------------------
 
-_KEY_RE = re.compile(r"""^(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#\[\]{},][^#]*?)\s*:(?:\s+|$)""")
+# Has only one way to match a line, so a long one cannot keep it busy. A key may come with the spaces after it.
+_KEY_RE = re.compile(r"""^(?P<key>"(?:[^"\\]|\\.)*"\s*|'(?:[^']|'')*'\s*|[^\s'"#\[\]{},][^#:]*(?::(?!\s|$)[^#:]*)*):(?:\s+|$)""")
 _ANCHOR_RE = re.compile(r"&([A-Za-z0-9_.-]{1,64})(?:\s+(.*))?")
 _ALIAS_RE = re.compile(r"\*([A-Za-z0-9_.-]{1,64})")
 _UNSUPPORTED_START = ("&", "*", "!", "<<", "%", "@", "`")
@@ -114,7 +120,7 @@ def _scalar(raw: str, line_no: int) -> Any:
         return False
     if low in {"null", "~"}:
         return None
-    if re.fullmatch(r"[-+]?\d+", raw):
+    if re.fullmatch(r"[-+]?\d{1,64}", raw):
         return int(raw)
     if re.fullmatch(r"[-+]?\d+\.\d+", raw):
         return float(raw)
@@ -122,10 +128,9 @@ def _scalar(raw: str, line_no: int) -> Any:
 
 
 def _split_flow(body: str, line_no: int) -> list[str]:
-    parts, cur, quote, depth = [], "", "", 0
-    for ch in body:
+    parts, start, quote, depth = [], 0, "", 0
+    for pos, ch in enumerate(body):
         if quote:
-            cur += ch
             if ch == quote:
                 quote = ""
             continue
@@ -133,17 +138,17 @@ def _split_flow(body: str, line_no: int) -> list[str]:
             quote = ch
         elif ch in "[{":
             depth += 1
+            if depth > MAX_DEPTH:
+                raise ComposeError(f"line {line_no}: more than {MAX_DEPTH} lists and maps inside each other")
         elif ch in "]}":
             depth -= 1
         elif ch == "," and depth == 0:
-            parts.append(cur.strip())
-            cur = ""
-            continue
-        cur += ch
+            parts.append(body[start:pos].strip())
+            start = pos + 1
     if quote or depth:
         raise ComposeError(f"line {line_no}: unbalanced quotes or brackets in a [ ] / {{ }} value")
-    if cur.strip():
-        parts.append(cur.strip())
+    if body[start:].strip():
+        parts.append(body[start:].strip())
     return parts
 
 
@@ -183,7 +188,7 @@ class _Lines:
             self.items.append((no, len(content) - len(content.lstrip()), stripped))
         self.pos = 0
         self.anchors: dict[str, Any] = {}
-        self.copied = 0  # values created by aliases, so a small file cannot unfold into a huge one
+        self.copied = self.copied_chars = 0  # what aliases created, so a small file cannot unfold into a huge one
 
     def alias(self, name: str, line_no: int) -> Any:
         if name not in self.anchors:
@@ -194,6 +199,10 @@ class _Lines:
         self.copied += 1
         if self.copied > MAX_ALIAS_VALUES:
             raise ComposeError(f"line {line_no}: the YAML aliases unfold into more than {MAX_ALIAS_VALUES} values")
+        if isinstance(value, str):
+            self.copied_chars += len(value)
+            if self.copied_chars > MAX_UNFOLDED_CHARS:
+                raise ComposeError(f"line {line_no}: the YAML aliases unfold into more than {MAX_UNFOLDED_CHARS // 1024} KB")
         if isinstance(value, dict):
             return {k: self._copy(v, line_no) for k, v in value.items()}
         if isinstance(value, list):
@@ -343,8 +352,23 @@ def parse_compose(text: str) -> dict[str, Any]:
     """Parse compose JSON or the common compose YAML subset into plain Python data."""
     if len(text.encode("utf-8")) > MAX_COMPOSE_BYTES:
         raise ComposeError(f"compose file is larger than {MAX_COMPOSE_BYTES // 1024} KB")
-    stripped = text.lstrip()
-    if stripped.startswith("{"):
+    try:
+        data = _parse(text)
+    except RecursionError:
+        raise ComposeError(f"more than {MAX_DEPTH} lists and maps inside each other") from None
+    level, depth = [data], 0
+    while level:
+        depth += 1
+        if depth > MAX_DEPTH:
+            raise ComposeError(f"more than {MAX_DEPTH} lists and maps inside each other")
+        level = [v for item in level for v in (item.values() if isinstance(item, dict) else item) if isinstance(v, (dict, list))]
+    if not isinstance(data.get("services"), dict) or not data["services"]:
+        raise ComposeError("not a compose file: no 'services:' map found")
+    return data
+
+
+def _parse(text: str) -> dict[str, Any]:
+    if text.lstrip().startswith("{"):
         try:
             data = json.loads(text)
         except ValueError as exc:
@@ -358,7 +382,7 @@ def parse_compose(text: str) -> dict[str, Any]:
         left = lines.peek()
         if left is not None:
             raise ComposeError(f"line {left[0]}: could not read {left[2][:40]!r} (check its indentation)")
-    if not isinstance(data, dict) or not isinstance(data.get("services"), dict) or not data["services"]:
+    if not isinstance(data, dict):
         raise ComposeError("not a compose file: no 'services:' map found")
     return data
 
@@ -374,6 +398,7 @@ _SECRET_KEY_RE = re.compile(
 )
 _NOT_SECRET_KEY_RE = re.compile(r"(_FILE|_LENGTH|_MIN|_MAX|_ENABLED|_TTL|_EXPIRY|_EXPIRES|_URL|_HOST|_PORT|_PATH|_USER(NAME)?)$", re.IGNORECASE)
 _INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_BARE_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _PORT_RE = re.compile(
     r"^(?:(?P<ip>\[[0-9a-fA-F:]+\]|\d{1,3}(?:\.\d{1,3}){3}|localhost):)?(?:(?P<pub>\d{1,5})(?:-(?P<pub_end>\d{1,5}))?:)?"
     r"(?P<target>\d{1,5})(?:-(?P<target_end>\d{1,5}))?(?:/(?P<proto>tcp|udp))?$"
@@ -419,6 +444,25 @@ def _sanitize_subpath(raw: str) -> str:
     return clean[:120] or "data"
 
 
+def check_service(name: str, svc: Any) -> None:
+    """Refuse a service whose settings have another shape than compose gives them, before anything reads them."""
+    if not isinstance(svc, dict):
+        raise ComposeError(f"service {name!r} must be a map of settings")
+    for key in ("ports", "volumes", "expose"):
+        if svc.get(key) and not isinstance(svc[key], list):
+            raise ComposeError(f"service {name!r}: {key} must be a list")
+        if len(svc.get(key) or ()) > MAX_LIST:
+            raise ComposeError(f"service {name!r}: {key} has more than {MAX_LIST} entries")
+    for key in ("environment", "depends_on"):
+        if svc.get(key) and not isinstance(svc[key], (dict, list)):
+            raise ComposeError(f"service {name!r}: {key} must be a map or a list")
+    deploy = svc.get("deploy") or {}
+    resources = (deploy.get("resources") or {}) if isinstance(deploy, dict) else None
+    parts = [resources.get(k) or {} for k in ("limits", "reservations")] if isinstance(resources, dict) else [None]
+    if not all(isinstance(p, dict) for p in parts):
+        raise ComposeError(f"service {name!r}: deploy, its resources and their limits must be maps")
+
+
 def _as_str_list(value: Any, what: str) -> list[str]:
     if value is None:
         return []
@@ -436,8 +480,10 @@ def _mem_mb(raw: Any) -> int | None:
     if raw is None:
         return None
     if isinstance(raw, (int, float)):
+        if not abs(raw) < 1 << 60:  # also "not a number"
+            return None
         return max(1, int(raw) // (1024 * 1024)) if raw > 65536 else int(raw)
-    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*", str(raw).lower())
+    m = re.fullmatch(r"\s*(\d{1,18}(?:\.\d{1,18})?)\s*([kmgt]?)i?b?\s*", str(raw).lower())
     if not m:
         return None
     num, unit = float(m.group(1)), m.group(2)
@@ -489,7 +535,14 @@ def _interpolate(value: str, key: str, notes: list[str]) -> str:
         missing.append(name)
         return ""
 
-    out = _INTERP_RE.sub(repl, value.replace("$$", "\x00")).replace("\x00", "$")
+    def bare(m: re.Match[str]) -> str:
+        missing.append(m.group(1))
+        return ""
+
+    # After the last "}" only $VAR is left to find. Every "${" there would look for its end in vain.
+    value = value.replace("$$", "\x00")
+    end = value.rfind("}") + 1
+    out = (_INTERP_RE.sub(repl, value[:end]) + _BARE_VAR_RE.sub(bare, value[end:])).replace("\x00", "$")
     if missing:
         notes.append(f"{key}: ${{{missing[0]}}} comes from your shell or .env file; it is left empty here, set it with --env at deploy time")
     return out
@@ -503,8 +556,14 @@ def convert_compose_service(
     category: str = DEFAULT_CATEGORY,
     apps_dir: Path | str | None = None,
     description: str = "",
+    own_settings: Collection[str] = (),
+    group: str = "",
 ) -> dict[str, Any]:
-    """Convert one compose service into a validated profile; returns profile, secrets, warnings and notes."""
+    """Convert one compose service into a validated profile; returns profile, secrets, warnings and notes.
+
+    A compose file must not reach the logins of other apps. `own_settings` names the variables whose value the user gave
+    themselves, which may; `group` is the app whose parts (`<group>-...`) share their logins.
+    """
     services = compose.get("services") or {}
     if service is None:
         if len(services) != 1:
@@ -515,8 +574,7 @@ def convert_compose_service(
     if service not in services:
         raise ComposeError(f"service {service!r} is not in the file (found: {', '.join(sorted(services))})")
     svc = services[service]
-    if not isinstance(svc, dict):
-        raise ComposeError(f"service {service!r} must be a map of settings")
+    check_service(service, svc)
 
     app = validate_app_name(re.sub(r"[^a-z0-9_-]+", "-", str(name or service).lower()).strip("-_")[:48] or "imported-app")
     clean_category = normalize_category(category)  # old names map to their new category
@@ -709,6 +767,7 @@ def convert_compose_service(
     shared = _shared_secret_values(services)
     secrets: dict[str, str] = {}
     env_defaults: dict[str, str] = {}
+    saved_logins, others_logins = collect_secret_labels(apps_dir, app=app, group=group)
     for k, v in env.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k):
             blocked.append(f"environment: {k!r} is not a valid variable name")
@@ -724,12 +783,22 @@ def convert_compose_service(
                 notes.append(f"{k}: same value as in {', '.join(sorted(others))}; both get the same generated password "
                              "when you convert those services too")
             else:
-                ref = "{{secret:" + _label(app, k) + "}}"
+                label = _label(app, k)
+                # "ntfy" and ALERTS_TOKEN give the label of the app "ntfy-alerts". An app that has it already keeps its password.
+                if label in others_logins and label not in saved_logins:
+                    label = f"{label[:60]}-own"
+                ref = "{{secret:" + label + "}}"
             env_defaults[k] = ref
             secrets[k] = ref
             continue
         env_defaults[k] = _interpolate(v, k, notes)
     for k, v in env_defaults.items():
+        if k not in own_settings and k not in secrets:
+            if v.strip().lower().startswith("secret://"):
+                blocked.append(f"environment: {k} asks for a login from your secret store. If you want that, set {k} yourself when you deploy")
+            for label in sorted({m.group(1).partition(":")[0] for m in _SECRET_IN_TEXT_RE.finditer(v)} & others_logins):
+                blocked.append(f"environment: {k} asks for the generated login '{label}' of another app. If you want to share it, "
+                               f"set {k} yourself when you deploy")
         host = re.split(r"[:/]", v.split("://", 1)[-1], maxsplit=1)[0] if v else ""
         if host and host != service and host in services:
             notes.append(f"{k}: '{host}' is a compose service name; in the cluster use that app's phone address and published port")

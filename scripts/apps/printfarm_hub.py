@@ -42,7 +42,6 @@ import signal
 import socket
 import ssl
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -72,6 +71,9 @@ MAX_PRINTERS = 64
 MAX_QUEUE_ITEMS = 256
 MAX_AI_WORKERS = 32
 SNAPSHOT_CACHE_TTL_SEC = 2.0
+KEEP_FREE_BYTES = 512 * 1024 * 1024  # with less left on the phone, old uploads are deleted before a new one is kept
+# Not image/svg+xml: opened on its own it runs the scripts of a hostile camera on the hub's own address.
+_PICTURE_TYPES = frozenset({"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/avif"})
 PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
@@ -502,6 +504,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -511,6 +523,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -529,6 +543,8 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640) -> None:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -908,7 +924,7 @@ def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
                                     del tail_buf[:-65536]
                             if tail_buf:
                                 text_chunks.append(bytes(tail_buf[-65536:]).decode("utf-8", errors="ignore"))
-        except (zipfile.BadZipFile, OSError, ValueError):
+        except Exception:  # damaged, encrypted or an unknown compression: the details are optional, the answer is not
             pass
 
     if not text_chunks:
@@ -2508,7 +2524,7 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
     try:
         f = float(val)
         return round(f, 2) if math.isfinite(f) else default
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -2517,7 +2533,7 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
     try:
         return int(float(val))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -4005,6 +4021,7 @@ class PrintFarmHub:
         self._poll_slots = threading.BoundedSemaphore(PARALLEL_POLLS)
         self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
         self._ai_turn = threading.Lock()
+        self._starting_jobs: set[str] = set()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
 
@@ -4035,24 +4052,24 @@ class PrintFarmHub:
                 raw = json.loads(p_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     self.printers = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(p_file, exc)
         q_file = self.data_dir / "queue.json"
         if q_file.is_file():
             try:
                 raw_q = json.loads(q_file.read_text(encoding="utf-8"))
                 if isinstance(raw_q, list):
                     self.queue = [x for x in raw_q if isinstance(x, dict)][:MAX_QUEUE_ITEMS]
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(q_file, exc)
         w_file = self.data_dir / "ai_workers.json"
         if w_file.is_file():
             try:
                 raw_w = json.loads(w_file.read_text(encoding="utf-8"))
                 if isinstance(raw_w, dict):
                     self.ai_workers = {str(k): v for k, v in raw_w.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(w_file, exc)
         s_file = self.data_dir / "hub_state.json"
         if s_file.is_file():
             try:
@@ -4064,8 +4081,8 @@ class PrintFarmHub:
                             fv = float(v)
                             if math.isfinite(fv) and fv >= 0.0:
                                 self.material_grams[m] = fv
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, ValueError, TypeError) as exc:
+                _keep_damaged(s_file, exc)
 
     def _save_printers_locked(self) -> None:
         if self.data_dir is None:
@@ -4299,45 +4316,25 @@ class PrintFarmHub:
                 allow_loopback=True,
             )
             if ok_mh:
-                if shutil.which("mosquitto_pub"):
+                # Not through mosquitto_pub: its command line would show the password to every process.
+                try:
+                    sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
                     try:
-                        cmd = [
-                            "mosquitto_pub",
-                            "-h",
-                            self.mqtt_host,
-                            "-p",
-                            str(self.mqtt_port),
-                            *(
-                                ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                                if self.mqtt_username and self.mqtt_password
-                                else []
-                            ),
-                            "-t",
-                            "printfarm/hub/alert",
-                            "-s",
-                        ]
-                        subprocess.run(cmd, input=json.dumps(rec).encode("utf-8"), capture_output=True, timeout=4.0, shell=False)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-                else:
-                    try:
-                        sock = socket.create_connection((self.mqtt_host, self.mqtt_port), timeout=3.0)
-                        try:
-                            sock.sendall(
-                                mqtt_encode_connect(
-                                    f"pc-hub-pub-{secrets.token_hex(3)}",
-                                    username=self.mqtt_username,
-                                    password=self.mqtt_password,
-                                    keepalive=15,
-                                )
+                        sock.sendall(
+                            mqtt_encode_connect(
+                                f"pc-hub-pub-{secrets.token_hex(3)}",
+                                username=self.mqtt_username,
+                                password=self.mqtt_password,
+                                keepalive=15,
                             )
-                            sock.recv(16)
-                            sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
-                            sock.sendall(mqtt_encode_disconnect())
-                        finally:
-                            sock.close()
-                    except OSError:
-                        pass
+                        )
+                        sock.recv(16)
+                        sock.sendall(mqtt_encode_publish("printfarm/hub/alert", json.dumps(rec), qos=0))
+                        sock.sendall(mqtt_encode_disconnect())
+                    finally:
+                        sock.close()
+                except OSError:
+                    pass
         return rec
 
     # ------------------------------------------------------------------
@@ -4415,7 +4412,12 @@ class PrintFarmHub:
             hub_st = json.loads(txt)
             if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
                 raise ValueError("malformed air hub response")
-        except ValueError:
+            # A missing value or "not a number" is no measurement: it must not lose this alert or break the status page.
+            target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+            severity = float(hub_st.get("severity", 1.0))
+            if not math.isfinite(severity):
+                raise ValueError("malformed air hub severity")
+        except (ValueError, TypeError, OverflowError):
             alert = self._emit_alert(
                 "batch_complete",
                 "Batch complete — air quality hub returned invalid telemetry; verify ventilation before entering.",
@@ -4426,8 +4428,6 @@ class PrintFarmHub:
             return alert
 
         safe = bool(hub_st.get("safe_to_enter", False))
-        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
-        severity = float(hub_st.get("severity", 1.0))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
@@ -4747,6 +4747,7 @@ class PrintFarmHub:
             dest = (up_dir / safe_fn).resolve()
             if dest.parent != up_dir:
                 raise ValueError("Unsafe archive destination path")
+            self._make_room_for_upload(len(data))
             _atomic_write_bytes(dest, data, mode=0o640)
             archived_path = str(dest)
 
@@ -4767,7 +4768,7 @@ class PrintFarmHub:
 
         if enqueue:
             with self._lock:
-                if len(self.queue) >= MAX_QUEUE_ITEMS:
+                if not self._room_in_queue_locked():
                     raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
                 self.queue.append(job_rec)
                 self._save_queue_locked()
@@ -4817,6 +4818,40 @@ class PrintFarmHub:
         with self._lock:
             return [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue]
 
+    def _make_room_for_upload(self, size: int) -> None:
+        """Delete the oldest uploads that no job in the queue needs, while the phone is nearly full."""
+        assert self.data_dir is not None
+        root = self.data_dir / "uploads"
+        if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
+            return
+        with self._lock:
+            needed = {str(item.get("archived_path") or "") for item in self.queue}
+        old: list[tuple[float, Path]] = []
+        for path in root.glob("*/*"):
+            try:
+                changed = path.lstat().st_mtime
+            except OSError:
+                continue
+            being_written = path.name.endswith(".tmp") and time.time() - changed < 3600
+            if not being_written and str(path.resolve()) not in needed:
+                old.append((changed, path))
+        for _changed, path in sorted(old):
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
+                return
+
+    def _room_in_queue_locked(self) -> bool:
+        """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""
+        while len(self.queue) >= MAX_QUEUE_ITEMS:
+            done = next((item for item in self.queue if item.get("status") in {"printing", "uploaded"}), None)
+            if done is None:
+                return False
+            self.queue.remove(done)
+        return True
+
     def enqueue_job(self, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("Queue payload must be a JSON object")
@@ -4856,7 +4891,7 @@ class PrintFarmHub:
             "created_at": int(time.time()),
         }
         with self._lock:
-            if len(self.queue) >= MAX_QUEUE_ITEMS:
+            if not self._room_in_queue_locked():
                 raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
             self.queue.append(job_rec)
             self._save_queue_locked()
@@ -4911,6 +4946,17 @@ class PrintFarmHub:
 
     def start_queued_job(self, job_id: str) -> dict[str, Any]:
         jid = str(job_id or "").strip()
+        with self._lock:
+            if jid in self._starting_jobs:  # a double click, or two open pages
+                raise ValueError(f"Queue job '{jid}' is already being started")
+            self._starting_jobs.add(jid)
+        try:
+            return self._start_queued_job(jid)
+        finally:
+            with self._lock:
+                self._starting_jobs.discard(jid)
+
+    def _start_queued_job(self, jid: str) -> dict[str, Any]:
         with self._lock:
             target = next((item for item in self.queue if item.get("id") == jid), None)
             if target is None:
@@ -5046,7 +5092,7 @@ class PrintFarmHub:
 
         if raw[:8] == b"\x89PNG\r\n\x1a\n":
             ctype = "image/png"
-        elif not ctype.startswith("image/"):
+        elif ctype.lower() not in _PICTURE_TYPES:
             ctype = "image/jpeg"
 
         with self._lock:
@@ -5308,7 +5354,7 @@ class PrintFarmHub:
                         conf_raw = resp_obj.get("confidence", score if is_fail else (1.0 - score))
                         conf = max(0.0, min(1.0, float(conf_raw))) if not isinstance(conf_raw, bool) else score
                         backend = str(resp_obj.get("backend") or resp_obj.get("model") or default_backend)[:48]
-                        lat = float(resp_obj.get("latency_ms", elapsed_ms))
+                        lat = _safe_float(resp_obj.get("latency_ms"), elapsed_ms) or 0.0
                         with self._lock:
                             if wid in self.ai_workers:
                                 self.ai_workers[wid]["healthy"] = True
@@ -5326,7 +5372,7 @@ class PrintFarmHub:
                             "backend": backend,
                             "latency_ms": round(lat, 1),
                         }
-                    except (ValueError, TypeError) as exc:
+                    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
                         err_txt = f"Invalid AI worker JSON: {exc}"
                 else:
                     err_txt = f"HTTP {code}: {txt[:120]}"
@@ -5598,7 +5644,11 @@ class PrintFarmHub:
             due = [pid for pid in printer_ids if pid not in busy]
             busy.update(due)
         for pid in due:
-            threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+            try:
+                threading.Thread(target=run, args=(pid,), name=f"printfarm-check-{pid}", daemon=True).start()
+            except RuntimeError:  # the phone has no room for another thread now: this printer waits for the next round
+                with self._lock:
+                    busy.discard(pid)
 
     def _poll_loop(self) -> None:
         busy: set[str] = set()
@@ -6662,7 +6712,11 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 return None
             if clen > 0:
                 self._send_continue_if_expected()
-                return self.rfile.read(clen)
+                body = self.rfile.read(clen)
+                if len(body) != clen:  # the sender is gone: half a G-code file must not be printed
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated body"})
+                    return None
+                return body
             return b""
 
         def _parse_path_and_query(self) -> tuple[str, dict[str, str]]:

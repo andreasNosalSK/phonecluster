@@ -84,11 +84,11 @@ for SER in "${SERIALS[@]}"; do
   MODEL="" DEVICE="" VER="" MEM_KB="" WIFI_IP=""
   {
     read -r MODEL; read -r DEVICE; read -r VER; read -r MEM_KB; read -r WIFI_IP
-  } < <(adb -s "${SER}" shell "${AUDIT_CMD}" 2>/dev/null </dev/null | tr -d '\r\t') || true
+  } < <(adb -s "${SER}" shell "${AUDIT_CMD}" 2>/dev/null </dev/null | LC_ALL=C tr -cd '\n -~') || true  # plain text only
   MODEL="${MODEL:-Linux/Unknown}"
   DEVICE="${DEVICE:-usb}"
   VER="${VER:-n/a}"
-  [[ "${MEM_KB}" =~ ^[0-9]+$ ]] || MEM_KB=0
+  [[ "${MEM_KB}" =~ ^[1-9][0-9]{0,11}$ ]] || MEM_KB=0
   MEM_MB="$(( MEM_KB / 1024 ))"
 
   echo ">>> Device ${SER}: ${MODEL} (${DEVICE}) | Android ${VER} | ${MEM_MB} MB RAM | Wi-Fi IP: ${WIFI_IP:-NOT CONNECTED}"
@@ -120,7 +120,7 @@ for SER in "${SERIALS[@]}"; do
 
   # Apply Phantom Process Killer fix based on Android version
   MAJOR="${VER%%.*}"
-  if [[ "${MAJOR}" =~ ^[0-9]+$ ]]; then
+  if [[ "${MAJOR}" =~ ^[1-9][0-9]?$ ]]; then
     if (( MAJOR == 12 )); then
       if adb -s "${SER}" shell "/system/bin/device_config set_sync_disabled_for_tests persistent" >/dev/null 2>&1 \
         && adb -s "${SER}" shell "/system/bin/device_config put activity_manager max_phantom_processes 2147483647" >/dev/null 2>&1; then

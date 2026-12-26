@@ -2317,7 +2317,19 @@ def migrate_termux_to_debian(
         f"CHROOT_DIR={q_chroot}\n"
         "THOME='/data/data/com.termux/files/home'\n"
         'mkdir -p "$CHROOT_DIR/root"\n'
-        'if [ -d "$THOME/phonecluster" ]; then\n'
+        f"{_PROC_OWNER_SH}\n"
+        # The worker already moved to Debian? Then the Termux copy is an old one, and copying it once more (for example to
+        # uninstall Termux afterwards) would delete everything the apps have saved since.
+        'moved=""\n'
+        'if [ -d "$CHROOT_DIR/root/.phonecluster" ]; then\n'
+        "  for _st in /proc/[0-9]*/status; do\n"
+        '    _cmd="$(tr \'\\0\' \' \' < "${_st%/status}/cmdline" 2>/dev/null || true)"\n'
+        '    case "$_cmd" in *phonecluster_cli.py*worker*) ;; *) continue ;; esac\n'
+        '    proc_owner "$_st" || continue\n'
+        '    if [ "$_uid" = 0 ]; then moved=1; else moved=""; break; fi\n'
+        "  done\n"
+        "fi\n"
+        'if [ -z "$moved" ] && [ -d "$THOME/phonecluster" ]; then\n'
         '  rm -rf "$CHROOT_DIR/root/phonecluster"\n'
         '  cp -a "$THOME/phonecluster" "$CHROOT_DIR/root/phonecluster" 2>/dev/null || { rm -rf "$CHROOT_DIR/root/phonecluster"; cp -rp "$THOME/phonecluster" "$CHROOT_DIR/root/phonecluster"; }\n'
         '  chown -R 0:0 "$CHROOT_DIR/root/phonecluster"\n'
@@ -2325,7 +2337,7 @@ def migrate_termux_to_debian(
         '    chmod 600 "$CHROOT_DIR/root/phonecluster/config/cluster.json"\n'
         "  fi\n"
         "fi\n"
-        'if [ -d "$THOME/.phonecluster" ]; then\n'
+        'if [ -z "$moved" ] && [ -d "$THOME/.phonecluster" ]; then\n'
         '  rm -rf "$CHROOT_DIR/root/.phonecluster"\n'
         '  cp -a "$THOME/.phonecluster" "$CHROOT_DIR/root/.phonecluster" 2>/dev/null || { rm -rf "$CHROOT_DIR/root/.phonecluster"; cp -rp "$THOME/.phonecluster" "$CHROOT_DIR/root/.phonecluster"; }\n'
         '  chown -R 0:0 "$CHROOT_DIR/root/.phonecluster"\n'
@@ -2338,7 +2350,6 @@ def migrate_termux_to_debian(
         "    fi\n"
         "  done\n"
         "fi\n"
-        f"{_PROC_OWNER_SH}\n"
         'killed=""\n'
         "for _st in /proc/[0-9]*/status; do\n"
         '  [ -r "$_st" ] || continue\n'

@@ -35,7 +35,8 @@ Hysteresis: a phone must be unreachable for `grace_sec` AND `min_failed_polls` p
 (a reboot or a Wi-Fi blip clears the counter), and a Master restart starts the timers again. If
 most workers vanish together the Master assumes its own network is down and does nothing.
 
-All timing uses an injectable clock; tests never sleep. Python 3.9+ standard library only.
+Waiting times are measured with the monotonic clock: a Raspberry Pi has no clock battery, so its time of day jumps
+by hours when the network comes up. Both clocks are injectable; tests never sleep. Python 3.9+ standard library only.
 """
 
 from __future__ import annotations
@@ -183,14 +184,16 @@ class NodeWatch:
     ok_since: float = 0.0
     down_since: float = 0.0
     handled: bool = False
+    left_alone: bool = False  # down, but the charge loop has its power off: noted once, looked at again every round
     last_error: str = ""
 
 
 class NodeHealthTracker:
     """Turn raw online/offline polls into debounced `down` / `returned` / `recovered` events."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self.nodes: dict[str, NodeWatch] = {}
+        self._clock = clock  # the one `observe` is fed from, whatever time `describe` is asked with
 
     def observe(self, node_id: str, online: bool, now: float, pol: FailoverPolicy, error: str = "",
                 *, unreachable: bool = True) -> str | None:
@@ -211,11 +214,11 @@ class NodeHealthTracker:
                 w.state = RECOVERING
                 w.ok_since = now
                 if pol.recovery_sec <= 0:
-                    w.state, w.handled, w.down_since = ONLINE, False, 0.0
+                    w.state, w.handled, w.left_alone, w.down_since = ONLINE, False, False, 0.0
                     return "returned+recovered"
                 return "returned"
             if w.state == RECOVERING and now - w.ok_since >= pol.recovery_sec:
-                w.state, w.handled, w.down_since = ONLINE, False, 0.0
+                w.state, w.handled, w.left_alone, w.down_since = ONLINE, False, False, 0.0
                 return "recovered"
             return None
         w.last_error = error
@@ -236,6 +239,8 @@ class NodeHealthTracker:
         w = self.nodes.get(node_id)
         if w is None:
             return {"state": "unknown"}
+        if self._clock is not None:
+            now = float(self._clock())
         out: dict[str, Any] = {"state": w.state, "missed_polls": w.fail_count}
         if w.state == SUSPECT:
             out["offline_for_sec"] = int(now - w.first_fail_at)
@@ -338,10 +343,11 @@ class FailoverManager:
     ) -> None:
         self.controller = controller
         self._config_path = Path(config_path) if config_path is not None else None
-        self._now = now_fn or time.time
+        self._now = now_fn or time.time  # for what is written down
+        self._steady = now_fn or time.monotonic  # for waiting
         self._backups = backups
         self._run_async = run_async
-        self.tracker = NodeHealthTracker()
+        self.tracker = NodeHealthTracker(self._steady)
         self._known_deployments: dict[tuple[str, str], str] = {}
         self._queue: "queue.Queue[tuple[str, dict[str, Any]]]" = queue.Queue()
         self._queued: set[tuple[str, str, str]] = set()
@@ -354,6 +360,7 @@ class FailoverManager:
         self._store: FailoverStateStore | None = None
         # Queued moves held at run time because too many phones were offline: (app, from_node) -> job.
         self._held_moves: dict[tuple[str, str], dict[str, Any]] = {}
+        self._unsaved_offers: list[dict[str, Any]] = []  # the disk was full; written down as soon as there is room
 
     # -- plumbing ---------------------------------------------------------
 
@@ -391,14 +398,27 @@ class FailoverManager:
         except Exception as exc:
             LOG.warning("Failover alert dispatch failed: %s", exc)
 
+    @staticmethod
+    def _lost_settings(app: str, rec: dict[str, Any]) -> str:
+        """Passwords given with --env are never stored on the Master, so the new copy runs without them."""
+        names = [str(n) for n in rec.get("private_env") or []]
+        if not names:
+            return ""
+        return (f" It runs without the values you gave for {', '.join(names)}: only the old phone knew them. Give them again: "
+                f"pc apps deploy {app} " + " ".join(f"--env {n}=..." for n in names))
+
     def _new_event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
         return {"at": int(self._now()), "kind": kind, "message": message, **{k: v for k, v in fields.items() if v is not None}}
 
     def _event(self, kind: str, message: str, **fields: Any) -> dict[str, Any]:
+        """Add a line to the history. A full or read-only disk must not stop what comes after it, such as the alert."""
         ev = self._new_event(kind, message, **fields)
-        with self.store().edit() as st:
-            st["events"].append(ev)
         LOG.info("Failover: %s", message)
+        try:
+            with self.store().edit() as st:
+                st["events"].append(ev)
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not note in the failover history: %s (%s)", message, exc)
         return ev
 
     @contextmanager
@@ -452,7 +472,7 @@ class FailoverManager:
 
     def tick(self, snapshots: list[Any]) -> list[tuple[str, str]]:
         """Feed one round of health polls. Returns the `(action, app)` work queued this round."""
-        now = float(self._now())
+        now, steady = float(self._now()), float(self._steady())
         try:
             pol = self.policy()
             st = self.store().load(strict=True)
@@ -483,7 +503,7 @@ class FailoverManager:
                     if (isinstance(svc, dict) and isinstance(svc.get("name"), str)
                             and svc["name"] not in pending and svc.get("deployment_id")):
                         self._known_deployments[(nid, str(svc["name"]))] = str(svc["deployment_id"])
-            change = self.tracker.observe(nid, bool(snap.online), now, pol, error=getattr(snap, "error", "") or "",
+            change = self.tracker.observe(nid, bool(snap.online), steady, pol, error=getattr(snap, "error", "") or "",
                                           unreachable=source_unreachable(snap))
             if pol.enabled and change == "down":
                 self._event("node_down", f"{nid} has been unreachable for {pol.grace_sec}s or more", node_id=nid)
@@ -493,8 +513,8 @@ class FailoverManager:
             elif pol.enabled and change in ("returned", "returned+recovered"):
                 self._event("node_returned", f"{nid} is reachable again", node_id=nid)
             # Fence first, on the very first successful contact: before both copies can serve.
-            if snap.online and nid in stale_nodes and now >= self._fence_next.get(nid, 0.0):
-                self._fence_next[nid] = now + FENCE_RETRY_SEC
+            if snap.online and nid in stale_nodes and steady >= self._fence_next.get(nid, 0.0):
+                self._fence_next[nid] = steady + FENCE_RETRY_SEC
                 planned += self._enqueue("fence", nid, {"node_id": nid})
             # A service can start later than its phone. Retry while the incident remains open.
             if pending and snap.online and self.tracker.nodes[nid].state == ONLINE:
@@ -502,6 +522,7 @@ class FailoverManager:
 
         if not pol.enabled:
             return self._drain(planned)
+        self._save_waiting_offers()
         down = [n for n in workers if self.tracker.nodes.get(n, NodeWatch()).state in (DOWN, SUSPECT)]
         unhandled = [n for n in sorted(workers) if (w := self.tracker.nodes.get(n)) and w.state == DOWN and not w.handled]
         with self._queued_lock:
@@ -573,10 +594,13 @@ class FailoverManager:
 
     def _on_down(self, nid: str, pol: FailoverPolicy, now: float) -> list[tuple[str, str]]:
         w = self.tracker.nodes[nid]
-        w.handled = True
         if self._intentionally_off(nid):
+            if w.left_alone:
+                return []
+            w.left_alone = True
             self._event("skipped", f"{nid} was switched off on purpose by the charge loop; its apps were left alone", node_id=nid)
             return []
+        w.handled = True
         planned: list[tuple[str, str]] = []
         offers: list[dict[str, Any]] = []
         apps = self._apps_on(nid)
@@ -585,8 +609,11 @@ class FailoverManager:
             return []
         try:
             for app, rec in apps.items():
-                if rec.get("pending_move"):
-                    self._event("skipped", f"'{app}' has a move in progress; left alone", app=app, node_id=nid)
+                if rec.get("pending_move") or rec.get("previous_copy"):
+                    msg = (f"'{app}' was running on {nid}, which is offline. It has an unfinished move, so it was left alone. "
+                           f"See `pc apps ps`, then finish or cancel the move")
+                    self._event("skipped", msg, app=app, node_id=nid)
+                    self._alert(f"failover:{app}:down", f"'{app}' is down", msg, severity="critical", node_id=nid)
                     continue
                 stateful = self._is_stateful(app)
                 mode = pol.mode_for(app, stateful=stateful)
@@ -617,19 +644,37 @@ class FailoverManager:
             self._save_offers(offers)  # also when a later app failed
         return planned
 
-    def _save_offers(self, offers: list[dict[str, Any]]) -> None:
+    def _save_waiting_offers(self) -> None:
+        if not self._unsaved_offers:
+            return
+        with self._queued_lock:
+            offers, self._unsaved_offers = self._unsaved_offers, []
+        self._save_offers([
+            o for o in offers if self._still_down(o["row"]["from_node"])
+            and record_generation(self._apps_on(o["row"]["from_node"]).get(o["row"]["app"])) == o["row"]["generation"]
+        ], tell=False)
+
+    def _save_offers(self, offers: list[dict[str, Any]], *, tell: bool = True) -> None:
         """Record the offers of one round with a single write: the health loop waits for the SD card here."""
         if not offers:
             return
         saved = []
-        with self.store().edit() as st:
-            for offer in offers:
-                app = offer["row"]["app"]
-                if st["pending"].get(app, {}).get("uncertain_target"):
-                    continue  # Keep the more urgent possible duplicate visible.
-                st["pending"][app] = offer["row"]
-                st["events"].append(offer["event"])
-                saved.append(offer)
+        try:
+            with self.store().edit() as st:
+                for offer in offers:
+                    app = offer["row"]["app"]
+                    if st["pending"].get(app, {}).get("uncertain_target"):
+                        continue  # Keep the more urgent possible duplicate visible.
+                    st["pending"][app] = offer["row"]
+                    st["events"].append(offer["event"])
+                    saved.append(offer)
+        except OSError as exc:
+            LOG.warning("Could not note which apps are down: %s", exc)
+            saved = offers  # the owner must hear about it all the same
+            with self._queued_lock:
+                self._unsaved_offers += [o for o in offers if o not in self._unsaved_offers]
+        if not tell:
+            return
         for offer in saved:
             app, msg = offer["row"]["app"], offer["event"]["message"]
             LOG.info("Failover: %s", msg)
@@ -793,14 +838,15 @@ class FailoverManager:
             raise _HeldForOutage(held)
         return pol
 
-    def _hold_move(self, action: str, app: str, from_node: str, generation: str | None, why: str) -> dict[str, Any]:
+    def _hold_move(self, action: str, app: str, from_node: str, generation: str | None, why: str,
+                   until: str = "It runs once fewer phones are offline") -> dict[str, Any]:
         with self._queued_lock:
             first = (app, from_node) not in self._held_moves
             self._held_moves[(app, from_node)] = {"action": action, "generation": generation}
         if first:
             what = "restore" if action == "restore" else "move"
             self._event("held", f"Held the queued {what} of '{app}' off {from_node}: {why}. "
-                                "It runs once fewer phones are offline", app=app, node_id=from_node)
+                                f"{until}", app=app, node_id=from_node)
         return {"ok": False, "skipped": True, "held": True}
 
     def _release_move(self, app: str, from_node: str) -> None:
@@ -824,10 +870,15 @@ class FailoverManager:
                 self._event("skipped", f"Did not move '{app}' off {from_node}: {exc}; left in place",
                             app=app, node_id=from_node)
                 return {"ok": False, "skipped": True}
+            except OSError as exc:  # nothing may start before it is written down; tried again every round
+                self._alert(f"failover:{app}:failed", f"Failover of '{app}' waits",
+                            f"Cannot move '{app}' off {from_node} yet: {exc}. Check the storage of the Master",
+                            severity="critical", node_id=from_node)
+                return self._hold_move("redeploy", app, from_node, generation, str(exc), "It is tried again every round")
             self._release_move(app, from_node)
         if res.get("ok"):
             msg = (f"'{app}' was moved from {from_node} (offline) to {res['node_id']}. "
-                   f"The old copy will be removed from {from_node} when it returns.")
+                   f"The old copy will be removed from {from_node} when it returns.{self._lost_settings(app, rec)}")
             self._event("moved", msg, app=app, node_id=from_node, to_node=res["node_id"])
             self._alert(f"failover:{app}:moved", f"'{app}' moved to {res['node_id']}", msg, severity="warning", node_id=from_node)
         else:
@@ -1006,6 +1057,11 @@ class FailoverManager:
         self._record_stale_copy(app, from_node, reason, rec)
         ingress, save = self._ingress_and_save()
         ports = rec.get("ports") if isinstance(rec.get("ports"), list) and rec.get("ports") else None
+        same_version: dict[str, Any] = {}
+        if (plan or {}).get("backup") and target_node and rec.get("image") and rec.get("adapter") == plan["adapter"] == "tier3_docker":
+            # The catalog may have moved on, and a newer version often cannot read the restored files. Only
+            # `pc apps upgrade` changes the version of an app that keeps data.
+            same_version["_upgrade"] = {"image": str(rec["image"]), "request": None, "keep_routes": False}
         try:
             res = self.controller.apps.deploy(
                 app, target_node=target_node, target_tier=target_tier,
@@ -1013,7 +1069,7 @@ class FailoverManager:
                 ports_override=ports, limits=rec.get("limits"), exclude_nodes={from_node},
                 expose=bool(rec.get("expose", True)), ingress_manager=ingress, save_config_fn=save,
                 start_ingress_listener=getattr(self.controller, "_battery_ingress_manager", None) is not None,
-                config_path=self.config_path(), _failover_check=recheck,
+                config_path=self.config_path(), _failover_check=recheck, **same_version,
             )
         except _StaleAutoRestore:
             self._drop_stale_copy(app, from_node)
@@ -1232,6 +1288,7 @@ class FailoverManager:
                        f"The old copy on {src} keeps its data and will be stopped when {src} returns.")
             else:
                 msg = f"'{clean}' was redeployed on {dest.id} (it keeps no data). The old copy on {src} will be removed when it returns."
+            msg += self._lost_settings(clean, rec)
             self._event("restored", msg, app=clean, node_id=src, to_node=dest.id)
             self._alert(f"failover:{clean}:restored", f"'{clean}' restored on {dest.id}", msg, severity="warning", node_id=src)
         else:

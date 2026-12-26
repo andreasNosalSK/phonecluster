@@ -85,6 +85,7 @@ from .secrets_store import EncryptedSecretsStore, parse_secret_ref
 from .ssh_helper import validate_ssh_host, validate_ssh_port, validate_ssh_user
 from .state_vault import (
     VAULT_ENC_MAGIC,
+    WRONG_CLOCK_SEC,
     _atomic_write_bytes,
     _derive_vault_keys,
     _pid_alive,
@@ -290,13 +291,17 @@ def _id_time(snapshot_id: str) -> int | None:
     return None
 
 
-def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int) -> set[str]:
+def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = float("inf")) -> set[str]:
     """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test."""
+    def made(row: dict[str, Any]) -> int:
+        at = int(row.get("created_at") or 0)
+        return at if at <= now + WRONG_CLOCK_SEC else 0  # else it would stay the newest for years
+
     by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
         by_id.setdefault(str(row.get("snapshot_id")), row)
     good = sorted((r for r in by_id.values() if r.get("verified_ok") is not False),
-                  key=lambda r: (int(r.get("created_at") or 0), str(r["snapshot_id"])))
+                  key=lambda r: (made(r), str(r["snapshot_id"])))
     tested = [r for r in good if r.get("verified_ok") is True]
     return {str(r["snapshot_id"]) for r in good[-retention:] + tested[-1:]}
 
@@ -520,7 +525,7 @@ class OffsiteManager:
     def _todo(self, entry: dict[str, Any], pol: OffsitePolicy, kid: str) -> list[dict[str, Any]]:
         """Archives that still need a copy, newest first."""
         archives, copies = self._eligible(entry), self._copies(entry, pol.target_id)
-        wanted = _wanted_ids(archives + copies, pol.retention)
+        wanted = _wanted_ids(archives + copies, pol.retention, float(self._now()))
         done = {c.get("snapshot_id") for c in copies if c.get("key_id") == kid}
         return [a for a in reversed(archives) if a["snapshot_id"] in wanted and a["snapshot_id"] not in done]
 
@@ -869,7 +874,7 @@ class OffsiteManager:
         if any(outdated(c) for c in entry.get("offsite_copies") or []):
             entry = self.backups.store().update_app(app, refresh)
         copies = self._copies(entry, pol.target_id)
-        wanted = _wanted_ids(copies, pol.retention)
+        wanted = _wanted_ids(copies, pol.retention, float(self._now()))
         current = {c.get("snapshot_id") for c in copies if c.get("key_id") == kid}
         if not wanted:
             return  # nothing but failed ones: better than nothing
@@ -950,7 +955,8 @@ class OffsiteManager:
     def tick(self) -> bool:
         """Called after each health poll of the running Master. Starts a copy run in the background if one is due."""
         now = float(self._now())
-        if now < self._next_eval or not self._raw():
+        # A longer wait than any set here means that the clock was set back.
+        if 0 < self._next_eval - now <= _EVAL_SEC or not self._raw():
             return False
         self._next_eval = now + _EVAL_SEC
         try:
@@ -961,7 +967,7 @@ class OffsiteManager:
                 LOG.warning("Offsite copies are paused: %s", exc)
             return False
         self._logged_error = ""
-        if not pol.enabled or now < self._next_try or self._hold():
+        if not pol.enabled or 0 < self._next_try - now <= _RETRY_MAX_SEC or self._hold():
             return False
         busy = getattr(self.backups, "_thread", None)
         if busy is not None and busy.is_alive():
@@ -996,7 +1002,7 @@ class OffsiteManager:
         if not due and pol.include_settings and self._settings_missing(pol, kid, state):
             last = max((int(c.get("synced_at") or 0) for c in state.get("settings_copies") or []
                         if c.get("target") == pol.target_id), default=0)
-            due = float(self._now()) - last >= 86400  # changed settings alone are worth one copy a day
+            due = not 0 <= float(self._now()) - last < 86400  # changed settings alone are worth one copy a day
             if not due:
                 return
         if due:
@@ -1159,6 +1165,11 @@ class OffsiteManager:
             if not names:
                 raise OffsiteError("There is no copy of the settings here. They are only stored if this was turned on "
                                    "before: pc backup offsite config --include-settings on")
+            # The storage chooses the names. Only the tag proves that a Master stored this as its settings, not as an app.
+            names = [n for n in names if hmac.compare_digest(n[2].split(".")[-2], _tag(key, "settings", n[1]))]
+            if not names:
+                raise OffsiteError("The copies of the settings here were made with another backup key. Enter the key of the "
+                                   "Master that made them: pc backup offsite key --enter <file>")
             created, snap_id, name = names[0]
             sealed, plain = self._fetch_plain(target, name, key)
             manifest, files = scan_snapshot_bytes(plain, keep=lambda rel: rel.startswith("config/"))

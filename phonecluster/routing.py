@@ -79,7 +79,7 @@ def _safe_nonneg_int(val: Any, default: int = 0) -> int:
             return default
         f = float(val)
         return max(0, int(f)) if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

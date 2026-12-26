@@ -20,6 +20,7 @@ Security & Anti-Spam Guardrails:
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import hashlib
 import hmac
@@ -47,6 +48,10 @@ LOG = logging.getLogger("phonecluster.alerts")
 SEVERITY_RANK: dict[str, int] = {"info": 0, "warning": 1, "critical": 2}
 MAX_ALERT_HISTORY = 100
 MAX_ALERT_QUEUE = 128
+# A critical alert that no channel took is sent again after these times: what it reports, such as a power cut or a
+# dead router, is often why it could not leave the house.
+RETRY_DELAYS_SEC = (60.0, 300.0, 900.0, 1800.0, 3600.0, 3 * 3600.0, 6 * 3600.0)
+MAX_ALERT_RETRIES_WAITING = 32
 
 _ALERT_OPENER = build_webhook_opener()
 
@@ -206,6 +211,12 @@ def redact_alerts_config(cfg: AlertsConfig) -> dict[str, Any]:
     }
 
 
+def _header_text(text: str) -> str:
+    """Text for an HTTP header, which only holds ASCII. ntfy decodes this form (RFC 2047) again."""
+    line = " ".join(text.split())
+    return line if line.isascii() else f"=?UTF-8?B?{base64.b64encode(line.encode('utf-8')).decode('ascii')}?="
+
+
 def _http_post_bytes(
     url: str,
     body: bytes,
@@ -256,6 +267,7 @@ class AlertManager:
         )
         self._opener = opener or _ALERT_OPENER
         self._now_fn = now_fn or time.time
+        self._steady = now_fn or time.monotonic  # for waiting times: the time of day of a Raspberry Pi can jump by hours
 
         self._lock = threading.RLock()
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=MAX_ALERT_QUEUE)
@@ -265,6 +277,7 @@ class AlertManager:
         self._last_sent_by_key: dict[str, float] = {}
         self._history: list[dict[str, Any]] = self._load_history()
         self._last_deadman_ts: int = 0
+        self._last_deadman_at: float | None = None  # the same on the steady clock
         self._last_deadman_ok: bool | None = None
         self._last_deadman_detail: str = ""
         if auto_start:
@@ -335,27 +348,45 @@ class AlertManager:
             with self._lock:
                 return self._worker_thread is threading.current_thread()
 
+        waiting: list[tuple[float, dict[str, Any]]] = []  # (when to try again, alert), soonest first
         while not self._stop_event.is_set() and current():
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=max(0.0, waiting[0][0] - time.monotonic()) if waiting else None)
+            except queue.Empty:
+                item = waiting.pop(0)[1]
             if item is None:  # only wakes the thread to look at the conditions above
                 continue
+            waiting = [w for w in waiting if w[1]["event_key"] != item.get("event_key")]  # the newest one counts
             try:
-                self._deliver_item(item)
+                record = self._deliver_item(item)
+                tries = int(item.get("tries") or 0)
+                if self._worth_another_try(record) and tries < len(RETRY_DELAYS_SEC):
+                    waiting.append((time.monotonic() + RETRY_DELAYS_SEC[tries], {**item, "tries": tries + 1, "record": record}))
+                    waiting = sorted(waiting, key=lambda w: w[0])[:MAX_ALERT_RETRIES_WAITING]
             except Exception as exc:  # pragma: no cover - thread resilience
                 LOG.warning("Alert delivery worker error: %s", exc)
+
+    @staticmethod
+    def _worth_another_try(record: Any) -> bool:
+        """Critical, no channel took it, and at least one could not be reached (not: refused it for good)."""
+        if not isinstance(record, dict) or record["severity"] != "critical" or record["delivered"]:
+            return False
+        return any(not re.match(r"HTTP 4(?!08|29)", str(c.get("detail"))) for c in record["channels"].values())
 
     def _deadman_loop(self) -> None:
         while not self._stop_event.is_set():
             _cluster_cfg, acfg = self._cfg()
             iv = max(30, int(acfg.deadman_interval_sec or 300))
             if acfg.enabled and acfg.deadman_ping_url:
-                now = float(self._now_fn())
-                if (now - float(self._last_deadman_ts)) >= iv:
+                if self._deadman_due(iv):
                     try:
                         self.ping_deadman_once()
                     except Exception as exc:  # pragma: no cover
                         LOG.debug("Dead-man's switch ping failed: %s", exc)
             self._stop_event.wait(min(15.0, float(iv)))
+
+    def _deadman_due(self, interval_sec: float) -> bool:
+        return self._last_deadman_at is None or self._steady() - self._last_deadman_at >= interval_sec
 
     def ping_deadman_once(self) -> dict[str, Any]:
         """Send one dead-man's switch heartbeat GET/POST to `alerts.deadman_ping_url`."""
@@ -372,7 +403,7 @@ class AlertManager:
         ok, detail = _http_post_bytes(
             url,
             b"",
-            headers={"User-Agent": f"PhoneCluster/{cluster_cfg.cluster_name}"},
+            headers={"User-Agent": f"PhoneCluster/{_header_text(cluster_cfg.cluster_name)}"},
             method="GET",
             timeout=6.0,
             opener=self._opener,
@@ -380,6 +411,7 @@ class AlertManager:
         now_i = int(self._now_fn())
         with self._lock:
             self._last_deadman_ts = now_i
+            self._last_deadman_at = float(self._steady())
             self._last_deadman_ok = ok
             self._last_deadman_detail = detail
         return {"ok": ok, "ts": now_i, "detail": detail}
@@ -392,6 +424,9 @@ class AlertManager:
         event_key = str(item.get("event_key") or "generic")
         node_id = str(item.get("node_id") or "")
         ts = int(item.get("ts") or self._now_fn())
+        earlier = item.get("record")  # set when this is another try
+        if earlier is not None:
+            message = f"{message}\n(From {time.strftime('%H:%M', time.localtime(ts))}. It could not be sent then.)"
         cluster_name = cluster_cfg.cluster_name
 
         def ntfy() -> tuple[bool, str]:
@@ -399,7 +434,7 @@ class AlertManager:
             prio = {"info": "3", "warning": "4", "critical": "5"}.get(severity, "3")
             hdrs = {
                 "Content-Type": "text/plain; charset=utf-8",
-                "Title": f"[{cluster_name}] {title}"[:120],
+                "Title": _header_text(f"[{cluster_name}] {title}"[:120]),
                 "Priority": prio,
                 "Tags": f"phonecluster,{severity}" + (f",{node_id}" if node_id else ""),
             }
@@ -501,9 +536,15 @@ class AlertManager:
             "delivered": bool(results and any(v.get("ok") for v in results.values())),
         }
         with self._lock:
-            self._history.append(record)
-            self._history = self._history[-MAX_ALERT_HISTORY:]
-            self._persist_history_locked()
+            if earlier is None:
+                self._history.append(record)
+                self._history = self._history[-MAX_ALERT_HISTORY:]
+            else:
+                changed = record["channels"] != earlier["channels"]
+                earlier.update(record, message=earlier["message"])
+                record = earlier
+            if earlier is None or changed:
+                self._persist_history_locked()
         return record
 
     def dispatch(
@@ -529,19 +570,19 @@ class AlertManager:
         if not bypass_cooldown and SEVERITY_RANK[sev] < SEVERITY_RANK.get(acfg.min_severity, 1):
             return {"dispatched": False, "reason": "below_min_severity", "severity": sev, "min_severity": acfg.min_severity}
 
-        now = float(self._now_fn())
+        now, steady = float(self._now_fn()), float(self._steady())
         clean_key = str(event_key or "generic").strip()[:120]
         with self._lock:
             if not bypass_cooldown and acfg.cooldown_sec > 0:
                 last_t = self._last_sent_by_key.get(clean_key)
-                if last_t is not None and (now - last_t) < float(acfg.cooldown_sec):
+                if last_t is not None and (steady - last_t) < float(acfg.cooldown_sec):
                     return {
                         "dispatched": False,
                         "reason": "cooldown_active",
                         "event_key": clean_key,
-                        "retry_after_sec": int(float(acfg.cooldown_sec) - (now - last_t)),
+                        "retry_after_sec": int(float(acfg.cooldown_sec) - (steady - last_t)),
                     }
-            self._last_sent_by_key[clean_key] = now
+            self._last_sent_by_key[clean_key] = steady
 
         item = {
             "ts": int(now),

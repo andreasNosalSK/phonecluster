@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["3dprinting", "filament", "spoolman", "klipper", "moonraker"],
-  "hardware_notes": "Lightweight filament inventory tracker on Tier 3 Snap Docker (7912/tcp) with Snap-safe data mount.",
+  "hardware_notes": "Lightweight filament inventory tracker on Tier 3 Snap Docker (7912/tcp) with Snap-safe data mount. No login: limit it with --allow-from.",
   "description": "Spoolman 3D Printer Filament Inventory Manager for Klipper / Moonraker / OctoPrint",
   "arch": "arm64",
   "min_ram_mb": 256,

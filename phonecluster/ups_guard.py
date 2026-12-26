@@ -380,6 +380,7 @@ class ClusterUpsGuard:
         self._list_apps_fn = list_apps_fn
         self._state_path = Path(state_path) if state_path is not None else None
         self._now_fn = now_fn or time.time
+        self._steady_fn = now_fn or time.monotonic  # for waiting times: the time of day of a Raspberry Pi can jump by hours
         self._mains_probe = mains_probe
         self._run_async = run_async
         self._thread: threading.Thread | None = None
@@ -389,11 +390,14 @@ class ClusterUpsGuard:
         self._state: str = "ac_power"  # "ac_power" | "blackout" | "critical_floor"
         self._discharging_streak: int = 0
         self._ac_recovery_streak: int = 0
-        self._streak_since: float = 0.0
+        self._streak_since: float = 0.0  # on the steady clock, like the other times that are not saved
+        self._streak_began_at: int = 0
         self._last_transition_ts: int = 0
         self._last_tick_ts: int = 0
         self._outage_started_at: int = 0
+        self._outage_ups: str = ""  # the network UPS that reported this power cut, when no phone did
         self._recovered_at: int = 0
+        self._recovered_steady: float | None = None
         self._outage_min_pct: int | None = None
         self._shed_apps: list[dict[str, Any]] = []
         self._ready_to_resume: list[dict[str, Any]] = []
@@ -456,7 +460,11 @@ class ClusterUpsGuard:
             self._state = data["state"]
         self._last_transition_ts = num("last_transition_ts")
         self._outage_started_at = num("outage_started_at")
+        self._outage_ups = str(data.get("outage_ups") or "")
         self._recovered_at = num("recovered_at")
+        age = float(self._now_fn()) - self._recovered_at
+        if self._recovered_at and 0 <= age < SETTLE_SEC:
+            self._recovered_steady = float(self._steady_fn()) - age
         self._outage_min_pct = num("outage_min_pct") if data.get("outage_min_pct") is not None else None
         self._shed_apps = [r for r in rows("shed_apps") if r.get("name")]
         self._ready_to_resume = [r for r in rows("ready_to_resume") if r.get("name")]
@@ -471,6 +479,7 @@ class ClusterUpsGuard:
             "state": self._state,
             "last_transition_ts": self._last_transition_ts,
             "outage_started_at": self._outage_started_at,
+            "outage_ups": self._outage_ups,
             "recovered_at": self._recovered_at,
             "outage_min_pct": self._outage_min_pct,
             "shed_apps": list(self._shed_apps),
@@ -737,7 +746,7 @@ class ClusterUpsGuard:
             for fut in [pool.submit(run, rows) for rows in by_node.values()]:
                 fut.result()
 
-    def _do_stops(self, items: list[dict[str, Any]], ts: float) -> list[dict[str, Any]]:
+    def _do_stops(self, items: list[dict[str, Any]], ts: float, steady: float) -> list[dict[str, Any]]:
         done: list[dict[str, Any]] = []
 
         def one(it: dict[str, Any]) -> None:
@@ -751,11 +760,14 @@ class ClusterUpsGuard:
                     if res.get("changed") is not False:
                         self._shed_apps = [a for a in self._shed_apps if (a["name"], a.get("node_id", "")) != key] + [rec]
                 else:
-                    self._retry_after[key] = ts + RETRY_SEC
+                    self._retry_after[key] = steady + RETRY_SEC
                     LOG.warning("Could not pause %s on %s for the power cut: %s", it["name"], it["node_id"], rec["error"])
 
         self._per_node(items, one)
         with self._lock:
+            if self._state == "ac_power" and self._shed_apps:  # the power came back while apps were still being stopped
+                self._ready_to_resume += self._shed_apps
+                self._shed_apps = []
             self._persist_transition_state_locked()
         return done
 
@@ -791,7 +803,7 @@ class ClusterUpsGuard:
         due.sort(key=lambda i: (0 if self._is_database(i["name"]) else 1 if i["name"].lower() in critical else 2, i["name"]))
         return due
 
-    def _do_resumes(self, items: list[dict[str, Any]], ts: float, stagger: float) -> list[dict[str, Any]]:
+    def _do_resumes(self, items: list[dict[str, Any]], ts: float, steady: float, stagger: float) -> list[dict[str, Any]]:
         done: list[dict[str, Any]] = []
         started: set[str] = set()
 
@@ -811,7 +823,7 @@ class ClusterUpsGuard:
                 if rec["ok"] or gone:
                     self._retry_after.pop(key, None)
                 else:
-                    self._retry_after[key] = ts + RETRY_SEC
+                    self._retry_after[key] = steady + RETRY_SEC
                     self._ready_to_resume.append({**it, "error": err})
 
         self._per_node(items, one)
@@ -844,19 +856,19 @@ class ClusterUpsGuard:
 
     def resume_now(self, snapshots: list[Any]) -> list[dict[str, Any]]:
         """Start every app a power cut paused, whatever the battery level (`pc ups resume`)."""
-        ts = float(self._now_fn())
+        ts, steady = float(self._now_fn()), float(self._steady_fn())
         cfg = self._get_config()
         with self._lock:
             self._load_locked()
-            monitored, _dis, _ign = self._read_power(snapshots, ts)
+            monitored, _dis, _ign = self._read_power(snapshots, steady)
             waiting = self._ready_to_resume
             self._ready_to_resume = waiting + [dict(a) for a in self._shed_apps if a not in waiting]
             if self._state == "ac_power":
                 self._shed_apps = []  # during a power cut the notes stay: a tick must not pause these again at once
             held = self._held_locked(self._list_apps(snapshots))
             online = None if self._list_apps_fn is not None else {s.node.id for s in snapshots if s.online}
-            due = self._due_resumes(cfg, held, monitored, online, ts, force=True)
-        return self._do_resumes(due, ts, 0.0)
+            due = self._due_resumes(cfg, held, monitored, online, steady, force=True)
+        return self._do_resumes(due, ts, steady, 0.0)
 
     def preview(self, snapshots: list[Any]) -> list[dict[str, Any]]:
         """What each stage of a power cut would pause, without touching anything (`pc ups plan`)."""
@@ -877,12 +889,12 @@ class ClusterUpsGuard:
         """Why failover, backups and updates should wait, or '' when power is fine and phones have settled."""
         if not self._get_config().enabled:
             return ""
-        ts = float(self._now_fn() if now is None else now)
+        steady = float(self._steady_fn() if now is None else now)
         with self._lock:
             self._load_locked()
             if self._state != "ac_power":
                 return "a power cut is in progress"
-            if self._recovered_at and 0 <= ts - self._recovered_at < SETTLE_SEC:
+            if self._recovered_steady is not None and 0 <= steady - self._recovered_steady < SETTLE_SEC:
                 return "the power just came back and phones are still starting"
         return ""
 
@@ -920,9 +932,10 @@ class ClusterUpsGuard:
 
     def tick(self, snapshots: list[Any], *, now: float | None = None) -> dict[str, Any]:
         """Evaluate one UPS poll cycle over live node snapshots. Slow app actions run in the background."""
-        ts = float(self._now_fn() if now is None else now)
+        ts = float(self._now_fn() if now is None else now)  # what is shown and saved
+        steady = float(self._steady_fn() if now is None else now)  # what waiting is measured with
         cfg = self._get_config()
-        self._sync_workers(cfg, snapshots, ts)
+        self._sync_workers(cfg, snapshots, steady)
         if not cfg.enabled:
             with self._lock:
                 return {
@@ -934,13 +947,13 @@ class ClusterUpsGuard:
                     "ignored_nodes": [],
                 }
 
-        mains = self._mains_probe.read(cfg.nut_ups, now=ts) if self._mains_probe is not None else {}
+        mains = self._mains_probe.read(cfg.nut_ups, now=steady) if self._mains_probe is not None else {}
         transition: str | None = None
         stops: list[dict[str, Any]] = []
         resumes: list[dict[str, Any]] = []
         with self._lock:
             self._load_locked()
-            monitored, discharging, ignored = self._read_power(snapshots, ts)
+            monitored, discharging, ignored = self._read_power(snapshots, steady)
             self._last_tick_ts = int(ts)
             self._last_monitored = monitored
             self._last_ignored = ignored
@@ -953,18 +966,20 @@ class ClusterUpsGuard:
                         and 100 * len(discharging) >= cfg.blackout_share_pct * len(monitored))
             by_mains = bool(mains.get("on_battery")) and (bool(cfg.nut_ups) or bool(discharging) or not monitored)
             blackout_poll = by_share or by_mains
-            powered_poll = not blackout_poll and (bool(monitored) or mains.get("on_battery") is False)
+            powered_poll = not blackout_poll and (bool(monitored) or mains.get("on_battery") is False
+                                                  or bool(self._outage_ups) and cfg.nut_ups != self._outage_ups)
 
             if self._state == "ac_power":
                 self._ac_recovery_streak = 0
                 if blackout_poll:
                     if self._discharging_streak == 0:
-                        self._streak_since = ts
+                        self._streak_since, self._streak_began_at = steady, int(ts)
                     self._discharging_streak += 1
-                    if self._discharging_streak >= cfg.debounce_polls and ts - self._streak_since >= cfg.grace_sec:
+                    if self._discharging_streak >= cfg.debounce_polls and steady - self._streak_since >= cfg.grace_sec:
                         self._state = "blackout"
                         transition = "ac_power->blackout"
-                        self._outage_started_at = int(self._streak_since)
+                        self._outage_started_at = self._streak_began_at
+                        self._outage_ups = "" if by_share else cfg.nut_ups
                         self._outage_min_pct = min_pct
                         self._shed_apps = [a for a in self._ready_to_resume if a.get("ok", True)]
                         self._ready_to_resume = []
@@ -973,9 +988,9 @@ class ClusterUpsGuard:
                     self._discharging_streak = 0
             elif powered_poll:
                 if self._ac_recovery_streak == 0:
-                    self._streak_since = ts
+                    self._streak_since = steady
                 self._ac_recovery_streak += 1
-                if self._ac_recovery_streak >= cfg.debounce_polls and ts - self._streak_since >= cfg.grace_sec:
+                if self._ac_recovery_streak >= cfg.debounce_polls and steady - self._streak_since >= cfg.grace_sec:
                     transition = f"{self._state}->ac_power"
             else:
                 self._ac_recovery_streak = 0
@@ -987,7 +1002,7 @@ class ClusterUpsGuard:
                 if min_pct is not None:
                     self._outage_min_pct = min_pct if self._outage_min_pct is None else min(self._outage_min_pct, min_pct)
                 if not self._busy():
-                    stops = self._plan_stops(cfg, apps, monitored, min_pct, mains, ts)
+                    stops = self._plan_stops(cfg, apps, monitored, min_pct, mains, steady)
                 if transition:
                     self._announce_blackout(cfg, ts, discharging, min_pct, stops, mains)
                 low = [r for r in discharging if r["battery_pct"] <= cfg.shed_floor_pct]
@@ -999,7 +1014,7 @@ class ClusterUpsGuard:
             if (transition or "").endswith("ac_power"):
                 prev, self._state = self._state, "ac_power"
                 self._discharging_streak = self._ac_recovery_streak = 0
-                self._recovered_at = int(ts)
+                self._recovered_at, self._recovered_steady = int(ts), steady
                 self._ready_to_resume = [{**a} for a in self._shed_apps]
                 self._shed_apps = []
                 self._retry_after.clear()
@@ -1010,10 +1025,10 @@ class ClusterUpsGuard:
                 self._ready_to_resume = self._held_locked(apps)
                 if cfg.auto_resume_on_recovery and not blackout_poll:
                     online = None if self._list_apps_fn is not None else {s.node.id for s in snapshots if s.online}
-                    resumes = self._due_resumes(cfg, self._ready_to_resume, monitored, online, ts)
+                    resumes = self._due_resumes(cfg, self._ready_to_resume, monitored, online, steady)
 
-        shed_now = (self._launch(lambda: self._do_stops(stops, ts)) or []) if stops else []
-        resumed_now = (self._launch(lambda: self._do_resumes(resumes, ts, cfg.resume_stagger_sec)) or []) if resumes else []
+        shed_now = (self._launch(lambda: self._do_stops(stops, ts, steady)) or []) if stops else []
+        resumed_now = (self._launch(lambda: self._do_resumes(resumes, ts, steady, cfg.resume_stagger_sec)) or []) if resumes else []
 
         with self._lock:
             return {

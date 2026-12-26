@@ -216,6 +216,24 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(self.record()["node_id"], "old")
         self.assertNotIn("pending_move", self.record())
 
+    def test_an_app_that_moves_with_its_data_keeps_the_version_that_wrote_it(self):
+        self.profile["move_requires_restore"] = True
+        self.profile["adapters"]["tier3_docker"]["image"] = "example:2"  # the catalog has moved on
+        self.workers["old"].update(adapter="tier3_docker", image="example:1")
+        self.apps._record_app_state("example", node_id="old", adapter="tier3_docker", tier=3, env_overrides={},
+                                    expose=True, ports=self.ports, image="example:1", config_path=self.path)
+        sent = []
+
+        def worker(node, method, path, payload=None, **kw):
+            if path == "/services/deploy-new":
+                sent.append(payload["adapters"]["tier3_docker"]["image"])
+            return self.worker(node, method, path, payload=payload, **kw)
+        self.apps._worker_request.side_effect = worker
+        self.assertTrue(self.move(prepare=True)["ok"])
+        self.assertEqual(sent, ["example:1"])
+        self.assertTrue(self.move(finish=True)["ok"])
+        self.assertEqual((self.record()["node_id"], self.record()["image"]), ("new", "example:1"))
+
     def test_changed_destination_ports_block_cutover(self):
         self.assertTrue(self.move(prepare=True)["ok"])
         self.workers["new"]["ports"] = []

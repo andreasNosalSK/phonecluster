@@ -62,7 +62,12 @@ if [ ! -x "${DATA}/steamcmd/steamcmd.sh" ]; then
   rm -f "${TGZ}"
   curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "${TGZ}" "${URL}" || fail "download of ${URL} failed."
   echo "${SHA256}  ${TGZ}" | sha256sum -c - >/dev/null 2>&1 || { rm -f "${TGZ}"; fail "steamcmd_linux.tar.gz does not match STEAMCMD_SHA256; not running it."; }
-  tar -xzf "${TGZ}" -C "${DATA}/steamcmd" --no-same-owner
+  # Unpacked aside first: after a power cut halfway, half a SteamCMD would never be repaired.
+  rm -rf "${DATA}/steamcmd.new" "${DATA}/steamcmd"
+  mkdir -p "${DATA}/steamcmd.new"
+  tar -xzf "${TGZ}" -C "${DATA}/steamcmd.new" --no-same-owner
+  sync
+  mv "${DATA}/steamcmd.new" "${DATA}/steamcmd"
   rm -f "${TGZ}"
 fi
 

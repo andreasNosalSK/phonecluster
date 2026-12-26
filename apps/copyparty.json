@@ -69,7 +69,7 @@
       "entrypoint": "/bin/ash",
       "command": [
         "-c",
-        "case \"$COPYPARTY_ADMIN_PASSWORD\" in ''|'{{'*) echo 'COPYPARTY_ADMIN_PASSWORD is missing; refusing anonymous copyparty' >&2; exit 1;; esac; exec /bin/ash /z/cpp.sh -c /z/initcfg -a \"${COPYPARTY_ADMIN_USER:-admin}:$COPYPARTY_ADMIN_PASSWORD\" -v \"/w::rwmda,${COPYPARTY_ADMIN_USER:-admin}\""
+        "case \"$COPYPARTY_ADMIN_PASSWORD\" in ''|'{{'*) echo 'COPYPARTY_ADMIN_PASSWORD is missing; refusing anonymous copyparty' >&2; exit 1;; esac; umask 077; printf '[accounts]\\n  %s: %s\\n' \"${COPYPARTY_ADMIN_USER:-admin}\" \"$COPYPARTY_ADMIN_PASSWORD\" > /tmp/login.conf; umask 022; exec /bin/ash /z/cpp.sh -c /z/initcfg -c /tmp/login.conf -v \"/w::rwmda,${COPYPARTY_ADMIN_USER:-admin}\""
       ]
     }
   }

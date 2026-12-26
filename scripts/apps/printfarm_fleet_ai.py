@@ -34,10 +34,8 @@ import math
 import operator
 import os
 import re
-import shutil
 import signal
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -255,6 +253,16 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
     return new_obj
 
 
+def _keep_damaged(path: Path, why: object) -> None:
+    """Put a file that cannot be read aside: the next save would overwrite what may still be rescued from it."""
+    kept = path.with_name(f"{path.name}.damaged")
+    try:
+        os.replace(path, kept)
+        print(f"WARN: {path.name} is damaged ({why}); kept as {kept.name}, starting without it", flush=True)
+    except OSError as exc:
+        print(f"WARN: {path.name} is damaged ({why}) and could not be kept: {exc}", flush=True)
+
+
 def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -264,6 +272,8 @@ def _atomic_write_json(path: Path, data: Any, *, mode: int = 0o644) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power cut must never leave an empty file behind the rename
         os.replace(str(tmp_path), str(path))
         os.chmod(str(path), mode)
     except Exception:
@@ -413,6 +423,38 @@ def analyze_frame_bytes(
     }
 
 
+def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes, *, retain: bool = False) -> None:
+    """One MQTT 3.1.1 message at QoS 0. Not through `mosquitto_pub`: its command line would show the password to every process."""
+
+    def text(value: str) -> bytes:
+        raw = value.encode("utf-8")
+        return len(raw).to_bytes(2, "big") + raw
+
+    def packet(kind: int, body: bytes) -> bytes:
+        size, head = len(body), bytearray([kind])
+        while True:
+            size, digit = divmod(size, 128)
+            head.append(digit | (0x80 if size else 0))
+            if not size:
+                return bytes(head) + body
+
+    login = bool(username and password)
+    hello = text("MQTT") + bytes([4, 0xC2 if login else 0x02]) + (30).to_bytes(2, "big") + text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
+    if login:
+        hello += text(username) + text(password)
+    with socket.create_connection((host, port), timeout=4.0) as sock:
+        sock.sendall(packet(0x10, hello))
+        reply = b""
+        while len(reply) < 4:
+            chunk = sock.recv(4 - len(reply))
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            reply += chunk
+        if reply[0] != 0x20 or reply[3] != 0:
+            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
+        sock.sendall(packet(0x31 if retain else 0x30, text(topic) + payload) + b"\xe0\x00")
+
+
 class PrintFarmFleetAI:
     """Thread-safe print failure monitor, fleet coordinator, material tracker & AI advisor."""
 
@@ -512,8 +554,8 @@ class PrintFarmFleetAI:
                 raw = json.loads(p_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     self.printers = {str(k): v for k, v in raw.items() if isinstance(v, dict)}
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _keep_damaged(p_file, exc)
         s_file = self.data_dir / "fleet_state.json"
         if s_file.is_file():
             try:
@@ -531,8 +573,8 @@ class PrintFarmFleetAI:
                         for m in _CANONICAL_MATERIALS:
                             if m in rb and not isinstance(rb[m], bool):
                                 self._restock_buckets[m] = max(0, int(rb[m]))
-            except (OSError, ValueError, TypeError):
-                pass
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                _keep_damaged(s_file, exc)
 
     def _save_state_locked(self) -> None:
         if self.data_dir is None:
@@ -589,29 +631,11 @@ class PrintFarmFleetAI:
                 body=json.dumps(rec).encode("utf-8"),
                 timeout=4.0,
             )
-        if self.mqtt_host and shutil.which("mosquitto_pub"):
+        if self.mqtt_host:
             try:
-                subprocess.run(
-                    [
-                        "mosquitto_pub",
-                        "-h",
-                        self.mqtt_host,
-                        "-p",
-                        str(self.mqtt_port),
-                        *(
-                            ["-u", self.mqtt_username, "-P", self.mqtt_password]
-                            if self.mqtt_username and self.mqtt_password
-                            else []
-                        ),
-                        "-t",
-                        "printfarm/ai/alert",
-                        "-s",
-                    ],
-                    input=json.dumps(rec).encode("utf-8"),
-                    capture_output=True,
-                    timeout=4.0,
-                )
-            except (OSError, subprocess.SubprocessError):
+                mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password,
+                                    "printfarm/ai/alert", json.dumps(rec).encode("utf-8"))
+            except (OSError, ValueError):
                 pass
         return rec
 
@@ -691,7 +715,12 @@ class PrintFarmFleetAI:
             hub_st = json.loads(txt)
             if not isinstance(hub_st, dict) or "safe_to_enter" not in hub_st:
                 raise ValueError("malformed air hub status response")
-        except ValueError:
+            # A missing value or "not a number" is no measurement: it must not lose this alert or break the status page.
+            target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
+            severity = float(hub_st.get("severity", 1.0))
+            if not math.isfinite(severity):
+                raise ValueError("malformed air hub severity")
+        except (ValueError, TypeError, OverflowError):
             # Fail closed: never report "lab air is clean" on corrupted/incomplete hub telemetry
             alert = self._emit_alert(
                 "batch_complete",
@@ -703,8 +732,6 @@ class PrintFarmFleetAI:
             return alert
 
         safe = bool(hub_st.get("safe_to_enter", False))
-        target_pct = int(hub_st.get("target_pct", hub_st.get("recommended_fan_duty_pct", 100)))
-        severity = float(hub_st.get("severity", 1.0))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
@@ -1219,6 +1246,9 @@ def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> typ
                 self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "application/json", b'{"error":"payload exceeds 4 MB"}')
                 return
             raw = self.rfile.read(clen) if clen > 0 else b""
+            if len(raw) != clen:
+                self._send(HTTPStatus.BAD_REQUEST, "application/json", b'{"error":"truncated body"}')
+                return
             ct = (self.headers.get("Content-Type") or "").lower()
             try:
                 if path == "/api/analyze":

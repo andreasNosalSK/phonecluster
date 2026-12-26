@@ -7,8 +7,10 @@ PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uplo
 import os
 import re
 import shutil
+import threading
 import unittest
 from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -661,6 +663,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
         self.open_apps_with_upgrades()
+        expect(self.page.locator(".upg-mark")).to_have_count(1)  # the list of updates has arrived
         self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}
         openers = {"#upgrade-modal": "openUpgradeDialog('db')", "#split-modal": "openSplitDialog('compose')", "#backup-modal": "openBackupDialog('backups', 'db')"}
         for shown, opener in openers.items():
@@ -702,6 +705,34 @@ class DashboardControls(unittest.TestCase):
         modal.get_by_role("button", name="Upgrade anyway").click()
         expect(modal).to_contain_text("a power cut is in progress")
         self.assertEqual(self.calls[-1], ("/api/apps/upgrade", {"app": "db", "allow_major": True}))
+
+    def test_a_double_click_does_not_answer_the_question_it_brings_up(self):
+        self.page.set_viewport_size({"width": 360, "height": 500})
+        modal = self.open_apps_with_upgrades(rollback={"version": "16.1", "warnings": []}, running_version="16.2", target_version="16.3")
+        self.page.clock.install()
+        self.page.evaluate("() => { openUpgradeDialog('db'); }")
+        expect(modal).to_contain_text("Download 16.2")
+        modal.get_by_role("button", name="Go back to 16.1").dblclick()
+        expect(modal).to_contain_text("Stop 16.2 and start 16.1")
+        self.assertNotIn("/api/apps/rollback", [path for path, _ in self.calls])
+        self.page.clock.run_for(600)
+        modal.get_by_role("button", name="Go back to 16.1").click()
+        self.assertIn(("/api/apps/rollback", {"app": "db"}), self.calls)
+
+    def test_a_question_about_versions_goes_away_when_they_change(self):
+        modal = self.open_apps_with_upgrades(rollback={"version": "16.1", "warnings": []}, running_version="16.2", target_version="16.3")
+        expect(self.page.locator(".upg-mark")).to_have_count(1)  # the list of updates has arrived
+        self.page.evaluate("() => { openUpgradeDialog('db'); }")
+        row = self.get_json["/api/apps/upgrades"]["apps"][0]
+        for change in ({"rollback": {"version": "15.0", "warnings": []}}, {"rollback": None}):
+            modal.get_by_role("button", name="Go back to").click()
+            expect(modal).to_contain_text("with the settings it had before")
+            row.update(change)
+            self.page.evaluate("loadAppUpgrades()")
+            expect(modal).not_to_contain_text("with the settings it had before")
+            expect(modal).not_to_contain_text("undefined")
+            expect(self.page.locator("#toast-msg")).to_contain_text("changed meanwhile")
+        self.assertNotIn("/api/apps/rollback", [path for path, _ in self.calls])
 
     def test_lock_clears_the_version_dialog_and_a_late_answer(self):
         modal = self.open_apps_with_upgrades()
@@ -766,6 +797,62 @@ class DashboardControls(unittest.TestCase):
         expect(banner).to_be_hidden()
         expect(self.page.locator("#toast-msg")).to_have_text("Connected to the Master again")
         expect(self.page).to_have_title("fixture · PhoneCluster")
+
+    def test_an_answer_that_stops_in_the_middle_does_not_freeze_the_page(self):
+        """The Master loses power, or the phone leaves the Wi-Fi, while an answer is on its way."""
+        broken, over = threading.Event(), threading.Event()
+
+        class Master(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                kind, body = PAGE_FILES.get(path, ("application/json", b"{}"))
+                if path == "/api/live":
+                    body = b'{"summary": {"cluster_name": "fixture", "nodes": [], "nodes_total": 0}, "jobs": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if broken.is_set() and path == "/api/live":
+                    self.wfile.write(body[:20])
+                    self.wfile.flush()
+                    over.wait()
+                else:
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Master)
+        server.daemon_threads = True
+        server.handle_error = lambda *args: None  # the page hangs up, that is the point
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(over.set)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        self.page.unroute_all()
+        for begin in ("while it runs", "from the start"):
+            with self.subTest(begin):
+                broken.clear()
+                page = self.context.new_page()
+                self.addCleanup(page.close)
+                page.clock.install()
+                if begin == "from the start":
+                    broken.set()
+                page.goto(url)
+                page.wait_for_function("typeof liveInFlight !== 'undefined'")
+                if begin == "while it runs":
+                    page.wait_for_function("lastLive !== null && !liveInFlight")
+                    broken.set()
+                    with page.expect_response("**/api/live*"):
+                        page.evaluate("() => { refreshLive({ fresh: true }); }")
+                self.assertTrue(page.evaluate("liveInFlight"))
+                page.clock.run_for(70000)
+                page.wait_for_function("_liveFailures > 0")
+                broken.clear()
+                page.evaluate("() => { refreshLive({ fresh: true }); }")
+                page.clock.run_for(70000)
+                page.wait_for_function("_liveFailures === 0 && lastLive !== null")
 
     def test_going_offline_says_so_and_coming_back_refreshes(self):
         banner = self.page.locator("#conn-banner")
@@ -928,6 +1015,167 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("Promise.all([window.logsDone, window.inventoryDone])")
         expect(self.page.locator("#app-logs-viewer")).to_be_empty()
         self.assertEqual(self.page.evaluate("deployedServicesCache.length"), 0)
+
+    # What the panels load, with a word in every answer that must not outlive the session.
+    PANEL_ANSWERS = {
+        "loadWorkloads()": {"/api/workloads": {
+            "distcc_hosts": "leaked", "llama_rpc": "leaked", "mpi_hostfile": "leaked", "docker_nodes": ["leaked"],
+            "services_info": {"env": {"DB_PASSWORD": "leaked"}, "dns_hosts": "leaked",
+                              "services": [{"name": "leaked", "node_id": "leaked", "tier": 1, "host": "leaked", "port": 80}]}}},
+        "pollPairingStatus()": {"/api/pair/status": {
+            "active": True, "pin": "leaked", "fingerprint": "leaked", "attempts_left": 5, "remaining_slots": 1, "expires_in_sec": 60}},
+        "scanLan()": {"/api/discover": {"discovered": [{"host": "leaked", "worker_port": 8765, "ssh_port": 8022}]}},
+        "loadSafetySettings()": {"/api/settings": {"battery_webhook_url": "leaked"}},
+        "loadThermalControls()": {"/api/thermal": {"nodes": [{"id": "leaked"}]}},
+        "runDoctorUi()": {"/api/doctor": {"checks": [{"status": "fail", "name": "leaked", "detail": "leaked"}]}},
+        "loadNetworkAudit()": {"/api/network/audit": {
+            "score": 50, "grade": "leaked", "host_info": {"lan_subnet": "leaked"}, "adguard_url": "http://leaked", "adguard_node": "leaked",
+            "nodes": [{"id": "leaked", "host": "leaked", "transport": "http"}], "adguard_snippets": {"rewrites_yaml": "leaked"},
+            "hardening": {"lan_subnet": "leaked", "adguard_url": "http://leaked"}, "checks": [{"name": "leaked", "detail": "leaked"}]}},
+        "loadUsbHub()": {"/api/usb-hub": {"topology": {"adb_devices": [{"serial": "leaked", "state": "device"}]}}},
+        "loadTransportStatus()": {"/api/transport": {
+            "mode": "auto", "nodes": [{"node_id": "leaked", "control_host": "leaked"}], "events": [{"node_id": "leaked", "reason": "leaked"}]}},
+        "loadGatewayStatus()": {"/api/gateway/status": {
+            "enabled": True, "running": True, "port": 8888, "mode": "leaked", "allowed_domains": ["leaked"], "blocked_domains": ["leaked"],
+            "presets": {"p": {"label": "leaked", "domains": ["leaked"]}}, "events": [{"node_id": "leaked", "host": "leaked"}]}},
+        "loadRemotePanel()": {"/api/remote-access": {
+            "login_required": True, "service": {}, "wireguard": {"endpoint": "leaked", "dashboard_url": "leaked"}, "devices": [{"name": "leaked"}]}},
+        "loadRadiosPanel()": {"/api/serial-bridges": {"master_hosts": ["leaked"], "bridges": [{"name": "leaked", "device": "leaked"}]}},
+        "loadIngressRoutes()": {"/api/ingress": {"routes": [{"listen_port": 9000, "target_node": "leaked"}]}},
+        "loadAutoUpdateSection()": {
+            "/api/autoupdate/status": {"config": {"enabled": True, "schedule": "daily", "maintenance_window": "leaked", "worker_backup_dir": "leaked"},
+                                       "workers": [{"id": "leaked"}], "state": {"current_version": "leaked", "blocked_refs": ["leaked"]}},
+            "/api/autoupdate/backups": {"snapshots": [{"snapshot_id": "leaked"}]}},
+        "loadUsbHardening()": {"/api/usb-hardening/status": {"audit": {"nodes": [{"node_id": "leaked"}]}}},
+        "previewUsbHardeningArtifact('udev')": {"/api/usb-hardening/preview": {"text": "leaked"}},
+        "loadAlertsSection()": {"/api/alerts": {
+            "config": {"enabled": True, "ntfy_url": "http://leaked", "telegram_chat_id": "leaked", "webhook_configured": True, "webhook_url": "leaked"},
+            "history": [{"title": "leaked", "message": "leaked"}]}},
+        "exportClusterStackUi()": {"/api/stack/export": {"apps": [{"app": "leaked"}]}},
+        "planClusterStackUi()": {"/api/stack/plan": {"apps": [{"app": "leaked"}]}},
+        "loadHardeningSuiteSection()": {"/api/ingress/tls": {"ca": {"initialized": True, "ca_fingerprint_sha256": "leaked"}}, "/api/storage/audit": {}},
+        "exportCaddyfileUi()": {"/api/ingress/caddyfile": {"caddyfile": "leaked"}},
+        "loadWave1OpsSection()": {"/api/power": {}, "/api/phone-native/status": {
+            "ups_guard": {"config": {"critical_apps": ["leaked"], "nut_ups": "leaked"}}, "wan_failover": {"enabled": True, "state": "leaked"}}},
+        "loadWave2ResilienceSection()": {"/api/secrets": {}, "/api/cron": {}, "/api/standby": {"enabled": True, "standby_host": "leaked"},
+                                         "/api/ingress/hostnames": {"routes": [{"hostname": "leaked"}]}},
+        "previewDnsRewritesUi()": {"/api/ingress/dns-rewrites": {"adguard_rewrites": ["leaked"]}},
+        "loadNotifyCard()": {"/api/notify-phone": {"configured": True, "topic_url": "http://leaked"}},
+    }
+    # Every place in the page and in the script where that word still is.
+    LEAKS = """() => {
+      const found = [], has = v => /leaked/i.test(v || '');
+      for (const el of document.body.querySelectorAll('*')) {
+        if (el.tagName === 'SCRIPT') continue;
+        const own = [el.value, el._html, ...[...el.attributes].map(a => a.value),
+          ...[...el.childNodes].filter(n => n.nodeType === 3).map(n => n.nodeValue)];
+        if (own.some(v => has(String(v ?? '')))) found.push((el.closest('[id]') || el).id || el.tagName);
+      }
+      const kept = { lastGwStatus, gwPresetsCache, lastGwEvents, lastNetAudit, lastDoctorChecks, lastExportedStack, _radioView, _notifyView, _wave1PhoneNativeState };
+      for (const name in kept) if (has(JSON.stringify(kept[name]))) found.push(name);
+      return found;
+    }"""
+
+    def test_late_answers_of_the_panels_stay_out_after_lock(self):
+        for call, answers in self.PANEL_ANSWERS.items():
+            with self.subTest(call):
+                self.page.goto("http://dashboard.test/")
+                self.page.wait_for_function("liveTag !== undefined && !liveInFlight")
+                held = []
+                for path in answers:
+                    self.page.route("**" + path + "*", held.append)
+                self.page.evaluate("() => { window.loaded = false; %s.finally(() => { window.loaded = true; }); }" % call)
+                first = len(answers) if call != "loadAutoUpdateSection()" else 1  # that one asks for the second after the first
+                while len(held) < first:
+                    self.page.wait_for_timeout(5)  # lets the browser talk to us
+                self.page.evaluate("clearToken(true)")
+                for route in held:
+                    route.fulfill(json=answers[urlsplit(route.request.url).path])
+                self.page.wait_for_function("window.loaded")
+                self.assertEqual(self.page.evaluate(self.LEAKS), [])
+                self.assertTrue(self.page.evaluate("pairPollTimer === null && _radioPollTimer === null && _remotePollTimer === null"))
+                for path in answers:
+                    self.page.unroute("**" + path + "*")
+
+    def test_lock_clears_every_panel(self):
+        for answers in self.PANEL_ANSWERS.values():
+            self.get_json.update(answers)
+        self.page.wait_for_function("!liveInFlight")
+        for call in self.PANEL_ANSWERS:
+            self.page.evaluate("async () => { await %s; }" % call)
+        shown = self.page.evaluate(self.LEAKS)
+        for place in ("al-ntfy-url", "gw-allowed", "mesh-env-code", "ops-hardening-preview", "pair-pin", "tr-nodes-table"):
+            self.assertIn(place, shown)
+        typed = ["app-deploy-env", "app-import-json", "term-input", "gw-blocked", "al-tg-chat"]
+        self.page.evaluate("ids => ids.forEach(id => { const el = document.getElementById(id); el.value = 'leaked'; "
+                           "el.dispatchEvent(new Event('input')); })", typed)
+        self.page.evaluate("clearToken(true)")
+        self.assertEqual(self.page.evaluate(self.LEAKS), [])
+        # Nothing half-typed waits for whoever logs in next: the forms show the saved settings again.
+        self.assertFalse(self.page.evaluate("gwFormDirty || alFormDirty"))
+        self.page.evaluate("safeStoreSet('session', 'pc_token', 'second'); authLockedByServer = false")
+        self.get_json["/api/gateway/status"] = {"allowed_domains": ["second.example"], "blocked_domains": []}
+        self.page.evaluate("loadGatewayStatus()")
+        expect(self.page.locator("#gw-allowed")).to_have_value("second.example")
+
+    def test_no_phone_is_named_once_locked_when_login_is_required(self):
+        self.nodes[0].update(notes="phone-a in the attic", online=True)
+        self.get_json["/api/auth/status"] = {"login_required": True}
+        self.page.evaluate("loadLoginStatus()")
+        self.page.evaluate("refreshLive({fresh: true}).then(_opsPopulateNodePickers)")
+        self.assertTrue(self.page.evaluate("document.getElementById('ops-bench-node').options.length > 1"))
+        named = "() => document.body.outerHTML.includes('phone-a') || JSON.stringify(lastLive || '').includes('phone-a')"
+        self.assertTrue(self.page.evaluate(named))
+        self.page.route("**/api/live*", lambda route: route.abort())  # the Master cannot be asked any more
+        self.page.locator("#btn-auth-lock").click()
+        expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
+        self.assertFalse(self.page.evaluate(named))
+
+    def test_a_refused_token_hides_the_phones_whoever_notices_first(self):
+        self.page.route("**/api/workloads", lambda route: route.fulfill(status=401, json={"error": "unauthorized"}))
+        self.open_advanced_tab("workloads")
+        self.page.locator("#tab-overview").click()
+        expect(self.page.locator("#nodes-grid")).to_contain_text("Log in to see your cluster")
+        expect(self.page.locator("article[data-node-id]")).to_have_count(0)
+
+    def test_nonsense_from_one_phone_does_not_hide_the_others(self):
+        odd = {"toString": 1, "valueOf": 1}
+        self.nodes.append({"id": "phone-b", "role": "worker", "tier": 1, "host": "phone-b.test", "online": True, "health": {
+            key: odd for key in ("os_env", "arch", "cpu_cores", "cpu_pct", "mem_total_mb", "temp_c", "battery_pct", "battery_status", "uptime_sec")}})
+        self.page.evaluate("refreshLive({fresh: true})")
+        expect(self.page.locator("article[data-node-id]")).to_have_count(2)
+        expect(self.page.locator("#last-updated")).to_contain_text("phones connected")
+        self.page.evaluate("openPhonePage('phone-b')")
+        expect(self.page.locator("#phone-body")).to_contain_text("Apps on this phone")
+        self.page.keyboard.press("Escape")
+        web = {"name": "web", "node_id": "phone-a", "status": "running", "ports": [{"proto": "tcp", "expose": 8080}]}
+        for ports in (5, "8080", {"a": 1}, [None, 7], odd):
+            self.get_json["/api/apps/deployed"] = {"services": [
+                {"name": "strange", "node_id": "phone-b", "status": "running", "ports": ports}, web]}
+            self.page.evaluate("async () => { selectTab('apps'); await loadDeployedServices(); }")
+            rows = self.page.locator("#apps-deployed-table tr[data-key]")
+            expect(rows).to_have_count(2)
+            expect(rows.last).to_contain_text("8080")
+            self.page.evaluate("document.getElementById('apps-deployed-table').replaceChildren()")
+
+    def test_a_new_session_does_not_wait_for_the_old_answer(self):
+        held = []
+
+        def workloads(route):
+            if not held:
+                held.append(route)
+            else:
+                route.fulfill(json={"distcc_hosts": "new-session"})
+
+        self.page.route("**/api/workloads", workloads)
+        self.open_advanced_tab("workloads")
+        expect(self.page.locator("#wl-distcc")).not_to_contain_text("new-session")
+        self.page.evaluate("clearToken(true)")
+        self.page.evaluate("safeStoreSet('session', 'pc_token', 'second'); authLockedByServer = false; loadWorkloads()")
+        expect(self.page.locator("#wl-distcc")).to_contain_text("new-session")
+        held[0].fulfill(json={"distcc_hosts": "leaked"})
+        self.page.wait_for_function("!Array.from(inFlightActions).some(k => k.startsWith('load-workloads'))")
+        expect(self.page.locator("#wl-distcc")).to_contain_text("new-session")
 
     def test_app_list_loaded_for_the_logs_is_drawn_when_the_apps_are_opened(self):
         self.get_json["/api/apps/deployed"] = {"services": [

@@ -137,6 +137,8 @@ class BatteryHealthGuard:
     ) -> None:
         self.controller = controller
         self._now_fn = now_fn or time.time
+        # For how long something lasts. A Pi has no clock battery: its time of day can jump by hours or days.
+        self._elapsed_fn = now_fn or time.monotonic
         self._webhook_post_fn = webhook_post_fn or _default_post_cutoff_webhook
         self._lock = threading.RLock()
         self._float_since: dict[str, float] = {}
@@ -152,6 +154,7 @@ class BatteryHealthGuard:
     ) -> dict[str, Any]:
         """Evaluate one node's battery telemetry for Li-Po swell-risk and critical discharge."""
         ts = float(self._now_fn() if now is None else now)
+        tick = float(self._elapsed_fn() if now is None else now)
         if isinstance(health, dict) and (health.get("has_battery") is False or health.get("no_battery")):
             # No battery in the phone (removed, or a board with none): nothing can swell or run flat.
             with self._lock:
@@ -199,8 +202,7 @@ class BatteryHealthGuard:
         float_sec = 0.0
         with self._lock:
             if in_high_float:
-                since = self._float_since.setdefault(node_id, ts)
-                float_sec = max(0.0, ts - since)
+                float_sec = max(0.0, tick - self._float_since.setdefault(node_id, tick))
             else:
                 self._float_since.pop(node_id, None)
         if float_sec > HIGH_FLOAT_WARN_SEC:
@@ -255,6 +257,7 @@ class BatteryHealthGuard:
     ) -> dict[str, dict[str, Any]]:
         """Evaluate all online snapshots, dispatch alerts/cutoff webhook, and apply opt-in auto-cordon/drain."""
         ts = float(self._now_fn() if now is None else now)
+        tick = float(self._elapsed_fn() if now is None else now)
         reports: dict[str, dict[str, Any]] = {}
         alerts_mgr = getattr(self.controller, "alerts", None)
 
@@ -269,7 +272,7 @@ class BatteryHealthGuard:
             if not getattr(snap, "online", False):
                 continue
             node: NodeConfig = snap.node
-            rep = self.evaluate_node_health(node.id, snap.health, now=ts)
+            rep = self.evaluate_node_health(node.id, snap.health, now=now)
             reports[node.id] = rep
             if rep["risk_level"] == "ok":
                 continue
@@ -291,13 +294,13 @@ class BatteryHealthGuard:
             )
             if is_swell_critical and webhook_url:
                 with self._lock:
-                    last_c = self._last_cutoff_ts.get(node.id, 0.0)
-                    should_post = (ts - last_c) >= float(webhook_cd)
+                    last_c = self._last_cutoff_ts.get(node.id)
+                    should_post = last_c is None or (tick - last_c) >= float(webhook_cd)
                     if should_post:
                         # Stamp short failure backoff immediately so concurrent polls don't storm;
                         # extend to full `webhook_cd` only if the cutoff webhook actually succeeds.
                         retry_backoff = min(60.0, float(webhook_cd))
-                        self._last_cutoff_ts[node.id] = ts - max(0.0, float(webhook_cd) - retry_backoff)
+                        self._last_cutoff_ts[node.id] = tick - max(0.0, float(webhook_cd) - retry_backoff)
                 if should_post:
                     cutoff_ok = False
                     try:
@@ -322,7 +325,7 @@ class BatteryHealthGuard:
                     rep["cutoff_webhook_ok"] = cutoff_ok
                     if cutoff_ok:
                         with self._lock:
-                            self._last_cutoff_ts[node.id] = ts
+                            self._last_cutoff_ts[node.id] = tick
                     else:
                         LOG.warning(
                             "Smart-plug charger cutoff webhook failed for %s during critical battery event; will retry shortly.",

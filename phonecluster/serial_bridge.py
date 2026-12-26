@@ -19,6 +19,7 @@ Python 3.9+ standard library only (termios, selectors); Linux and other POSIX ho
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import logging
@@ -146,6 +147,9 @@ def open_serial(path: str, baud: int, *, rtscts: bool = False) -> int:
         attrs[6][termios.VTIME] = 0
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
         termios.tcflush(fd, termios.TCIOFLUSH)
+    except termios.error as exc:  # not an OSError: pulled out at this very moment, or not a serial device
+        os.close(fd)
+        raise OSError(*exc.args) from exc
     except BaseException:
         os.close(fd)
         raise
@@ -182,7 +186,7 @@ def cluster_node_addresses(config: Any, resolver: Callable[..., Any] = socket.ge
     """IP addresses of the cluster's nodes (host names resolved), plus loopback for ADB tunnels."""
     out = ["127.0.0.1", "::1"]
     for node in getattr(config, "nodes", []) or []:
-        for host in {str(getattr(node, attr, "") or "") for attr in ("host", "data_host", "usb_host")}:
+        for host in dict.fromkeys(str(getattr(node, attr, "") or "") for attr in ("host", "usb_host", "wifi_host")):
             host = host.strip().strip("[]")
             if not host:
                 continue
@@ -387,12 +391,29 @@ class SerialBridge:
     def _listen(self) -> socket.socket:
         family = socket.AF_INET6 if ":" in self.cfg.bind else socket.AF_INET
         srv = socket.socket(family, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self.cfg.bind, self.cfg.port))
-        srv.listen(4)
-        srv.setblocking(False)
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self.cfg.bind, self.cfg.port))
+            srv.listen(4)
+            srv.setblocking(False)
+        except OSError:
+            srv.close()
+            raise
         self.port = srv.getsockname()[1]
         return srv
+
+    def keep_serving(self, stop: threading.Event, *, retry_sec: float = 5.0) -> None:
+        """`serve_forever`, started again after an error: for example a port that is still in use after a boot."""
+        last = ""
+        while not stop.is_set():
+            try:
+                self.serve_forever(stop)
+            except Exception as exc:
+                if str(exc) != last:
+                    last = str(exc)
+                    LOG.warning("[%s] stopped (%s); trying again", self.cfg.name, exc)
+                self._status(device=self.cfg.device, port=self.cfg.port, state="cannot open", error=last)
+                stop.wait(retry_sec)
 
     def serve_forever(self, stop: threading.Event) -> None:
         srv = self._listen()
@@ -472,7 +493,9 @@ class SerialBridge:
                     if tag == "listen":
                         try:
                             conn, addr = srv.accept()
-                        except OSError:
+                        except OSError as exc:
+                            if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM):
+                                stop.wait(0.2)  # the caller still waits, so select would return at once
                             continue
                         if not is_allowed(str(addr[0]), self.allowed):
                             self.stats["refused"] += 1
@@ -573,7 +596,9 @@ class SerialBridge:
 class BridgeSupervisor:
     """Runs the configured bridges and follows changes to the saved list without a restart."""
 
-    def __init__(self, allowed_base: list[str], *, status: StatusBoard | None = None, **bridge_kwargs: Any) -> None:
+    def __init__(self, allowed_base: list[str], *, status: StatusBoard | None = None, retry_sec: float = 5.0,
+                 **bridge_kwargs: Any) -> None:
+        self.retry_sec = retry_sec
         self.allowed_base = list(allowed_base)
         self.status = status
         self.bridge_kwargs = bridge_kwargs
@@ -595,7 +620,8 @@ class BridgeSupervisor:
             bridge = SerialBridge(cfg, parse_allow([*self.allowed_base, *cfg.allow]), status=self.status,
                                   **self.bridge_kwargs)
             stop = threading.Event()
-            thread = threading.Thread(target=bridge.serve_forever, args=(stop,), name=f"serial-bridge-{name}", daemon=True)
+            thread = threading.Thread(target=bridge.keep_serving, args=(stop,),
+                                      kwargs={"retry_sec": self.retry_sec}, name=f"serial-bridge-{name}", daemon=True)
             thread.start()
             self.running[name] = (cfg, stop, thread, bridge)
 
