@@ -15866,7 +15866,8 @@ function renderAppVolumes(data) {
       tdSize.appendChild(_usbhEl('div', 'mono', _opsFmtMb(v.mb ?? ((Number(v.bytes) || 0) / (1024 * 1024)))));
       const fc = Number(v.file_count);
       if (Number.isFinite(fc)) {
-        tdSize.appendChild(_usbhEl('div', 'ops-vol-sub', String(fc) + (fc === 1 ? ' file' : ' files')));
+        tdSize.appendChild(_usbhEl('div', 'ops-vol-sub', String(fc) + (fc === 1 ? ' file' : ' files')
+          + (Number(v.age_sec) >= 60 ? ', counted ' + _fmtAge(Number(v.age_sec)) : '')));
       }
       tr.appendChild(tdSize);
 
