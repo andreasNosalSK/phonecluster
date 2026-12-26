@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import http.client
 import importlib.util
 import json
 import socket
@@ -446,6 +448,88 @@ class TestHomeAssistant(HubCase):
         hub._emit_alert("test", "hello")
         wait_for(lambda: not hub._mqtt._alerts, "the alert")
         self.assertEqual(self.broker.other_packets, [])
+
+
+class ServerCase(HubCase):
+    def serve(self, hub: Any) -> None:
+        server = hub_mod._HardenedHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(hub, "test-token"))
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+        thread.start()
+        self.server, self.port = server, server.server_address[1]
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def ask(self, method: str, path: str, body: Any = None, **headers: str) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        try:
+            conn.request(method, path, body=body, headers={k.replace("_", "-"): v for k, v in headers.items()})
+            answer = conn.getresponse()
+            return answer.status, {k.lower(): v for k, v in answer.getheaders()}, answer.read()
+        finally:
+            conn.close()
+
+
+class TestStatusAnswer(ServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.make_hub()
+        self.add_printer(self.hub)
+        self.serve(self.hub)
+        clock = mock.patch.object(hub_mod.time, "time", lambda: 1_800_000_010.0)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def telemetry(self, **values: Any) -> None:
+        self.hub.printers["a"]["telemetry"] = {"online": True, "state": "idle", "error": "", **values}
+
+    def test_only_what_a_person_sees_makes_a_new_answer(self) -> None:
+        base = {"updated_at": 100, "nozzle_temp": 24.1, "bed_temp": 23.9, "remaining_sec": 605, "progress_pct": 10.1,
+                "toolheads": [{"id": "T0", "temp": 24.1}]}
+        self.telemetry(**base)
+        _, headers, _ = self.ask("GET", "/api/status")
+        for change, code in (
+            ({"updated_at": 108}, 304), ({"nozzle_temp": 24.3, "toolheads": [{"id": "T0", "temp": 24.3}]}, 304), ({"remaining_sec": 601}, 304),
+            ({"nozzle_temp": 26.0}, 200), ({"progress_pct": 10.2}, 200), ({"remaining_sec": 595}, 200), ({"error": "x"}, 200),
+        ):
+            with self.subTest(change=change):
+                self.telemetry(**{**base, **change})
+                self.assertEqual(self.ask("GET", "/api/status", If_None_Match=headers["etag"])[0], code)
+        self.telemetry(**base)
+        with mock.patch.object(hub_mod.time, "time", lambda: 1_800_000_075.0):
+            self.assertEqual(self.ask("GET", "/api/status", If_None_Match=headers["etag"])[0], 200, "times in the page would get old")
+
+    def test_the_page_gets_a_short_queue_and_the_rest_has_its_own_address(self) -> None:
+        for number in range(12):
+            self.hub._emit_alert("test", f"alert {number}")
+        self.hub.ai_history.appendleft({"printer_id": "a", "score": 0.1})
+        self.hub.queue.append({
+            "id": "job-1", "printer_id": "a", "filename": "x.gcode", "status": "failed", "sha256": "f" * 64, "archived_path": "/secret/x.gcode",
+            "size_bytes": 5, "new_field": 1, "metadata": {"slicer": "S" * 200, "filament_type": "PLA", "filament_grams": 3.5, "bed_temp": None},
+            "driver_result": {"ok": False, "detail": "the printer is busy", "raw": "y" * 500},
+        })
+        brief = json.loads(self.ask("GET", "/api/status")[2])
+        self.assertEqual(brief["queue"], [{
+            "id": "job-1", "printer_id": "a", "filename": "x.gcode", "status": "failed", "size_bytes": 5, "new_field": 1,
+            "metadata": {"slicer": "S" * 60, "filament_type": "PLA", "filament_grams": 3.5}, "detail": "the printer is busy",
+        }])
+        self.assertEqual((len(brief["alerts"]), brief["alerts_total"], "ai_history" in brief), (10, 12, False))
+        self.assertEqual(brief["alerts"][0]["message"], "alert 11")
+        self.assertEqual(len(json.loads(self.ask("GET", "/api/alerts")[2])["alerts"]), 12)
+        self.assertEqual(json.loads(self.ask("GET", "/api/ai/history")[2])["ai_history"], [{"printer_id": "a", "score": 0.1}])
+        job = json.loads(self.ask("GET", "/api/queue")[2])["queue"][0]
+        self.assertEqual((job["sha256"], job["driver_result"]["raw"]), ("f" * 64, "y" * 500))
+        full = json.loads(self.ask("GET", "/api/status?full=1")[2])
+        self.assertEqual((full["queue"], len(full["alerts"]), len(full["ai_history"])), ([job], 12, 1))
+        for path in ("/api/status", "/api/status?full=1", "/api/queue"):
+            self.assertNotIn(b"/secret/", self.ask("GET", path)[2])
+
+    def test_the_page_is_packed_once(self) -> None:
+        hub_mod._pack_once.cache_clear()
+        with mock.patch.object(hub_mod.gzip, "compress", side_effect=gzip.compress) as pack:
+            answers = {self.ask("GET", "/", Accept_Encoding="gzip")[2] for _ in range(3)}
+        self.assertEqual(pack.call_count, 1)
+        self.assertEqual(gzip.decompress(answers.pop()).decode("utf-8"), hub_mod._WEB_UI_HTML)
 
 
 if __name__ == "__main__":

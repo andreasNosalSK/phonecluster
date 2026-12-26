@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import collections
 import ftplib
+import functools
 import gzip
 import hashlib
 import hmac
@@ -434,6 +435,7 @@ def is_url_safe(
     return is_host_safe(parsed.hostname, eff_port, allow_public=allow_public, allow_loopback=allow_loopback)
 
 
+@functools.lru_cache(maxsize=1024)
 def _is_sensitive_key(key: str) -> bool:
     lk = key.strip().lower().replace("-", "_")
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
@@ -5656,9 +5658,11 @@ class PrintFarmHub:
     # Hub Status View (All Secrets Strictly Redacted)
     # ------------------------------------------------------------------
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, brief: bool = False) -> dict[str, Any]:
+        """Everything about the hub. `brief` is for the page, which asks again and again: a job without what only its
+        own answer needs (`/api/queue` has it), the newest alerts (`/api/alerts` has all) and no `/api/ai/history`."""
         with self._lock:
-            return {
+            full = {
                 "service": "printfarm-hub",
                 "preset_count": len(PRINTER_PRESETS),
                 "drivers": sorted(DRIVER_CLASSES.keys()),
@@ -5668,7 +5672,7 @@ class PrintFarmHub:
                 "pause_triggered_count": self.pause_triggered_count,
                 "fleet": dict(self._last_fleet_summary),
                 "printers": [self._redact_printer_view(self.printers[k]) for k in sorted(self.printers.keys())],
-                "queue": [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue],
+                "queue": [_brief_job(x) for x in self.queue] if brief else self.list_queue(),
                 "ai_workers": [redact_secrets(self.ai_workers[k]) for k in sorted(self.ai_workers.keys())],
                 "integrations": {
                     "air_quality_hub": redact_url(self.air_quality_hub_url) if self.air_quality_hub_url else "",
@@ -5687,9 +5691,65 @@ class PrintFarmHub:
                 "last_hub_push_result": self._last_hub_push_result,
                 "last_batch_alert": self._last_batch_alert,
                 "last_ai_briefing": self._last_ai_briefing,
-                "alerts": list(self.alerts)[:30],
-                "ai_history": list(self.ai_history)[:30],
+                "alerts": list(self.alerts)[: BRIEF_ALERTS if brief else 30],
+                "alerts_total": len(self.alerts),
             }
+            if not brief:
+                full["ai_history"] = list(self.ai_history)[:30]
+            return full
+
+
+BRIEF_ALERTS = 10
+_JOB_DETAILS = frozenset({"archived_path", "driver_result", "sha256"})
+_NOISE_KEYS = frozenset({"updated_at", "last_check_ts", "latency_ms", "last_latency_ms", "last_seen", "requests", "filament_used_mm"})
+
+
+def _brief_job(job: dict[str, Any]) -> dict[str, Any]:
+    """A job of the queue as the page lists it. Why it failed is `detail`."""
+    out = dict(job)
+    for key in _JOB_DETAILS:
+        out.pop(key, None)
+    meta = job.get("metadata")
+    if isinstance(meta, dict):
+        out["metadata"] = {k: v[:60] if isinstance(v, str) else v for k, v in meta.items() if v not in (None, "") and not isinstance(v, (dict, list))}
+    result = job.get("driver_result")
+    if isinstance(result, dict) and not result.get("ok") and result.get("detail"):
+        out["detail"] = str(result["detail"])[:160]
+    return out
+
+
+def _without_noise(obj: Any) -> Any:
+    """The status as far as a person sees a difference: no "last asked at", whole degrees and minutes.
+
+    Two answers that are the same here count as the same (their ETag), so the browser keeps the one it has.
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for key, val in obj.items():
+            if key in _NOISE_KEYS:
+                continue
+            if type(val) is float and key.endswith("temp"):
+                val = round(val)
+            elif type(val) in (int, float) and key.endswith("_sec"):
+                val = val // 60
+            elif type(val) in (dict, list):
+                val = _without_noise(val)
+            out[key] = val
+        return out
+    if isinstance(obj, list):
+        return [_without_noise(x) for x in obj]
+    return obj
+
+
+def _status_answer(status: dict[str, Any]) -> tuple[bytes, bytes]:
+    """The status as JSON, and what its ETag is made from. The long queue is turned into JSON only once for both.
+
+    Once a minute the ETag changes anyway, so that no time shown in the page gets older than that.
+    """
+    noisy = {key: status[key] for key in ("printers", "ai_workers")}
+    rest = json.dumps({k: v for k, v in status.items() if k not in noisy}).encode("utf-8")
+    tag = b"%d %s %s" % (time.time() // 60, json.dumps(_without_noise(noisy)).encode("utf-8"), rest)
+    return b"%s, %s" % (json.dumps(noisy)[:-1].encode("utf-8"), rest[1:]), tag
 
 
 # ---------------------------------------------------------------------------
@@ -7100,6 +7160,12 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+@functools.lru_cache(maxsize=4)
+def _pack_once(raw: bytes) -> bytes:
+    """For the page and the presets, which stay the same until the hub is updated."""
+    return gzip.compress(raw, 6)
+
+
 def _truthy_flag(val: Any) -> bool:
     return str(val or "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -7127,10 +7193,10 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
-            """What browsers ask for again and again: compressed, or only "not modified"."""
+        def _send_page(self, ctype: str, raw: bytes, *, extra_headers: dict[str, str] | None = None, same_as: bytes = b"") -> None:
+            """What browsers ask for again and again: compressed, or only "not modified" (while `same_as` is the same)."""
             headers = {
-                "ETag": f'W/"{hashlib.sha256(raw).hexdigest()[:24]}"',
+                "ETag": f'W/"{hashlib.sha256(same_as or raw).hexdigest()[:24]}"',
                 "Cache-Control": "no-cache",
                 "Vary": "Accept-Encoding",
                 **(extra_headers or {}),
@@ -7142,7 +7208,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self.end_headers()
                 return
             if re.search(r"\bgzip\b(?!\s*;\s*q=0(?:\.0*)?\s*(?:,|$))", str(self.headers.get("Accept-Encoding") or "")):
-                raw = gzip.compress(raw, 1)
+                raw = gzip.compress(raw, 1) if same_as else _pack_once(raw)
                 headers["Content-Encoding"] = "gzip"
             self._send(HTTPStatus.OK, ctype, raw, extra_headers=headers)
 
@@ -7262,7 +7328,18 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.OK, {"ok": True, "service": "printfarm-hub", "printers": n})
                 return
             if path == "/api/status":
-                self._send_page("application/json", json.dumps(hub.status()).encode("utf-8"))
+                if _truthy_flag(qs.get("full")):
+                    self._send_json(HTTPStatus.OK, hub.status())
+                    return
+                raw, seen = _status_answer(hub.status(brief=True))
+                self._send_page("application/json", raw, same_as=seen)
+                return
+            if path in {"/api/alerts", "/api/ai/history"}:
+                name = "alerts" if path == "/api/alerts" else "ai_history"
+                with hub._lock:
+                    listed = list(getattr(hub, name))
+                raw = json.dumps({name: listed}).encode("utf-8")
+                self._send_page("application/json", raw, same_as=raw)
                 return
             if path == "/api/presets":
                 brand_f = qs.get("brand", "").strip().lower()
