@@ -644,6 +644,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_only_one_dialog_is_open_after_a_search_and_lock_closes_every_kind(self):
         self.open_apps_with_upgrades()
+        expect(self.page.locator(".upg-mark")).to_have_count(1)  # the list of updates has arrived
         self.get_json["/api/backup/snapshots"] = {"app": "db", "snapshots": []}
         openers = {"#upgrade-modal": "openUpgradeDialog('db')", "#split-modal": "openSplitDialog('compose')", "#backup-modal": "openBackupDialog('backups', 'db')"}
         for shown, opener in openers.items():
