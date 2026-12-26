@@ -389,5 +389,232 @@ class TestFilament(HubCase):
         self.assertEqual(self.hub.get_printer("a")["stats"]["prints"], 1)
 
 
+class TestQueue(HubCase):
+    def names(self) -> list[str]:
+        return [item["filename"] for item in self.hub.list_queue()]
+
+    def test_a_job_can_be_moved(self) -> None:
+        jobs = [self.queue(f"{n}.gcode") for n in range(4)]
+        self.hub.move_job(jobs[3], 0)
+        self.assertEqual(self.names(), ["3.gcode", "0.gcode", "1.gcode", "2.gcode"])
+        self.hub.move_job(jobs[3], 99)
+        self.hub.move_job(jobs[0], 1)
+        self.assertEqual(self.names(), ["1.gcode", "0.gcode", "2.gcode", "3.gcode"])
+        self.hub = self.new_hub()
+        self.assertEqual(self.names(), ["1.gcode", "0.gcode", "2.gcode", "3.gcode"])
+        for wrong in (None, "1", True, 1.5):
+            with self.assertRaises(ValueError):
+                self.hub.move_job(jobs[0], wrong)
+        with self.assertRaises(KeyError):
+            self.hub.move_job("job-none", 0)
+
+    def test_a_job_can_be_printed_again(self) -> None:
+        job = self.queue()
+        self.hub.start_queued_job(job)
+        copy = self.hub.repeat_job(job)["job"]
+        self.assertEqual((copy["status"], copy["filename"], copy["printer_id"]), ("queued", "cube.gcode", "a"))
+        self.assertNotEqual(copy["id"], job)
+        self.assertEqual(self.status_of(job), "printing")
+        (self.data_dir / "uploads" / "a" / "cube.gcode").unlink()
+        with self.assertRaisesRegex(ValueError, "no longer on the hub"):
+            self.hub.repeat_job(job)
+
+    def test_nothing_is_started_on_a_printer_that_prints(self) -> None:
+        first, second = self.queue("one.gcode"), self.queue("two.gcode")
+        self.printer.telemetry = {"state": "printing", "filename": "at_the_printer.gcode"}  # and no poll has seen it yet
+        with self.assertRaisesRegex(ValueError, "at_the_printer"):
+            self.hub.start_queued_job(first)
+        sent = self.hub.handle_upload("a", "three.gcode", PLA_100G, start_print=True)
+        self.assertEqual((sent["ok"], sent["print_started"]), (True, False))
+        self.assertIn("not started", sent["driver_result"]["detail"])
+        self.assertEqual(self.printer.uploads, [("three.gcode", PLA_100G, False)])
+        self.says("complete", 100, "at_the_printer.gcode")
+        self.hub.start_queued_job(second)
+        with self.assertRaisesRegex(ValueError, "still works on two.gcode"):  # it is only warming up
+            self.hub.start_queued_job(first)
+
+    def test_a_job_for_any_printer(self) -> None:
+        self.hub.upsert_printer({"id": "b", "driver": "octoprint", "host": "127.0.0.1", "port": 9, "material": "PETG", "model": "MK3S"})
+        self.hub.poll_printer("a")
+        self.hub.poll_printer("b")
+        job = self.queue("ring.gcode", PETG_50G, "any")
+        self.assertEqual(self.hub.list_queue()[0]["needs"], {"material": "PETG", "model": ""})
+        with self.assertRaisesRegex(ValueError, "does not have what this job needs"):
+            self.hub.start_queued_job(job, "a")
+        self.assertEqual(self.hub.start_queued_job(job)["printer_id"], "b")  # the only one that fits
+        self.assertEqual([name for name, _, _ in self.other.uploads], ["ring.gcode"])
+        self.assertEqual(self.hub.repeat_job(job)["job"]["printer_id"], "any")
+
+    def test_a_job_for_any_printer_asks_which_one(self) -> None:
+        self.hub.upsert_printer({"id": "b", "driver": "octoprint", "host": "127.0.0.1", "port": 9, "model": "MK3S"})
+        self.hub.poll_printer("a")
+        self.hub.poll_printer("b")
+        job = self.queue("ring.gcode", PLA_100G, "any")
+        with self.assertRaisesRegex(ValueError, "Choose a printer for this job: a, b"):
+            self.hub.start_queued_job(job)
+        model = self.queue("ring.gcode", PLA_100G, "any", needs={"material": "PLA+", "model": "mk3s"})
+        self.assertEqual(self.hub.start_queued_job(model)["printer_id"], "b")
+        with self.assertRaisesRegex(ValueError, "Choose a printer"):
+            self.hub.handle_upload("any", "ring.gcode", PLA_100G, start_print=True)
+        with self.assertRaisesRegex(ValueError, "cannot be 'any'"):
+            self.hub.upsert_printer({"id": "any", "host": "127.0.0.1"})
+
+    def test_a_job_whose_start_was_lost_is_known_again(self) -> None:
+        """The hub stops right after the printer got the file: the job must not be started a second time."""
+        job = self.queue()
+        with mock.patch.object(self.printer, "upload", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.hub.start_queued_job(job)
+        self.hub = self.new_hub()
+        self.assertEqual(self.status_of(job), "queued")
+        self.says("printing", 5)
+        self.assertEqual(self.status_of(job), "printing")
+
+    def test_a_queue_of_the_last_version(self) -> None:
+        job = self.queue()
+        path = self.data_dir / "queue.json"
+        old = json.loads(path.read_text())
+        old[0]["status"] = "printing"  # and it stayed that way forever
+        path.write_text(json.dumps(old))
+        self.hub = self.new_hub()
+        self.assertEqual(self.status_of(job), "unknown")
+
+
+class TestNextJob(HubCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "auto_next": True})
+        self.jobs = [self.queue(f"{n}.gcode") for n in range(3)]
+
+    def started(self) -> list[str]:
+        return [name for name, _, start in self.printer.uploads if start]
+
+    def bed_clear(self) -> bool:
+        return bool(self.hub.get_printer("a")["bed_clear"])
+
+    def print_first(self) -> None:
+        self.hub.start_queued_job(self.jobs[0])
+        self.says("printing", 50, "0.gcode")
+        self.says("complete", 100, "0.gcode")
+
+    def test_the_next_job_waits_for_a_person(self) -> None:
+        self.print_first()
+        for _ in range(3):
+            self.says("complete", 100, "0.gcode")
+        self.assertEqual((self.started(), self.bed_clear()), (["0.gcode"], False))
+        answer = self.hub.confirm_bed_clear("a")
+        self.assertEqual((answer["started"], answer["job_id"]), (True, self.jobs[1]))
+        self.assertEqual((self.started(), self.bed_clear()), (["0.gcode", "1.gcode"], True))
+
+    def test_one_confirmation_starts_one_job(self) -> None:
+        self.print_first()
+        self.assertTrue(self.hub.confirm_bed_clear("a")["started"])
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])  # the second click
+        self.says("printing", 50, "1.gcode")
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.assertEqual(self.started(), ["0.gcode", "1.gcode"])
+
+    def test_two_pages_confirm_at_the_same_moment(self) -> None:
+        self.print_first()
+        both = threading.Barrier(2)
+        answers: list[dict[str, Any]] = []
+
+        def confirm() -> None:
+            both.wait(10)
+            answers.append(self.hub.confirm_bed_clear("a"))
+
+        pages = [threading.Thread(target=confirm) for _ in range(2)]
+        for page in pages:
+            page.start()
+        for page in pages:
+            page.join(10)
+        self.assertEqual(sorted(answer["started"] for answer in answers), [False, True])
+        self.assertEqual(self.started(), ["0.gcode", "1.gcode"])
+
+    def test_a_page_from_before_the_last_print(self) -> None:
+        self.print_first()
+        old = self.hub.get_printer("a")["last_print_id"]
+        self.hub.confirm_bed_clear("a", old)
+        self.says("printing", 50, "1.gcode")
+        self.says("complete", 100, "1.gcode")
+        with self.assertRaisesRegex(ValueError, "look at the bed again"):
+            self.hub.confirm_bed_clear("a", old)
+        self.assertEqual((self.started(), self.bed_clear()), (["0.gcode", "1.gcode"], False))
+
+    def test_the_print_ends_while_the_page_asks(self) -> None:
+        """The click was for the empty bed before this print, not for the part that lies there now."""
+        self.print_first()
+        self.says("printing", 50, "by_hand.gcode")
+        with self.hub._lock:
+            self.hub._printer_state_locked("a")["bed_clear"] = False
+        self.printer.telemetry = {"state": "complete", "progress_pct": 100, "filename": "by_hand.gcode"}
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.assertEqual((self.started(), self.bed_clear()), (["0.gcode"], False))
+
+    def test_nothing_starts_on_a_printer_that_is_not_free(self) -> None:
+        self.print_first()
+        for telemetry in (None, {"state": "failed"}, {"state": "paused", "filename": "x.gcode"}, {"state": "printing", "filename": "x.gcode"}):
+            with self.subTest(telemetry=telemetry):
+                self.printer.telemetry = telemetry
+                answer = self.hub.confirm_bed_clear("a")
+                self.assertFalse(answer["started"])
+                self.assertTrue(answer["reason"])
+        self.assertEqual(self.started(), ["0.gcode"])
+
+    def test_after_a_failed_start_nothing_else_starts(self) -> None:
+        self.print_first()
+        self.printer.starts = False
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.printer.starts = True
+        for _ in range(3):
+            self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+            self.says("idle")
+        self.assertEqual([self.status_of(job) for job in self.jobs], ["finished", "failed", "queued"])
+        self.assertEqual(self.started(), ["0.gcode", "1.gcode"])
+        self.assertIn("print_failed", self.kinds())
+
+    def test_a_driver_that_breaks_during_the_start(self) -> None:
+        self.print_first()
+        with mock.patch.object(self.printer, "upload", side_effect=OSError("connection reset")):
+            answer = self.hub.confirm_bed_clear("a")
+        self.assertFalse(answer["started"])
+        self.assertEqual(self.status_of(self.jobs[1]), "failed")
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+
+    def test_without_auto_next_nothing_starts(self) -> None:
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "auto_next": False})
+        self.print_first()
+        self.assertTrue(self.bed_clear())
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "auto_next": True})
+        self.assertFalse(self.bed_clear())  # nobody has looked at it yet
+        self.assertEqual(self.started(), ["0.gcode"])
+
+    def test_the_unconfirmed_bed_survives_a_restart(self) -> None:
+        self.print_first()
+        self.hub = self.new_hub()
+        self.assertFalse(self.bed_clear())
+
+    def test_the_first_job_that_fits(self) -> None:
+        self.print_first()
+        for job in self.jobs[1:]:
+            self.hub.delete_queued_job(job)
+        self.queue("petg.gcode", PETG_50G, "any")
+        self.queue("foreign.gcode", b"; printer_model = Bambu Lab X1 Carbon\n" + PLA_100G, "any")
+        self.queue("fits.gcode", PLA_100G, "any")
+        self.assertTrue(self.hub.confirm_bed_clear("a")["started"])
+        self.assertEqual(self.started(), ["0.gcode", "fits.gcode"])
+
+    def test_no_job_fits(self) -> None:
+        self.print_first()
+        for job in self.jobs[1:]:
+            self.hub.delete_queued_job(job)
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.assertTrue(self.bed_clear())
+        self.queue("later.gcode")
+        self.says("complete", 100, "0.gcode")
+        self.assertEqual(self.started(), ["0.gcode"])
+
+
 if __name__ == "__main__":
     unittest.main()

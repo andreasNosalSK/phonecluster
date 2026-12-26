@@ -51,6 +51,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from glob import escape as glob_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3968,6 +3969,27 @@ def _first_num(telem: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+def _material_key(raw: Any) -> str:
+    """PLA+ is PLA, but HIPS and PVA are not the same only because the hub has no name for them."""
+    base = normalize_material(str(raw or ""))
+    return base if base != "OTHER" else str(raw or "").strip().upper()[:24]
+
+
+def _model_key(raw: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", re.sub(r"\s*\d+(\.\d+)?\s*(mm)?\s*nozzle.*$", "", str(raw or "").lower()))
+
+
+def _printer_model_keys(printer: dict[str, Any]) -> set[str]:
+    """The names a slicer may use for this printer. One preset stands for several: "Prusa MK4 / MK4S"."""
+    brand, model = _model_key(printer.get("brand")), str(printer.get("model") or "")
+    keys = {_model_key(x) for x in (model, *re.sub(r"\(.*?\)", "", model).split("/"))}
+    keys |= {key[len(brand) :] if key.startswith(brand) else brand + key for key in keys}
+    return (keys | {_model_key(printer.get("preset_id"))}) - {"", brand}
+
+
+_KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() for key in _printer_model_keys({**x, "preset_id": x["id"]}))
+
+
 def _in_words(seconds: float) -> str:
     minutes = int(seconds // 60)
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
@@ -4075,6 +4097,7 @@ class PrintFarmHub:
         self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
         self._ai_turn = threading.Lock()
         self._starting_jobs: set[str] = set()
+        self._starting_printers: set[str] = set()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
 
@@ -4712,6 +4735,8 @@ class PrintFarmHub:
         pid = str(explicit_id or raw.get("id") or raw.get("printer_id") or "").strip().lower()
         if not _PRINTER_ID_RE.fullmatch(pid):
             raise ValueError("Printer 'id' must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+        if pid == "any" and pid not in self.printers:
+            raise ValueError("Printer 'id' cannot be 'any': the queue uses this word for jobs that any printer may take")
 
         with self._lock:
             existing = dict(self.printers.get(pid) or {})
@@ -5324,9 +5349,18 @@ class PrintFarmHub:
         start_print: bool = False,
         enqueue: bool = False,
         source: str = "api",
+        needs: Any = None,
     ) -> dict[str, Any]:
-        """Validate, parse metadata, archive file, and push via native driver or enqueue."""
-        printer = self._get_printer_internal(printer_id)
+        """Validate, parse metadata, archive file, and push via native driver or enqueue.
+
+        The printer "any" is for the queue: `needs` then says which printers may take the job.
+        """
+        if str(printer_id or "").strip().lower() == "any" and "any" not in self.printers:
+            if not enqueue:
+                raise ValueError("Choose a printer, or add the file to the queue for any printer")
+            printer: dict[str, Any] = {"id": "any"}
+        else:
+            printer = self._get_printer_internal(printer_id)
         safe_fn = validate_upload_filename(filename)
         if len(data) > MAX_UPLOAD_BYTES:
             raise ValueError(f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
@@ -5361,6 +5395,8 @@ class PrintFarmHub:
             "status": "queued" if enqueue else "uploaded",
             "created_at": int(time.time()),
         }
+        if printer["id"] == "any":
+            job_rec["needs"] = self._clean_needs(needs, meta)
 
         if enqueue:
             with self._lock:
@@ -5371,15 +5407,25 @@ class PrintFarmHub:
             return {
                 "ok": True,
                 "queued": True,
-                "job": {k: v for k, v in job_rec.items() if k != "archived_path"},
+                "job": self._job_view(job_rec),
                 "printer_id": printer["id"],
                 "filename": safe_fn,
                 "metadata": meta,
             }
 
         driver = self.drivers[printer["driver"]]
-        driver_res = driver.upload(printer, safe_fn, data, start_print=start_print)
-        driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
+        busy = self._claim_printer(printer["id"]) if start_print else ""
+        claimed = start_print and not busy
+        try:
+            driver_res = driver.upload(printer, safe_fn, data, start_print=claimed)
+            driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
+            if claimed and driver_res.get("ok") and driver_res.get("print_started"):
+                self._print_was_started(printer, job_rec, queued=False)
+        finally:
+            if claimed:
+                self._release_printer(printer["id"])
+        if busy and driver_res.get("ok"):
+            driver_res["detail"] = f"The file was sent, but not started: {busy}"
         job_rec["status"] = "printing" if driver_res.get("print_started") else ("uploaded" if driver_res.get("ok") else "upload_failed")
         job_rec["driver_result"] = driver_res
 
@@ -5388,8 +5434,6 @@ class PrintFarmHub:
                 if printer["id"] in self.printers:
                     self.printers[printer["id"]]["material"] = normalize_material(str(meta["filament_type"]))
                     self._save_printers_locked()
-        if driver_res.get("ok") and driver_res.get("print_started"):
-            self._print_was_started(printer, job_rec, queued=False)
 
         return {
             "ok": bool(driver_res.get("ok")),
@@ -5401,12 +5445,16 @@ class PrintFarmHub:
             "print_started": bool(driver_res.get("print_started")),
             "metadata": meta,
             "driver_result": driver_res,
-            "job": {k: v for k, v in job_rec.items() if k != "archived_path"},
+            "job": self._job_view(job_rec),
         }
 
     def list_queue(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue]
+            return [self._job_view(item) for item in self.queue]
+
+    @staticmethod
+    def _job_view(item: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in item.items() if k not in {"archived_path", "tried_on", "tried_at"}}
 
     def _make_room_for_upload(self, size: int) -> None:
         """Delete the oldest uploads that no job in the queue needs, while the phone is nearly full."""
@@ -5415,7 +5463,8 @@ class PrintFarmHub:
         if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
             return
         with self._lock:
-            needed = {str(item.get("archived_path") or "") for item in self.queue}
+            over = _DONE_JOBS - {"uploaded"}
+            needed = {str(item.get("archived_path") or "") for item in self.queue if item.get("status") not in over}
         old: list[tuple[float, Path]] = []
         for path in root.glob("*/*"):
             try:
@@ -5436,7 +5485,9 @@ class PrintFarmHub:
     def _room_in_queue_locked(self) -> bool:
         """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""
         while len(self.queue) >= MAX_QUEUE_ITEMS:
-            done = next((item for item in self.queue if item.get("status") in {"printing", "uploaded"}), None)
+            done = next((item for item in self.queue if item.get("status") in _DONE_JOBS), None) or next(
+                (item for item in self.queue if item.get("status") == "printing"), None
+            )
             if done is None:
                 return False
             self.queue.remove(done)
@@ -5446,21 +5497,26 @@ class PrintFarmHub:
         if not isinstance(raw, dict):
             raise ValueError("Queue payload must be a JSON object")
         pid = str(raw.get("printer_id") or "").strip().lower()
-        self._get_printer_internal(pid)
+        anywhere = pid == "any" and "any" not in self.printers
+        if not anywhere:
+            self._get_printer_internal(pid)
         safe_fn = validate_upload_filename(str(raw.get("filename") or ""))
         data_b64 = raw.get("data_b64")
         if data_b64:
             raw_bytes = base64.b64decode(str(data_b64), validate=True)
-            return self.handle_upload(pid, safe_fn, raw_bytes, start_print=False, enqueue=True, source="queue-api")
+            return self.handle_upload(
+                pid, safe_fn, raw_bytes, start_print=False, enqueue=True, source="queue-api", needs=raw.get("needs")
+            )
 
         archived_path = ""
         size_bytes = 0
         sha256 = ""
         meta: dict[str, Any] = {}
         if self.data_dir is not None:
-            candidate = (self.data_dir / "uploads" / pid / safe_fn).resolve()
-            expected_dir = (self.data_dir / "uploads" / pid).resolve()
-            if candidate.parent == expected_dir and candidate.is_file():
+            uploads = (self.data_dir / "uploads").resolve()
+            found = [p for p in (uploads.glob(f"*/{glob_escape(safe_fn)}") if anywhere else [uploads / pid / safe_fn]) if p.is_file()]
+            if found:
+                candidate = max(found, key=lambda p: p.stat().st_mtime)
                 b = candidate.read_bytes()
                 archived_path = str(candidate)
                 size_bytes = len(b)
@@ -5480,12 +5536,68 @@ class PrintFarmHub:
             "status": "queued",
             "created_at": int(time.time()),
         }
+        if anywhere:
+            job_rec["needs"] = self._clean_needs(raw.get("needs"), meta)
         with self._lock:
             if not self._room_in_queue_locked():
                 raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
             self.queue.append(job_rec)
             self._save_queue_locked()
-        return {"ok": True, "job": {k: v for k, v in job_rec.items() if k != "archived_path"}}
+        return {"ok": True, "job": self._job_view(job_rec)}
+
+    @staticmethod
+    def _clean_needs(raw: Any, meta: dict[str, Any]) -> dict[str, str]:
+        """What a printer must have to take a job for "any" printer. If nobody says it, the material of the file counts."""
+        if raw is None:
+            raw = {"material": meta.get("filament_type") or ""}
+        if not isinstance(raw, dict):
+            raise ValueError("needs must be an object with 'material' and 'model'")
+        return {"material": _material_key(raw.get("material")), "model": str(raw.get("model") or "").strip()[:80]}
+
+    @staticmethod
+    def _printer_fits(printer: dict[str, Any], job: dict[str, Any], *, chosen_by_hub: bool) -> bool:
+        needs = job.get("needs") if isinstance(job.get("needs"), dict) else {}
+        models = _printer_model_keys(printer)
+        if needs.get("material") and _material_key(needs["material"]) != _material_key(printer.get("material")):
+            return False
+        if needs.get("model"):
+            return _model_key(needs["model"]) in models
+        # A file for a larger printer could run the head into the frame: the hub itself never chooses another known model.
+        meta = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+        made_for = _model_key(meta.get("printer_model"))
+        return not chosen_by_hub or made_for in models or made_for not in _KNOWN_MODELS
+
+    def move_job(self, job_id: str, to: Any) -> dict[str, Any]:
+        if isinstance(to, bool) or not isinstance(to, int):
+            raise ValueError("Provide the new place in the queue as the whole number 'to'")
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            self.queue.remove(job)
+            self.queue.insert(max(0, min(to, len(self.queue))), job)
+            self._save_queue_locked()
+            return {"ok": True, "queue": self.list_queue()}
+
+    def repeat_job(self, job_id: str) -> dict[str, Any]:
+        """Put a copy of a job at the end of the queue."""
+        with self._lock:
+            old = self._find_job_locked(job_id)
+            if not old.get("archived_path") or not Path(str(old["archived_path"])).is_file():
+                raise ValueError("The file of this job is no longer on the hub: send it again")
+            job = {k: v for k, v in old.items() if k not in {"started_at", "ended_at", "driver_result", "tried_on", "tried_at"}}
+            job.update({"id": f"job-{secrets.token_hex(6)}", "status": "queued", "start_print": False, "created_at": int(time.time())})
+            if "needs" in job:
+                job["printer_id"] = "any"
+            if not self._room_in_queue_locked():
+                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
+            self.queue.append(job)
+            self._save_queue_locked()
+            return {"ok": True, "job": self._job_view(job)}
+
+    def _find_job_locked(self, job_id: str) -> dict[str, Any]:
+        job = next((item for item in self.queue if item.get("id") == str(job_id or "").strip()), None)
+        if job is None:
+            raise KeyError(f"Queue job '{job_id}' not found")
+        return job
 
     def _book_at_spoolman(self) -> None:
         """Tell Spoolman what was used. What it does not take now waits, also over a restart of the hub.
@@ -5567,26 +5679,95 @@ class PrintFarmHub:
             spools = []
         return True, {"configured": True, "spools": spools}
 
-    def start_queued_job(self, job_id: str) -> dict[str, Any]:
+    def _claim_printer(self, printer_id: str, *, must_be_free: bool = False) -> str:
+        """Reserve a printer for the start of one print, after a look at what it does right now.
+
+        Returns why it cannot start, or "" if it is reserved; then `_release_printer` must follow. A person may try a
+        printer that does not answer or shows an error; the hub itself (`must_be_free`) may not.
+        """
+        pid = str(printer_id)
+        with self._lock:
+            if pid in self._starting_printers:
+                return "another print is just being started on this printer"
+            self._starting_printers.add(pid)
+        why = "the printer could not be checked"
+        try:
+            res = self.poll_printer(pid, settle=True)
+            with self._lock:
+                job = self.prints.get(pid)
+                telem = (self.printers.get(pid) or {}).get("telemetry") or {}
+                state = str(telem.get("state") or "offline").lower()
+                if job is not None:
+                    why = f"the printer still works on {job['filename'] or 'another print'}"
+                    why += " (it does not answer now)" if state == "offline" else ""
+                elif state in _ACTIVE_STATES:
+                    why = "the printer is printing"
+                elif must_be_free and (not res["ok"] or state == "offline" or not telem.get("online")):
+                    why = "the printer does not answer"
+                elif must_be_free and state not in {"idle", "complete"}:
+                    why = f"the printer says '{state}'"
+                else:
+                    why = ""
+        finally:
+            if why:
+                self._release_printer(pid)
+        return why
+
+    def _release_printer(self, printer_id: str) -> None:
+        with self._lock:
+            self._starting_printers.discard(str(printer_id))
+
+    def start_queued_job(self, job_id: str, printer_id: str = "") -> dict[str, Any]:
+        """A person starts a job of the queue; one for "any" printer needs a printer, unless only one is possible."""
         jid = str(job_id or "").strip()
         with self._lock:
             if jid in self._starting_jobs:  # a double click, or two open pages
                 raise ValueError(f"Queue job '{jid}' is already being started")
+            job = self._find_job_locked(jid)
+            if job.get("status") == "printing":
+                raise ValueError(f"Queue job '{jid}' is already printing")
+            pid = self._printer_for_job_locked(job, str(printer_id or "").strip().lower())
             self._starting_jobs.add(jid)
         try:
-            return self._start_queued_job(jid)
+            busy = self._claim_printer(pid)
+            if busy:
+                raise ValueError(f"Not started: {busy}")
+            try:
+                return self._start_queued_job(jid, pid)
+            finally:
+                self._release_printer(pid)
         finally:
             with self._lock:
                 self._starting_jobs.discard(jid)
 
-    def _start_queued_job(self, jid: str) -> dict[str, Any]:
-        with self._lock:
-            target = next((item for item in self.queue if item.get("id") == jid), None)
-            if target is None:
-                raise KeyError(f"Queue job '{jid}' not found")
-            job_copy = dict(target)
+    def _printer_for_job_locked(self, job: dict[str, Any], wanted: str) -> str:
+        pid = str(job.get("printer_id") or "")
+        if pid != "any" or "any" in self.printers:
+            if wanted and wanted != pid:
+                raise ValueError(f"This job is for the printer '{pid}'")
+            return str(self._get_printer_internal(pid)["id"])
+        if wanted:
+            if not self._printer_fits(self._get_printer_internal(wanted), job, chosen_by_hub=False):
+                needs = job["needs"]
+                raise ValueError(f"The printer '{wanted}' does not have what this job needs: {needs['material']} {needs['model']}".rstrip())
+            return wanted
+        free = [
+            key
+            for key, printer in sorted(self.printers.items())
+            if key not in self.prints
+            and str((printer.get("telemetry") or {}).get("state")) in {"idle", "complete"}
+            and self._printer_state_locked(key)["bed_clear"]
+            and self._printer_fits(printer, job, chosen_by_hub=True)
+        ]
+        if len(free) != 1:
+            raise ValueError(f"Choose a printer for this job: {', '.join(free)}" if free else "No free printer fits this job")
+        return free[0]
 
-        pid = str(job_copy["printer_id"])
+    def _start_queued_job(self, jid: str, pid: str) -> dict[str, Any]:
+        """Send a job to a printer that is reserved for it, and start it."""
+        with self._lock:
+            target = self._find_job_locked(jid)
+            job_copy = dict(target)
         fn = str(job_copy["filename"])
         arch = str(job_copy.get("archived_path") or "")
         if not arch or not Path(arch).is_file():
@@ -5594,6 +5775,10 @@ class PrintFarmHub:
         data = Path(arch).read_bytes()
         printer = self._get_printer_internal(pid)
         driver = self.drivers[printer["driver"]]
+        with self._lock:
+            # Kept on the disk first: if the hub stops now, it knows this print again and does not start it twice.
+            target.update({"tried_on": pid, "tried_at": int(time.time()), "status": "queued"})
+            self._save_queue_locked()
         dres = driver.upload(printer, fn, data, start_print=True)
         dres["detail"] = scrub_text(str(dres.get("detail") or ""), _printer_secrets(printer))
 
@@ -5610,18 +5795,16 @@ class PrintFarmHub:
                 if pid in self.printers:
                     self.printers[pid]["material"] = normalize_material(str(meta["filament_type"]))
                     self._save_printers_locked()
-        if new_status == "printing":
-            self._print_was_started(printer, job_copy, queued=True)
-
         with self._lock:
-            for item in self.queue:
-                if item.get("id") == jid:
-                    # The print may even have ended by now, if a poll was quicker than this line.
-                    if new_status != "printing" or item.get("status") not in {"finished", "cancelled"}:
-                        item["status"] = new_status
-                    item["started_at"] = int(time.time())
-                    item["driver_result"] = dres
-                    break
+            if dres.get("ok"):
+                target["printer_id"] = pid
+            target["started_at"] = int(time.time())
+            target["driver_result"] = dres
+            # A poll may have been quicker and seen the print already, or even its end.
+            if new_status == "printing" and target["status"] in {"queued", "printing"}:
+                self._print_was_started(printer, target, queued=True)
+            elif target["status"] == "queued":
+                target["status"] = new_status
             self._save_queue_locked()
         return {
             "ok": bool(dres.get("ok")),
@@ -5632,6 +5815,97 @@ class PrintFarmHub:
             "filename": fn,
             "driver_result": dres,
         }
+
+    # ------------------------------------------------------------------
+    # The Next Job: Only After a Person Said That the Bed Is Clear
+    # ------------------------------------------------------------------
+
+    def confirm_bed_clear(self, printer_id: str, print_id: str = "") -> dict[str, Any]:
+        """A person has emptied the bed. With `auto_next` on, this starts the first job of the queue that fits.
+
+        This is the only place where a print begins without a person having chosen it. One confirmation is good for one
+        start: a second click, or a second open page, finds the bed already confirmed.
+        """
+        pid = str(self._get_printer_internal(printer_id)["id"])
+        with self._lock:
+            state = self._printer_state_locked(pid)
+            waiting, last = not state["bed_clear"], state["last_print_id"]
+            if print_id and print_id != last:
+                raise ValueError("Another print has ended since then: please look at the bed again")
+            automatic = bool(self.printers[pid].get("auto_next"))
+
+        def answer(reason: str, res: dict[str, Any] | None = None) -> dict[str, Any]:
+            with self._lock:
+                clear = bool(self._printer_state_locked(pid)["bed_clear"])
+            started = bool(res and res["print_started"])
+            return {"ok": True, "printer_id": pid, "bed_clear": clear, "started": started, "reason": reason, "job_id": res["job_id"] if res else ""}
+
+        if not waiting:
+            return answer("nothing was waiting for this")
+        if not automatic:
+            with self._lock:
+                state["bed_clear"] = True
+                self._save_tracking_locked()
+            return answer("this printer does not start the next job by itself")
+
+        busy = self._claim_printer(pid, must_be_free=True)
+        if busy:
+            return answer(busy)  # and the bed stays unconfirmed: a print may have been put on it meanwhile
+        jid = ""
+        try:
+            with self._lock:
+                if pid not in self.printers or state["last_print_id"] != last or state["bed_clear"]:
+                    return answer("something else was printed meanwhile: please look at the bed again")
+                printer = self.printers[pid]
+                job = next(
+                    (
+                        item
+                        for item in self.queue
+                        if item.get("status") == "queued"
+                        and item.get("archived_path")
+                        and item.get("id") not in self._starting_jobs
+                        and (item.get("printer_id") == pid or (item.get("printer_id") == "any" and self._printer_fits(printer, item, chosen_by_hub=True)))
+                    ),
+                    None,
+                )
+                state["bed_clear"] = True  # used up now, whatever happens to the start
+                self._save_tracking_locked()
+                if job is None:
+                    return answer("no job in the queue fits this printer")
+                jid = str(job["id"])
+                self._starting_jobs.add(jid)
+            try:
+                res = self._start_queued_job(jid, pid)
+                detail = str(res["driver_result"].get("detail") or "")
+            except Exception as exc:
+                res = {"print_started": False, "job_id": jid}
+                detail = scrub_text(str(exc), _printer_secrets(printer))[:200]
+                with self._lock:
+                    if job.get("status") == "queued":
+                        job["status"] = "failed"
+                        self._save_queue_locked()
+        finally:
+            self._release_printer(pid)
+            with self._lock:
+                self._starting_jobs.discard(jid)
+        if res["print_started"]:
+            return answer("", res)
+        self._emit_alert(
+            "print_failed",
+            f"The next job {job['filename']} did not start on {printer.get('name') or pid}: {detail[:120] or 'the printer refused it'}."
+            " No other job starts by itself now.",
+            {"printer_id": pid, "job_id": jid, "filename": job["filename"]},
+        )
+        return answer(f"the start failed: {detail[:120]}", res)
+
+    def mark_serviced(self, printer_id: str) -> dict[str, Any]:
+        pid = str(self._get_printer_internal(printer_id)["id"])
+        with self._lock:
+            state = self._printer_state_locked(pid)
+            state["serviced_at_hours"] = state["hours"]
+            state["service_alerted"] = False
+            self._save_tracking_locked()
+            return {"ok": True, "printer": self._redact_printer_view(self.printers[pid])}
 
     def delete_queued_job(self, job_id: str) -> bool:
         jid = str(job_id or "").strip()
@@ -6310,7 +6584,7 @@ class PrintFarmHub:
                 "pause_triggered_count": self.pause_triggered_count,
                 "fleet": dict(self._last_fleet_summary),
                 "printers": [self._redact_printer_view(self.printers[k]) for k in sorted(self.printers.keys())],
-                "queue": [{k: v for k, v in item.items() if k != "archived_path"} for item in self.queue],
+                "queue": self.list_queue(),
                 "ai_workers": [redact_secrets(self.ai_workers[k]) for k in sorted(self.ai_workers.keys())],
                 "integrations": {
                     "air_quality_hub": redact_url(self.air_quality_hub_url) if self.air_quality_hub_url else "",
@@ -7658,7 +7932,24 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
                 m_qs = re.fullmatch(r"/api/queue/([a-zA-Z0-9_-]{1,48})/start", path)
                 if m_qs:
-                    res = hub.start_queued_job(m_qs.group(1))
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    res = hub.start_queued_job(m_qs.group(1), str(obj.get("printer_id") or "") if isinstance(obj, dict) else "")
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                m_qe = re.fullmatch(r"/api/queue/([a-zA-Z0-9_-]{1,48})/(move|again)", path)
+                if m_qe:
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    to = obj.get("to") if isinstance(obj, dict) else None
+                    res = hub.move_job(m_qe.group(1), to) if m_qe.group(2) == "move" else hub.repeat_job(m_qe.group(1))
+                    self._send_json(HTTPStatus.OK if m_qe.group(2) == "move" else HTTPStatus.CREATED, res)
+                    return
+
+                m_pj = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})/(bed-clear|serviced)", path)
+                if m_pj:
+                    obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    print_id = str(obj.get("print_id") or "") if isinstance(obj, dict) else ""
+                    res = hub.confirm_bed_clear(m_pj.group(1), print_id) if m_pj.group(2) == "bed-clear" else hub.mark_serviced(m_pj.group(1))
                     self._send_json(HTTPStatus.OK, res)
                     return
 
