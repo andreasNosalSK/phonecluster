@@ -22,6 +22,11 @@ and the `pc` command. Nothing before it was published as a release.
 from then on, trust the release key once: see [release keys](docs/release-keys/README.md).
 
 ### Added
+- **A new print lab page** in PrintFarm Hub: every printer is drawn as a small machine on which the print grows, gold keys show what waits for you, and there are views for the queue, the history, all cameras and the settings. Made for phones from 320 px, dark and light.
+- **The print hub follows each print to its end** and knows if it finished, failed or was cancelled. It keeps the last 1,000 prints with time, filament and cost (CSV export), counts the hours to the next service, and books filament when a print ends instead of when it starts.
+- **A print queue for any printer:** jobs wait for a printer with the right material, and the next one starts after you have said that the bed is clear. Nothing starts without that.
+- **`printlab-complete-stack`:** print hub, cameras, Spoolman, AI check, air safety and MQTT in one template, already connected.
+- **The exhaust fan airs the room after a print:** one hour after ABS and similar materials, 15 minutes after others. The air hub has a new page that starts with "Safe to enter", "Do not enter" or "Not known" and the reason.
 - **Native Android Companion app (`android/`):** Kotlin + Jetpack Compose + Material 3 app (`com.phonecluster.companion`, `minSdk=26`, zero third-party HTTP/JSON runtime dependencies) connecting to any Master over LAN, Tailscale HTTPS, or Emulator (`10.0.2.2:8080`) with instant Lock scrubbing, Fleet/Apps/Ops/Settings tabs, 1,070-profile catalog browsing, storage quotas, and self-test triggering. See [Android Companion guide](docs/ANDROID_COMPANION.md).
 - **Per-app volume disk quotas (`pc storage-audit --volumes`, `GET /storage/volumes`, `GET /api/storage/volumes`):** symlink-safe bounded scanning across Tier 3/2/1 persistent app roots, parallel Master collection with graceful 404 skip on older workers, `over_quota` / `disk_low` items in **Needs attention**, and a Dashboard usage-bar card under **Apps**.
 - **Dashboard ops panel (`Settings → Cluster Self-Test, Benchmarks & Sensors`):** guarded background runners (`409` on concurrent run, auth + CSRF + `403` lockout) for `GET/POST /api/selftest`, `GET/POST /api/bench`, and sanitized `GET /api/sensors`, with Command Palette entries and full Lock scrubbing.
@@ -335,6 +340,10 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **A real-container check for every app:** the last 76 apps without one (62 container apps such as Home Assistant, Grafana, Mealie and Audiobookshelf, and 14 Debian-only toolchains) are now started and used like a person would: signing in, saving something, compiling, simulating or slicing. A unit test keeps new apps from being added without a check.
 
 ### Changed
+- **App sizes** are counted completely and far less often: a folder with 100,000 photos no longer hides the apps after it. Figures older than a minute show their age.
+- **The companion app** no longer refreshes while it is not on the screen, and routine status requests no longer fill the logs on the SD card.
+- **Print hub, lighter on the phone:** one lasting connection per printer instead of a new one for every question, and uploads go to the disk while they arrive (queueing a 60 MB file: 7 MB of memory instead of 240).
+- **Air hub, calmer:** the fan speeds up at once but slows down only after five quiet minutes. With a noisy sensor in a simulation, that cut its changes from 79 to about 1 per hour. One lasting MQTT connection replaces a new one for every reading, and the history needs a twentieth of the space.
 - **Container logs are limited to 30 MB per app,** so a chatty app no longer fills an SD card or a phone. Applies to each app at its next deploy.
 - **Less work for the phones:** a worker checks all its containers with one Docker command instead of one per app, which saves roughly a quarter of a CPU core with ten apps (measured on a PC). On battery it also checks its health and apps less often.
 - **Faster app list:** the dashboard downloads over a third less for the same number of profiles.
@@ -405,6 +414,9 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Clusters with more than 32 phones:** `pc run --target all` reaches up to 128 phones at once, and phones that are silent delay new settings for the others less.
 - **Quieter databases:** while nobody uses them, QuestDB and Kafka need about half the processor time and write far less (QuestDB nothing instead of 2.4 MB a minute, Kafka 1 MB instead of 8.5). SurrealDB writes about a fifth less, and Kavita needs 294 MB of memory instead of 423. Your data is saved as before. Applies to each app at its next deploy.
 ### Fixed
+- **Farm templates keep their connections** when Spoolman or the cameras move to another phone.
+- **Printers:** a pause, a tool change or a short loss of Wi-Fi is no longer taken for the end of a print. Large files to slow printers no longer stop after 30 seconds. Weight, time and material are read correctly from PrusaSlicer, OrcaSlicer, Bambu Studio and Cura files.
+- **SDS011 dust sensor:** found again after it came back under another name, as long as it stays in the same USB socket.
 - **Scheduled jobs (`pc cron`) work now.** What was wrong:
   - **Every command job failed** before it reached a phone. Commands now run on the chosen phone with a time limit, and `pc cron list` and the dashboard show exit code, output and time of the last run.
   - **Most built-in jobs did nothing and reported success.** `backup_verify`, `storage_audit`, `digest_audit` and `standby_sync` now do their work, `health_check` looks at every phone in service, and a job that cannot do its work says why. If you scheduled `standby_sync` or `backup_verify` earlier, it had no effect until now.
@@ -554,6 +566,8 @@ Nine reviews of the whole project, each looking for real weak spots in one area.
 - The timer for automatic updates installed with `--system` now also works before the first backup. **Install it again to get this.**
 
 **3D-print hub, air hub and other apps**
+- Somebody reported in the room over MQTT while the connection was down now stops an ozone or UV-C device as soon as it is back, and the room must be reported empty again before one can start. "Occupied" also counts when another value in the same message is wrong.
+- "Batch complete" no longer calls the air clean when no sensor measured it.
 - An ozone or UV-C sanitizer counts as off only once it has confirmed it; until then the room stays "do not enter". A broken sensor or a clock correction no longer stops the fan control or the timer.
 - Half an upload is no longer printed, and a job started twice at once is printed once. Old uploads no longer fill the phone.
 - A camera cannot send a page with scripts in place of its picture.
