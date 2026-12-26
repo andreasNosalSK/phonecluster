@@ -734,8 +734,9 @@ class TestAirQualityHubAuthWiring(unittest.TestCase):
                 tuya_bridge_token="bridge-token-xyz",
             )
             try:
-                login = Path(hub._mqtt_login_env(td)["XDG_CONFIG_HOME"], "mosquitto_sub")
-                self.assertEqual(login.read_text(), "-u phonecluster\n-P " + "m" * 32 + "\n")
+                with mock.patch.object(mod.MqttLink, "start"):  # its login on the wire: test_bundled_air_hub
+                    hub.start_mqtt_listener()
+                self.assertEqual(hub._mqtt_link._login, ("phonecluster", "m" * 32))
                 hub.register_device(
                     {
                         "id": "tuya_purifier",
@@ -754,9 +755,8 @@ class TestAirQualityHubAuthWiring(unittest.TestCase):
         bridge_calls = [e for e in http_events if "/device/purifier1/dps" in e[1]]
         self.assertTrue(bridge_calls, http_events)
         self.assertEqual(bridge_calls[-1][2].get("Authorization"), "Bearer bridge-token-xyz")
-        anon = mod.AirQualityHub.__new__(mod.AirQualityHub)
-        anon.mqtt_username, anon.mqtt_password = "phonecluster", ""
-        self.assertIsNone(anon._mqtt_login_env("/nonexistent"))
+        anon = mod.MqttLink("127.0.0.1", 1, "phonecluster", "", topics=(), will_topic="t", on_message=print, on_connect=print, on_lost=print)
+        self.assertIsNone(anon._login)
 
 
 class TestCatalogLoadsWithPlaceholders(unittest.TestCase):

@@ -811,7 +811,8 @@ class PrintFarmFleetAI:
         if parsed_grams is not None:
             restock_alert = self.record_material_usage(str(merged.get("material") or "OTHER"), parsed_grams)
 
-        hub_push = self._push_fleet_to_air_hub(new_summary) if state_changed else "unchanged"
+        push_due = state_changed or self._last_hub_push_result.startswith("err")  # a message that got lost left the fan off
+        hub_push = self._push_fleet_to_air_hub(new_summary) if push_due else "unchanged"
         batch_alert = self._check_batch_finished_air_safety() if batch_finished else None
 
         # Optional advisory AI briefing AFTER all deterministic actions have completed!

@@ -224,8 +224,9 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 self.assertEqual(dispatches_before, dispatches_after)
                 self.assertGreater(hub.suppressed_command_count, 0)
 
-                # Drop below 0.30 release (9 / 35 = 0.257 >= 0.15) -> steps down to 20%
-                st20 = hub.ingest({"ts": clk.advance(10), "pm2_5": 9.0})
+                # Drop below 0.30 release (9 / 35 = 0.257 >= 0.15) -> steps down to 20% once that has lasted 5 minutes
+                self.assertEqual(hub.ingest({"ts": clk.advance(10), "pm2_5": 9.0})["target_pct"], 40)
+                st20 = hub.ingest({"ts": clk.advance(290), "pm2_5": 9.0})
                 self.assertEqual(st20["target_pct"], 20)
 
                 # Clean air with active PLA printer -> active_printers >= 1 keeps 20% floor!
@@ -270,7 +271,9 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 clk.advance(20 * 60 + 5)
                 st_exp = hub.ingest({"ts": clk.now, "hcho_ppb": 5.0, "pm2_5": 2.0})
                 self.assertFalse(st_exp["override"]["active"])
-                self.assertEqual(st_exp["target_pct"], 0)
+                self.assertEqual(st_exp["target_pct"], 40)  # the room is aired for an hour after ABS
+                clk.advance(3600)
+                self.assertEqual(hub.ingest({"ts": clk.now, "hcho_ppb": 5.0, "pm2_5": 2.0})["target_pct"], 0)
             finally:
                 hub.close()
 
