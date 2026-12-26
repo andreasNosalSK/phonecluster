@@ -11,6 +11,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import tracemalloc
 import unittest
 from http.server import ThreadingHTTPServer
@@ -867,8 +868,20 @@ class TestWebInterface(HubCase):
             with self.subTest(body=body[:120]):
                 self.assertEqual(self.upload(body)[0], 400)
         self.assertEqual(self.upload(good, path="/slicer/nobody/api/files/local")[0], 404)
-        self.assertEqual([p for p in (self.data_dir / "uploads").rglob("*") if p.is_file()], [])
+        left = [Path()]
+        until = time.monotonic() + 10
+        while left and time.monotonic() < until:  # the answer goes out a moment before the file is deleted
+            left = [p for p in (self.data_dir / "uploads").rglob("*") if p.is_file()]
+            time.sleep(0.01)
+        self.assertEqual(left, [])
         self.assertEqual(self.upload(good)[0], 201)
+
+    def test_half_an_upload_from_before_a_power_cut_is_deleted(self) -> None:
+        folder = self.data_dir / "uploads" / "_incoming"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ".upload.abc.tmp").write_bytes(b"G28")
+        hub_mod.PrintFarmHub(data_dir=self.data_dir)
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_the_picture_of_a_job(self) -> None:
         def picture(_filename: str, data: bytes) -> tuple[bytes, str] | None:

@@ -4700,6 +4700,12 @@ class PrintFarmHub:
 
         self._load_state()
         self._load_prints()
+        if self.data_dir is not None:
+            for path in (self.data_dir / "uploads" / "_incoming").glob("*"):  # from before a power cut
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
         for entry in discover_service_entries(ai_vision_workers, _AI_WORKER_SERVICE_KEYS, services_env=services_env):
             try:
                 worker_payload: dict[str, Any] = {
