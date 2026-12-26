@@ -3920,6 +3920,15 @@ def analyze_frame_local(
 # ---------------------------------------------------------------------------
 
 
+class _SnapshotTurn:
+    """One fetch at a time from one camera, and how the last one failed."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.failed_at = -math.inf
+        self.error = ""
+
+
 class PrintFarmHub:
     """Thread-safe Multi-Vendor 3D Print Farm Hub, OrcaSlicer Gateway & Distributed AI Orchestrator."""
 
@@ -4003,6 +4012,7 @@ class PrintFarmHub:
         self._ai_rr_index = 0
         self._prev_frames: dict[str, bytes] = {}
         self._snapshot_cache: dict[str, tuple[float, bytes, str]] = {}
+        self._snapshot_turns: dict[str, _SnapshotTurn] = {}
         self.alerts: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
         self.ai_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
         self.material_grams: dict[str, float] = {m: 0.0 for m in _CANONICAL_MATERIALS}
@@ -4646,6 +4656,7 @@ class PrintFarmHub:
             del self.printers[pid]
             self._prev_frames.pop(pid, None)
             self._snapshot_cache.pop(pid, None)
+            self._snapshot_turns.pop(pid, None)
             self._save_printers_locked()
         self._forget_connections(pid)
         self._sync_fleet_transitions()
@@ -5031,14 +5042,25 @@ class PrintFarmHub:
     def fetch_printer_snapshot(self, printer_id: str, *, bypass_cache: bool = False) -> tuple[bytes, str]:
         printer = self._get_printer_internal(printer_id)
         pid = printer["id"]
-        now = time.monotonic()
+        asked = time.monotonic()
+        with self._lock:
+            turn = self._snapshot_turns.setdefault(pid, _SnapshotTurn())
+        with turn.lock:  # the page and the AI check at the same moment: the second one gets the picture of the first
+            if not bypass_cache:
+                with self._lock:
+                    cached = self._snapshot_cache.get(pid)
+                    if cached is not None and (time.monotonic() - cached[0]) <= SNAPSHOT_CACHE_TTL_SEC:
+                        return cached[1], cached[2]
+            if turn.failed_at >= asked:  # not one timeout after the other for everybody who waits
+                raise OSError(turn.error)
+            try:
+                return self._fetch_snapshot_now(printer)
+            except OSError as exc:
+                turn.failed_at, turn.error = time.monotonic(), str(exc)
+                raise
 
-        if not bypass_cache:
-            with self._lock:
-                cached = self._snapshot_cache.get(pid)
-                if cached is not None and (now - cached[0]) <= SNAPSHOT_CACHE_TTL_SEC:
-                    return cached[1], cached[2]
-
+    def _fetch_snapshot_now(self, printer: dict[str, Any]) -> tuple[bytes, str]:
+        pid = printer["id"]
         cam_url = self._resolve_camera_url(printer)
         if not cam_url:
             raise ValueError(f"Printer '{pid}' has no camera_url configured")
@@ -5095,6 +5117,7 @@ class PrintFarmHub:
         elif ctype.lower() not in _PICTURE_TYPES:
             ctype = "image/jpeg"
 
+        now = time.monotonic()  # when it arrived: a slow camera must not make its picture old at once
         with self._lock:
             # Pictures too old to be served again only take memory: up to 4 MB each.
             for old_pid in [k for k, v in self._snapshot_cache.items() if now - v[0] > SNAPSHOT_CACHE_TTL_SEC]:
