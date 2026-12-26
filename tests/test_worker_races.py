@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_worker_start
+from free_ports import free_port
 from phonecluster import supervisor
 from phonecluster.config import SafetyConfig
 from phonecluster.supervisor import HOSTS_ENV, ServiceSupervisor
@@ -153,9 +154,7 @@ class HostNameTests(test_worker_start.StartFixture):
         self.assertFalse(hangs, "a health request waits for DNS")
 
     def test_a_failed_start_closes_the_port_guards_again(self) -> None:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         ports = [{"proto": "tcp", "internal": 80, "expose": port, "allow_from": ["192.0.2.1"]}]
         with mock.patch.object(supervisor.socket, "getaddrinfo", side_effect=OSError("no DNS yet")):
             code, body = self.deploy(self.sup, "web", ports=ports, env={HOSTS_ENV: "db=phone4.lan"})

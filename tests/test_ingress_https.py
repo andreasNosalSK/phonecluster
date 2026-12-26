@@ -12,6 +12,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,14 +39,11 @@ from phonecluster.tls_ca import (
     validate_san,
 )
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APPS_DIR = REPO_ROOT / "apps"
-
-
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 class _StreamingTcpEchoServer:
@@ -391,10 +389,10 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                 try:
                     # 1. UDP rejects tls=True
                     with self.assertRaises(ValueError):
-                        IngressRouteConfig(listen_port=_free_tcp_port(), target_node="node1", target_port=backend.port, proto="udp", tls=True)
+                        IngressRouteConfig(listen_port=free_port(), target_node="node1", target_port=backend.port, proto="udp", tls=True)
 
                     # 2. Exposing tls=True on an empty ca_dir auto-initializes Local Cluster CA cleanly
-                    tls_port = _free_tcp_port()
+                    tls_port = free_port()
                     info = mgr.expose(
                         IngressRouteConfig(
                             listen_port=tls_port,
@@ -499,7 +497,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                             self.assertEqual(_recv_exact(tls_cli, 10), b"ROTATED-OK")
 
                     # 10. Separate plaintext TCP route (tls=False) still works unchanged
-                    plain_port = _free_tcp_port()
+                    plain_port = free_port()
                     mgr.expose(
                         IngressRouteConfig(
                             listen_port=plain_port,
@@ -536,7 +534,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                     with self.assertRaises(LocalCAError) as ctx:
                         mgr.expose(
                             IngressRouteConfig(
-                                listen_port=_free_tcp_port(),
+                                listen_port=free_port(),
                                 target_node="node1",
                                 target_port=9191,
                                 proto="tcp",

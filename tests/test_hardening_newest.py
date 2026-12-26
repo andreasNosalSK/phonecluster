@@ -50,6 +50,9 @@ from phonecluster.supervisor import (
 )
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EDGE_DIR = REPO_ROOT / "scripts" / "apps"
 SIM_DIR = REPO_ROOT / "examples" / "simulations"
@@ -231,15 +234,11 @@ class TestCoreClusterHardening(unittest.TestCase):
         # Bind to ephemeral port 0 via manual socket attribute after instantiation
         proxy = UdpIngressProxy(route, lambda: ("127.0.0.1", bport))
         proxy.route = IngressRouteConfig(listen_port=19191, target_node="w1", target_port=bport, proto="udp", bind_host="127.0.0.1")
-        # Pick a guaranteed-free UDP port
-        tmp_u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        tmp_u.bind(("127.0.0.1", 0))
-        free_port = tmp_u.getsockname()[1]
-        tmp_u.close()
-        proxy.route = IngressRouteConfig(listen_port=free_port, target_node="w1", target_port=bport, proto="udp", bind_host="127.0.0.1")
+        listen_port = free_port()
+        proxy.route = IngressRouteConfig(listen_port=listen_port, target_node="w1", target_port=bport, proto="udp", bind_host="127.0.0.1")
         proxy.start()
         try:
-            client.sendto(b"HELLO", ("127.0.0.1", free_port))
+            client.sendto(b"HELLO", ("127.0.0.1", listen_port))
             backend.settimeout(2.0)
             data, relay_addr = backend.recvfrom(1024)
             self.assertEqual(data, b"HELLO")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,9 @@ from unittest import mock
 from phonecluster import ingress_hostname, tls_ca
 from phonecluster.config import ClusterConfig, IngressRouteConfig, NodeConfig
 from phonecluster.ingress import IngressManager, TcpIngressProxy
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 DAY = 86400.0
 HOST = "app.home.arpa"
@@ -120,9 +124,7 @@ class RunningMasterTests(_CaCase):
         controller = SimpleNamespace(config=cfg, config_lock=threading.RLock())
         manager = IngressManager(controller, ca_dir=self.ca)
         self.addCleanup(manager.stop_all)
-        with socket.socket() as free:
-            free.bind(("127.0.0.1", 0))
-            port = free.getsockname()[1]
+        port = free_port()
         route = IngressRouteConfig(port, "w1", 1, bind_host="127.0.0.1", tls=True)
         proxy = TcpIngressProxy(route, lambda: ("127.0.0.1", 1), ssl_context=manager._ensure_tls_context(route))
         proxy.start()

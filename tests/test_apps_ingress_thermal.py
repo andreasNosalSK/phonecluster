@@ -53,6 +53,9 @@ from phonecluster.supervisor import (
 )
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -577,13 +580,8 @@ class TestAppsIngressThermal(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mgr_meta.expose(IngressRouteConfig(listen_port=29112, target_node="evil", target_port=80))
 
-                # Pick two free ephemeral ports for real TCP & UDP ingress binding
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tmp:
-                    s_tmp.bind(("127.0.0.1", 0))
-                    tcp_listen_port = int(s_tmp.getsockname()[1])
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u_tmp:
-                    u_tmp.bind(("127.0.0.1", 0))
-                    udp_listen_port = int(u_tmp.getsockname()[1])
+                # Pick two free ports for real TCP & UDP ingress binding
+                tcp_listen_port, udp_listen_port = free_port(), free_port()
 
                 # Real TCP Ingress end-to-end relay
                 tcp_info = mgr.expose(
@@ -802,9 +800,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 self.assertTrue(r_dp["deleted"])
 
                 # 4. Dynamic Ingress API + real TCP relay through Dashboard server
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tmp:
-                    s_tmp.bind(("127.0.0.1", 0))
-                    ing_port = int(s_tmp.getsockname()[1])
+                ing_port = free_port()
 
                 c_ex, r_ex = _http_req(
                     f"{base}/api/ingress/expose",

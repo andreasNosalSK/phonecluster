@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,9 @@ from phonecluster.config import AutoUpdateConfig, ClusterConfig, IngressRouteCon
 from phonecluster.master import MasterController, NodeSnapshot
 from phonecluster.state_vault import create_worker_state_snapshot
 from phonecluster.supervisor import SERVICE_FEATURES, ServiceSupervisor
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 PASSWORD = "hunter2-only-on-the-phone"
 
@@ -838,10 +842,7 @@ class UpgradeTests(MasterFixture):
 
 
     def test_a_restricted_port_stays_restricted(self) -> None:
-        import socket
-
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            port = free.getsockname()[1]
+        port = free_port()
         self.profiles["web"]["ports"] = [{"proto": "tcp", "internal": 80, "expose": port}]
         self.addCleanup(self.sup.service_action, "web", {"action": "remove"})
         self.deploy("web", allow_from=["127.0.0.1"])

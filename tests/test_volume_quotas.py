@@ -7,7 +7,7 @@ import http.server
 import io
 import json
 import os
-import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -27,6 +27,9 @@ from phonecluster.storage_guard import (
     scan_app_volumes,
 )
 from phonecluster.worker import WORKER_CAPABILITIES, WorkerHTTPServer, WorkerState
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 TOKEN = "volume-test-token-0123456789abcdef0123456789"
 
@@ -75,12 +78,6 @@ def _start_legacy_404_server() -> tuple[http.server.ThreadingHTTPServer, int]:
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LegacyHandler)
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     return srv, int(srv.server_address[1])
-
-
-def _unused_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 class ScanAppVolumesTests(unittest.TestCase):
@@ -309,7 +306,7 @@ class MasterCollectAppVolumeUsageTests(unittest.TestCase):
             srv1, _st1, port1 = _start_worker_server("w1", base / "w1")
             srv2, _st2, port2 = _start_worker_server("w2", base / "w2")
             legacy_srv, legacy_port = _start_legacy_404_server()
-            dead_port = _unused_port()
+            dead_port = free_port()
 
             _write_bytes(base / "w1" / "docker-data" / "nextcloud" / "blob.bin", 2 * 1024 * 1024)
             _write_bytes(base / "w1" / "docker-data" / "pihole" / "db.bin", 128 * 1024)

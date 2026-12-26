@@ -31,6 +31,9 @@ from phonecluster.supervisor import ManagedService, ServiceSupervisor
 from phonecluster.telemetry import BatteryInfo
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
+
 
 class MoveTests(unittest.TestCase):
     def setUp(self):
@@ -415,11 +418,9 @@ class MoveTests(unittest.TestCase):
             for sock, host in ((old, "127.0.0.1"), (new, "127.0.0.2"), (client, "127.0.0.1")):
                 sock.bind((host, 0))
                 sock.settimeout(3)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as free:
-                free.bind(("127.0.0.1", 0))
-                public = free.getsockname()[1]
-                route = IngressRouteConfig(listen_port=public, target_node="old", target_port=old.getsockname()[1],
-                                           proto="udp", bind_host="127.0.0.1", app_name="example")
+            public = free_port()
+            route = IngressRouteConfig(listen_port=public, target_node="old", target_port=old.getsockname()[1],
+                                       proto="udp", bind_host="127.0.0.1", app_name="example")
             save = lambda: save_config(self.ctrl.config, self.path)
             self.manager.expose(route, save_fn=save)
             stack.callback(self.manager.stop_all)
@@ -529,10 +530,7 @@ class LocalWorkerMoveTest(unittest.TestCase):
             cleanup.callback(manager.stop_all)
             catalog = AppCatalog(custom_dir=root / "catalog")
             ctrl.apps.catalog = catalog
-            with socket.socket() as a, socket.socket() as b:
-                a.bind(("127.0.0.1", 0))
-                b.bind(("127.0.0.1", 0))
-                internal, public = a.getsockname()[1], b.getsockname()[1]
+            internal, public = free_port(), free_port()
             profile = {"name": "file-reader", "move_requires_restore": True, "preferred_tiers": [1],
                        "ports": [{"proto": "tcp", "internal": internal, "expose": internal}],
                        "healthcheck": {"tcp": internal},

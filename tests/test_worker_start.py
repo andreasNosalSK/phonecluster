@@ -9,7 +9,6 @@ import contextlib
 import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_app_lifecycle
 import test_failover_backups
 import test_failover_health
+from free_ports import free_port
 from phonecluster import supervisor
 from phonecluster.app_upgrades import AppUpgradeManager
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig
@@ -438,9 +438,7 @@ print("left cleanly", eng.begun, flush=True)
 
 class WholeWorkerTests(StartFixture):
     def test_it_answers_during_the_first_start_and_stops_when_told_to(self) -> None:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         env = {**os.environ, "HOME": str(self.dir), "PYTHONPATH": str(REPO), "PHONECLUSTER_NO_BOOT_SETUP": "1"}
         proc = subprocess.Popen([sys.executable, "-c", CHILD, str(REPO), str(self.dir), str(port)], env=env, cwd=str(self.dir),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

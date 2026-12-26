@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,9 @@ from phonecluster import ingress_hostname as mod
 from phonecluster.config import ClusterConfig, NodeConfig
 from phonecluster.forward_auth import ForwardAuthManager
 from phonecluster.ingress import IngressManager
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 HOST = "app.home.arpa"
 OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
@@ -301,8 +305,7 @@ class KeepAliveTests(unittest.TestCase):
         cfg = ClusterConfig(cluster_name="t", auth_token=old,
                             nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")])
         cfg.hostname_routes = [self._route(require_cluster_login=True).to_dict()]
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            cfg.hostname_https_port = free.getsockname()[1]
+        cfg.hostname_https_port = free_port()
         controller = SimpleNamespace(config=cfg, config_lock=threading.RLock(), transport=None)
         manager = IngressManager(controller, ca_dir=self.ca)
         self.addCleanup(manager.stop_all)
