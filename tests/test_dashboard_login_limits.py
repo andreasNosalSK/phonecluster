@@ -186,6 +186,19 @@ class DashboardLoginTest(unittest.TestCase):
             self.wait_until("the connection has ended", lambda: ended)
         self.assertEqual(errors.getvalue(), "")
 
+    def test_a_backup_that_could_not_start_does_not_block_the_next_one(self) -> None:
+        start = threading.Thread.start
+
+        def no_memory(thread: threading.Thread) -> None:
+            if thread.name.startswith("dash-"):
+                raise RuntimeError("can't start new thread")
+            start(thread)
+
+        with mock.patch.object(threading.Thread, "start", no_memory), self.assertLogs("phonecluster.dashboard", "ERROR"):
+            self.assertEqual(self.ask("/api/backup/run", method="POST", app="redis"), 500)
+        with mock.patch.object(self.server.controller.app_backups, "run_backup", return_value={"ok": True}):
+            self.assertEqual(self.ask("/api/backup/run", method="POST", app="redis"), 202)
+
 
 if __name__ == "__main__":
     unittest.main()

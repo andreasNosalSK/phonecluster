@@ -17610,7 +17610,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 jobs[app] = {**extra, "app": app, "kind": kind, "state": "done" if ok else "failed", "error": err[:300],
                              "finished_at": int(time.time())}
 
-        threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        try:
+            threading.Thread(target=runner, name=f"dash-{kind}-{app}", daemon=True).start()
+        except RuntimeError:  # too little memory for a thread; else the app would count as busy for ever
+            with self.server.reliability_jobs_lock:
+                del jobs[app]
+            raise
         self._send_json(HTTPStatus.ACCEPTED, {"started": True, "app": app, "kind": kind, "to_node": to_node})
 
     def _notify_phone_view(self) -> dict[str, Any]:
