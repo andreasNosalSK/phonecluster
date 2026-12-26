@@ -135,6 +135,16 @@ class WorkerLeftoverTests(Folder):
         guard.run()
         self.assertEqual((script.exists(), mine.exists()), (False, True))
 
+    def test_cleaning_up_never_ends_the_battery_guard(self) -> None:
+        state = self.worker()
+        rounds: list[int] = []
+        guard = BatteryGuardLoop(state, mock.Mock(is_set=mock.Mock(side_effect=[False, False, True])))
+        guard.check_once = lambda: rounds.append(1)  # type: ignore[method-assign]
+        guard._sweeps = SimpleNamespace(due=lambda: True)  # type: ignore[assignment]
+        with mock.patch.object(WorkerState, "sweep_leftovers", side_effect=RuntimeError("odd file")), self.assertLogs("phonecluster", "WARNING"):
+            guard.run()
+        self.assertEqual(len(rounds), 2)
+
 
 class AppLogTests(unittest.TestCase):
     LOGS = ("web.log", "web.log.1", "web.log.2", "web.log.3")

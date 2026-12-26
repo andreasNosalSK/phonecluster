@@ -2067,8 +2067,11 @@ class BatteryGuardLoop(threading.Thread):
                 self.check_once()
             except Exception as exc:  # pragma: no cover - guard loop resilience
                 LOG.exception("Battery guard check failed: %s", exc)
-            if self._sweeps.due():
-                self.state.sweep_leftovers()
+            try:
+                if self._sweeps.due():
+                    self.state.sweep_leftovers()
+            except Exception as exc:  # cleaning up must never end the battery guard
+                LOG.warning("Could not look for leftover files: %s", exc)
             interval = max(5, int(self.state.safety.battery_poll_sec))
             self.stop_event.wait(interval)
 
