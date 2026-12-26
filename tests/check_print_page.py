@@ -266,7 +266,7 @@ class PrintPage(unittest.TestCase):
         self.page.locator("#up-mat").select_option("PETG")
         self.page.locator("#up-go").click()
         expect(self.page.locator("#q-wait .job")).to_have_count(4)
-        self.assertEqual(self.calls()[0][1], "/api/printers/any/upload?queue=1")
+        self.assertEqual(self.calls()[0][1], "/api/printers/any/upload?queue=1&material=PETG")
         self.assertGreater(self.calls()[0][2], 1_200_000)
         self.assertIn("100", self.page.evaluate("window.seen"))
 

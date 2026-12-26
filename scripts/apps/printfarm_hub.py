@@ -5795,7 +5795,7 @@ main>section>h2{margin:0 0 12px;}
 .notice form button{margin-left:8px;flex:none;}
 .notice p{flex:1 1 240px;margin-right:12px;}
 .wants{margin:0 0 12px;}
-.wants button{border-color:var(--gold);color:var(--gold);background:var(--card);}
+.wants button{padding:8px 12px;border-color:var(--gold);color:var(--gold);background:var(--card);}
 
 #fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px;}
 .card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;contain:content;content-visibility:auto;contain-intrinsic-size:1px 620px;contain-intrinsic-size:auto 620px;}
@@ -5892,8 +5892,8 @@ input:focus+.file-drop{outline:3px solid var(--gold);outline-offset:2px;}
 .job .acts{grid-column:auto;}
 }
 .sect{margin:22px 0 10px;}
-.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:16px;}
-.tiles div{background:var(--card);padding:12px 14px;}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:16px;}
+.tiles div{box-shadow:1px 1px 0 var(--line);padding:12px 14px;}
 .tiles b{display:block;font-size:1.6rem;line-height:1.2;font-variant-numeric:tabular-nums;letter-spacing:-.02em;}
 .lines>li{border-top:1px solid var(--line);padding:9px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;}
 .lines>li>:first-child{flex:1 1 200px;min-width:0;overflow-wrap:anywhere;margin-right:12px;}
@@ -6147,8 +6147,8 @@ main{padding-top:16px;}
     if (day === new Date(Date.now() - 864e5).toDateString()) { return "yesterday " + clockFmt.format(d); }
     return dayFmt.format(d) + ", " + clockFmt.format(d);
   }
-  function weight(g) { return g >= 1000 ? (g / 1000).toFixed(2) + " kg" : Math.round(g * 10) / 10 + " g"; }
-  function money(v) { return Number(v).toFixed(2) + (S.currency ? " " + S.currency : ""); }
+  function weight(g) { return g >= 1000 ? (g / 1000).toFixed(2) + NB + "kg" : Math.round(g * 10) / 10 + NB + "g"; }
+  function money(v) { return Number(v).toFixed(2) + (S.currency ? NB + S.currency : ""); }
   function title(name) { return String(name || "").split("/").pop().replace(/([.]gcode)?[.](gcode|bgcode|3mf|gco)$/i, "") || "Print"; }
   function up(v) { return String(v || "").trim().toUpperCase(); }
   function dots(list) { return list.filter(Boolean).join(" · "); }
@@ -6685,10 +6685,10 @@ main{padding-top:16px;}
   }
   function wantsOf(p) {
     var s = stateOf(p), next = S.next[p.id];
-    if (s === "paused") { return "is paused"; }
-    if (s === "failed") { return "stopped by a fault"; }
+    if (s === "paused") { return "paused"; }
+    if (s === "failed") { return "fault"; }
     if ((p.ai || {}).is_failure && s === "printing") { return "looks wrong"; }
-    if ("bed_clear" in p && !p.bed_clear && (s === "complete" || (s === "idle" && !!next))) { return "clear the bed"; }
+    if ("bed_clear" in p && !p.bed_clear && (s === "complete" || (s === "idle" && !!next))) { return "clear bed"; }
     if ((s === "idle" || s === "complete") && next) { return "can start"; }
     return "";
   }
@@ -6880,7 +6880,7 @@ main{padding-top:16px;}
     if (mode !== "print=1") { $("up-clear").checked = false; }
     put($("up-go"), mode === "queue=1" ? "Add to the queue" : mode === "print=1" ? "Send and start printing" : "Send to the printer");
   }
-  function sendFile(file, url, needs) {
+  function sendFile(file, url) {
     return new Promise(function(done, fail){
       xhr = new XMLHttpRequest();
       xhr.open("POST", url);
@@ -6895,7 +6895,6 @@ main{padding-top:16px;}
       xhr.onerror = function(){ fail(new Error("The connection to the hub broke while sending " + file.name)); };
       xhr.onabort = function(){ fail(new Error("Stopped. " + file.name + " was not sent.")); };
       var fd = new FormData();
-      if (needs) { fd.append("needs", needs); }
       fd.append("file", file, file.name);
       xhr.send(fd);
     });
@@ -6909,11 +6908,12 @@ main{padding-top:16px;}
     if (mode === "print=1" && !$("up-clear").checked) { toast("Say first that the bed is clear"); $("up-clear").focus(); return; }
     if (mode === "print=1" && files.length > 1) { toast("Only one file can start at once. Add the others to the queue."); return; }
     var url = "/api/printers/" + encodeURIComponent(pid) + "/upload?" + mode;
-    var needs = any && ($("up-mat").value || $("up-model").value) ? JSON.stringify({ material: $("up-mat").value, model: $("up-model").value }) : "";
+    if (any && $("up-mat").value) { url += "&material=" + encodeURIComponent($("up-mat").value); }
+    if (any && $("up-model").value) { url += "&model=" + encodeURIComponent($("up-model").value); }
     show($("up-prog"), true); show($("up-stop"), true); $("up-go").disabled = true;
     var said = "";
     files.reduce(function(before, f){
-      return before.then(function(){ return sendFile(f, url, needs); }).then(function(r){
+      return before.then(function(){ return sendFile(f, url); }).then(function(r){
         if (r.ok === false) { throw new Error(r.error || (r.driver_result && r.driver_result.detail) || "The printer refused " + f.name); }
         said = title(r.filename || f.name) + (r.queued ? " waits in the queue" : r.print_started ? " starts printing" : " is on the printer" + (mode === "print=1" ? ", but does not print. " + ((r.driver_result || {}).detail || "") : ""));
         files = files.filter(function(x){ return x !== f; });
