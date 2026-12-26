@@ -622,6 +622,7 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
                 self.assertEqual(len(paused_calls), 1)
                 self.assertGreaterEqual(ai_engine.health()["frames_analyzed"], 2)
             finally:
+                hub.stop_background_threads()
                 hub_srv.shutdown()
                 hub_srv.server_close()
                 ai_srv.shutdown()
@@ -754,6 +755,7 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             ok_sp, spools = hub.list_spoolman_spools()
             self.assertTrue(ok_sp)
             self.assertEqual(spools["spools"][0]["id"], 5)
+            hub.stop_background_threads()
 
     def test_orcaslicer_honest_502_path_normalization_and_negative_chunked_blocked(self) -> None:
         import socket

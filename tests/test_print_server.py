@@ -114,6 +114,28 @@ class TestAlertDelivery(HubCase):
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertEqual(json.loads(body), {"ts": mock.ANY, "kind": "batch_complete", "message": "Batch complete", "safe_to_enter": None})
 
+    def test_a_stopped_hub_has_written_and_writes_no_more(self) -> None:
+        hub = self.make_hub()
+        writing, go_on, written = threading.Event(), threading.Event(), []
+
+        def slow_write(_path: Any, state: dict[str, Any], **_mode: Any) -> None:
+            writing.set()
+            go_on.wait(20)
+            written.append(len(state["alerts"]))
+
+        with mock.patch.object(hub_mod, "_atomic_write_json", slow_write):
+            hub._emit_alert("test", "hello")
+            self.assertTrue(writing.wait(20))
+            stopping = threading.Thread(target=hub.stop_background_threads, daemon=True)
+            stopping.start()
+            stopping.join(0.2)
+            self.assertTrue(stopping.is_alive(), "it does not wait for the write")
+            go_on.set()
+            stopping.join(20)
+            self.assertEqual(written, [1])
+            hub._outbox._save()
+            self.assertEqual(written, [1])
+
     def test_a_failed_delivery_is_tried_again(self) -> None:
         self.receiver.answers = [503, 429]
         hub = self.make_hub(alert_webhook_url=self.receiver.url + "/hook")

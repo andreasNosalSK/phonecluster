@@ -7701,7 +7701,9 @@ class _AlertOutbox:
             self._news.notify_all()
             unwritten = self._save_at is not None
         if unwritten:
-            self._save()
+            self._save(last=True)
+        with self._writing:  # a write that has begun is finished, and none begins after this
+            pass
 
     def _save_soon_locked(self) -> None:
         if self._hub.data_dir is not None and self._save_at is None:
@@ -7768,10 +7770,12 @@ class _AlertOutbox:
     def _path(self) -> Path | None:
         return None if self._hub.data_dir is None else self._hub.data_dir / "server_state.json"
 
-    def _save(self) -> None:
+    def _save(self, *, last: bool = False) -> None:
         path = self._path()
         with self._writing:
             with self._news:
+                if self._hub._stop.is_set() and not last:
+                    return
                 self._save_at = None
                 self._saved_at = time.monotonic()
                 state = {

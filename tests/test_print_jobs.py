@@ -73,6 +73,7 @@ class HubCase(unittest.TestCase):
     def new_hub(self) -> Any:
         """Also what a restart of the hub is: only the files are left."""
         hub = hub_mod.PrintFarmHub(data_dir=self.data_dir, allow_loopback_urls=True, **self.options)
+        self.addCleanup(hub.stop_background_threads)
         hub.drivers["moonraker"] = self.printer
         hub.drivers["octoprint"] = self.other
         return hub
