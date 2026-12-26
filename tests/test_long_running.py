@@ -1,0 +1,176 @@
+"""What a Master and a phone that run for months must not pile up."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import test_app_upgrades as upgrades
+from phonecluster import app_backups, leftovers
+from phonecluster.config import SafetyConfig
+from phonecluster.state_vault import store_received_backup_archive
+from phonecluster.worker import BatteryGuardLoop, WorkerState
+
+REPO = Path(__file__).resolve().parents[1]
+OLD = time.time() - 3 * 86400
+
+WRITER = """
+import os, sys, time
+from pathlib import Path
+from phonecluster import state_vault
+state_vault.os.fsync = lambda _fd: (print("writing", flush=True), time.sleep(60))
+state_vault._atomic_write_bytes(Path(sys.argv[1]), b"x" * 1000000)
+"""
+
+
+def killed_while_writing(dest: Path) -> Path:
+    """A real process that dies just before its file is complete. Returns what it leaves behind."""
+    before = set(dest.parent.iterdir())
+    with subprocess.Popen([sys.executable, "-c", WRITER, str(dest)], stdout=subprocess.PIPE, cwd=REPO) as proc:
+        assert proc.stdout is not None
+        proc.stdout.readline()
+        proc.send_signal(signal.SIGKILL)
+    (left,) = set(dest.parent.iterdir()) - before
+    return left
+
+
+def aged(path: Path, at: float = OLD) -> Path:
+    os.utime(path, (at, at))
+    return path
+
+
+class Folder(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def file(self, name: str, *, old: bool = True) -> Path:
+        path = self.dir / name
+        path.write_text("x")
+        return aged(path) if old else path
+
+
+class LeftoverTests(Folder):
+    def test_only_unfinished_files_go(self) -> None:
+        gone = [aged(killed_while_writing(self.dir / "cron.json")), aged(killed_while_writing(self.dir / "snap-1-w1.tar.gz"))]
+        young = killed_while_writing(self.dir / "cluster.json")
+        kept = [young, *map(self.file, ("cron.json", ".cron.json.lock", "notes.tmp", ".mine.tmp", "a.abcdefgh.tmp", ".a.ABCDEFGH.tmp"))]
+        folder = self.dir / ".b.abcdefgh.tmp"
+        folder.mkdir()
+        aged(folder)
+        link = self.dir / ".c.abcdefgh.tmp"
+        link.symlink_to(kept[1])
+        self.assertEqual(leftovers.sweep(self.dir), 2_000_000)
+        self.assertEqual([p.exists() for p in gone], [False, False])
+        self.assertEqual({p for p in self.dir.iterdir()}, {*kept, folder, link})
+
+    def test_a_linked_or_missing_folder_is_left_alone(self) -> None:
+        self.file(".a.abcdefgh.tmp")
+        link = self.dir / "link"
+        link.symlink_to(self.dir)
+        self.assertEqual((leftovers.sweep(link), leftovers.sweep(self.dir / "none")), (0, 0))
+
+    def test_a_full_storage_phone_first_drops_the_half_backup(self) -> None:
+        half = self.file(".snap-1-w1.tar.gz.abcdefgh.tmp")
+        with mock.patch("phonecluster.state_vault.check_disk_space", side_effect=lambda *_a, **_k: (not half.exists(), 0, 0)), \
+                self.assertRaises(tarfile.ReadError):
+            store_received_backup_archive(filename="snap-2-w1.tar.gz", archive_b64="eHh4", backup_dir=self.dir)
+        self.assertFalse(half.exists())
+
+    def test_the_first_look_comes_when_leftovers_of_the_last_run_are_old_enough(self) -> None:
+        with mock.patch.object(leftovers.time, "monotonic", return_value=1000.0) as now:
+            daily = leftovers.DailySweep()
+            asked = []
+            for at in (0, leftovers.MIN_AGE_SEC + 299, leftovers.MIN_AGE_SEC + 301, 80000, 86400 + 4000):
+                now.return_value = 1000.0 + at
+                asked.append(daily.due())
+        self.assertEqual(asked, [False, False, True, False, True])
+
+
+class WorkerLeftoverTests(Folder):
+    def worker(self) -> WorkerState:
+        work = self.dir / "work"
+        work.mkdir()
+        return WorkerState(node_id="n1", role="worker", auth_token="t" * 32, max_concurrency=2, safety=SafetyConfig(),
+                           workdir=work, supervisor_dir=self.dir / "state",
+                           health_provider=lambda: {"temp_c": 25.0, "mem_available_mb": 4096, "battery_pct": 60})
+
+    def test_scripts_of_jobs_that_died_with_the_worker_go_and_other_scripts_stay(self) -> None:
+        from phonecluster import worker
+
+        state = self.worker()
+        seen: list[Path] = []
+
+        def dies(argv, **_kw):
+            seen.append(Path(argv[1]))
+            raise KeyboardInterrupt
+
+        with mock.patch.object(worker.subprocess, "Popen", side_effect=dies), \
+                mock.patch.object(Path, "unlink"), self.assertRaises(KeyboardInterrupt):
+            worker._execute_job_payload(state, {"job_id": "nightly", "script_content": "echo hi", "script_name": "a.sh"})
+        (script,) = seen
+        mine = state.workdir / "pc_backup_settings.sh"
+        mine.write_text("x")
+        aged(mine)
+        state.sweep_leftovers()
+        self.assertTrue(script.exists())  # the job may still run: it has a day
+        aged(script)
+        guard = BatteryGuardLoop(state, mock.Mock(is_set=mock.Mock(side_effect=[False, True])))
+        guard.check_once = lambda: None  # type: ignore[method-assign]
+        guard._sweeps = SimpleNamespace(due=lambda: True)  # type: ignore[assignment]
+        guard.run()
+        self.assertEqual((script.exists(), mine.exists()), (False, True))
+
+
+class BackupLeftoverTests(upgrades.MasterFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.deploy("db")
+        self.folder = self.ctrl.app_backups.target_dir() / "db"
+
+    def files(self) -> list[str]:
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def test_the_next_backup_removes_what_a_killed_master_left(self) -> None:
+        self.assertTrue(self.ctrl.app_backups.run_backup("db")["ok"])
+        whole = self.files()
+        killed_while_writing(self.folder / "snap-9-w1.tar.gz")
+        self.assertEqual(len(self.files()), 2)
+        self.assertTrue(self.ctrl.app_backups.run_backup("db")["ok"])
+        self.assertEqual(self.files(), whole)
+
+    def test_a_removed_app_gets_no_next_backup_so_the_daily_look_does_it(self) -> None:
+        self.assertTrue(self.ctrl.app_backups.run_backup("db")["ok"])
+        whole = self.files()
+        aged(killed_while_writing(self.folder / "snap-9-w1.tar.gz"))
+        state = aged(killed_while_writing(self.cfg_path))
+        with mock.patch.object(self.ctrl.alerts, "state_dir", self.root):
+            self.assertEqual(self.ctrl.sweep_leftovers(), 2_000_000)
+        self.assertEqual((self.files(), state.exists()), (whole, False))
+
+    def test_a_backup_that_cannot_be_listed_does_not_stay_on_the_full_disk(self) -> None:
+        mgr = self.ctrl.app_backups
+        self.assertTrue(mgr.run_backup("db")["ok"])
+        before = self.files()
+        with mock.patch.object(app_backups.BackupStatusStore, "save", side_effect=OSError(28, "No space left on device")):
+            for i in range(3):
+                (self.root / "phone/data/db/data/rows.txt").write_text(f"changed {i}")
+                with self.assertRaises(OSError):
+                    mgr.run_backup("db")
+        self.assertEqual(self.files(), before)
+        self.assertTrue(mgr.run_backup("db")["ok"])
+        self.assertEqual(len(self.files()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

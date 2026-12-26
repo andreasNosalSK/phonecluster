@@ -42,6 +42,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fnmatch
 import gzip
 import hashlib
@@ -60,6 +61,7 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Callable
 
+from . import leftovers
 from .config import exclusive_file_lock, validate_app_name
 from .state_vault import (
     _atomic_write_bytes,
@@ -642,6 +644,8 @@ class AppBackupManager:
                 node = self.controller.config.get_node(node_id)
             vault = self._vault()
             au = vault._au_cfg()
+            # Nobody else writes this app's backups now, so any half one is from a run that was cut short.
+            leftovers.sweep(self.target_dir(pol) / app, leftovers.HALF_BACKUP, min_age_sec=None)
             # The timestamp alone can collide between a CLI run and the scheduler,
             # or two quick manual runs. Use the same unique ID in the manifest and on disk.
             snap_id = generate_snapshot_id("scheduled" if reason == "scheduled" else "manual", app)
@@ -750,7 +754,11 @@ class AppBackupManager:
                 entry["last_error"] = str(result.get("error") or "unknown error")
                 entry["consecutive_failures"] = int(entry.get("consecutive_failures") or 0) + 1
 
-        entry = store.update_app(app, _apply)
+        try:
+            entry = store.update_app(app, _apply)
+        except (OSError, ValueError):
+            self._drop_unlisted(app, result.get("archive"))
+            raise
         # A failed index replacement must leave every previously indexed file intact.
         # The per-app lock is still held here. An interruption can only leave extra files.
         for victim in retired:
@@ -769,6 +777,29 @@ class AppBackupManager:
                         f"Retry with `pc backup run {app}`.", severity=sev, node_id=node_id)
         result.pop("archive", None)
         return result
+
+    def _drop_unlisted(self, app: str, arc: dict[str, Any] | None) -> None:
+        """The index could not be written, mostly because the disk is full. A backup that is in no list is never used,
+        checked or replaced, and each new try would leave another one."""
+        if not arc:
+            return
+        try:
+            rows = self.store().load(strict=True)["apps"].get(app, {}).get("archives") or []
+        except ValueError:
+            return  # unknown what the list says: keep the file
+        if all(row.get("path") != arc["path"] for row in rows):
+            with contextlib.suppress(OSError):
+                Path(arc["path"]).unlink()
+
+    def sweep_leftovers(self) -> int:
+        """Remove half-written backups, also those of apps that are gone and never get another backup."""
+        base = self.target_dir()
+        freed = leftovers.sweep(self._vault().resolve_master_backup_dir(), leftovers.HALF_BACKUP)
+        with contextlib.suppress(OSError):
+            for folder in list(base.iterdir()):
+                if not folder.is_symlink() and folder.is_dir():
+                    freed += leftovers.sweep(folder, leftovers.HALF_BACKUP)
+        return freed
 
     @staticmethod
     def _confirms_archive(resp: dict[str, Any], newest: dict[str, Any], app: str, rec: dict[str, Any],

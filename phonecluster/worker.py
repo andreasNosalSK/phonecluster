@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import __version__ as PHONECLUSTER_VERSION
+from . import __version__ as PHONECLUSTER_VERSION, leftovers
 from .auth import (
     HMAC_AUTH_SCHEME,
     MAX_EXEC_RESPONSE_BYTES,
@@ -393,6 +393,13 @@ class WorkerState:
                 networks = self._allowed_networks
             return self._match_allowed_client(client_ip, exact_ips, networks)
         return False
+
+    def sweep_leftovers(self) -> int:
+        """Remove files that an earlier run of this worker had not finished writing, and its job scripts."""
+        freed = leftovers.sweep(self.supervisor.state_dir)
+        for folder in filter(None, (Path(self.workdir), _private_script_stage_dir(Path(self.workdir)))):
+            freed += leftovers.sweep(folder, leftovers.JOB_SCRIPT, min_age_sec=leftovers.JOB_SCRIPT_MIN_AGE_SEC)
+        return freed
 
     def start_health_sampler(self, stop_event: threading.Event) -> None:
         """Sample slow platform telemetry independently of HTTP requests."""
@@ -1813,12 +1820,12 @@ def _execute_job_payload(state: WorkerState, payload: dict[str, Any]) -> tuple[i
                     stage_dir = _private_script_stage_dir(cwd) or cwd
                     try:
                         fd, tmp_name = tempfile.mkstemp(
-                            prefix=f"pc_{safe_job_prefix}_", suffix=suffix, dir=str(stage_dir)
+                            prefix=f"pc_{safe_job_prefix}_", suffix=leftovers.JOB_SCRIPT_MARK + suffix, dir=str(stage_dir)
                         )
                     except OSError:
                         # Fall back to system temp dir when `cwd` is read-only (e.g. `/` or `/etc`)
                         fd, tmp_name = tempfile.mkstemp(
-                            prefix=f"pc_{safe_job_prefix}_", suffix=suffix
+                            prefix=f"pc_{safe_job_prefix}_", suffix=leftovers.JOB_SCRIPT_MARK + suffix
                         )
                     temp_script_path = Path(tmp_name)
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1942,6 +1949,7 @@ class BatteryGuardLoop(threading.Thread):
         self.state = state
         self.stop_event = stop_event
         self._battery_hazard_pending = False
+        self._sweeps = leftovers.DailySweep()
 
     def check_once(self) -> None:
         if self.state.health_provider is not None:
@@ -2058,6 +2066,8 @@ class BatteryGuardLoop(threading.Thread):
                 self.check_once()
             except Exception as exc:  # pragma: no cover - guard loop resilience
                 LOG.exception("Battery guard check failed: %s", exc)
+            if self._sweeps.due():
+                self.state.sweep_leftovers()
             interval = max(5, int(self.state.safety.battery_poll_sec))
             self.stop_event.wait(interval)
 

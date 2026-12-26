@@ -41,6 +41,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None  # type: ignore[assignment]
 
+from . import leftovers
 from .config import (
     DEFAULT_MASTER_BACKUP_DIR,
     DEFAULT_WORKER_BACKUP_DIR,
@@ -1233,6 +1234,7 @@ def create_master_state_snapshot(
 ) -> dict[str, Any]:
     """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`."""
     clean_id = validate_snapshot_id(snapshot_id)
+    leftovers.sweep(backup_dir, leftovers.HALF_BACKUP)  # first: it may be what fills the disk
     ok_space, free_mb, _total_mb = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
     if not ok_space:
         raise OSError(
@@ -1367,6 +1369,7 @@ def create_worker_state_snapshot(
     if store_local:
         if backup_dir is None:
             raise ValueError("backup_dir is required when store_local=True")
+        leftovers.sweep(backup_dir, leftovers.HALF_BACKUP)
         ok_space, free_mb, _ = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
         if not ok_space:
             raise OSError(
@@ -2463,6 +2466,7 @@ def store_received_backup_archive(
     if len(raw) > MAX_REMOTE_ARCHIVE_BYTES:
         raise ValueError(f"Received archive exceeds max transfer limit ({MAX_REMOTE_ARCHIVE_BYTES} bytes)")
 
+    leftovers.sweep(backup_dir, leftovers.HALF_BACKUP)
     ok_space, free_mb, _ = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
     if not ok_space:
         raise OSError(f"Insufficient free disk space in '{backup_dir}': {free_mb} MB < {min_free_disk_mb} MB required")
