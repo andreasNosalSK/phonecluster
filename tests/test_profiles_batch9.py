@@ -278,7 +278,7 @@ class TestNewApps(unittest.TestCase):
         raw = _raw("prometheus")
         self.assertEqual(raw["env_defaults"], {"SCRAPE_TARGETS": "", "ALERTMANAGER_ADDRESS": ""})
         script = raw["adapters"]["tier3_docker"]["command"][1]
-        self.assertIn("[ -f /config/prometheus.yml ] ||", script)  # never overwrites the owner's own configuration
+        self.assertIn("[ -s /config/prometheus.yml ] ||", script)  # never overwrites the owner's own configuration
         self.assertIn("SCRAPE_TARGETS", raw["hardware_notes"])
 
     def test_kafka_is_advertised_under_the_name_its_page_uses(self) -> None:
