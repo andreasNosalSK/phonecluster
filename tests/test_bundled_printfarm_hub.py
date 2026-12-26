@@ -381,6 +381,10 @@ class RecordingDriver:
         self.entered = threading.Event()
         self.may_go_on = threading.Event()
         self.may_go_on.set()
+        self.state = "idle"
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        return {"online": True, "state": self.state, "progress_pct": 50.0}
 
     def upload(self, printer: dict[str, Any], filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
         self.prints.append(data)
@@ -398,6 +402,10 @@ class TestUploads(unittest.TestCase):
         self.hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
         self.driver = RecordingDriver()
         self.hub.drivers["moonraker"] = self.driver
+
+    def _let_it_print(self) -> None:
+        for self.driver.state in ("printing", "complete"):
+            self.hub.poll_printer("a")
 
     def test_half_an_upload_is_not_printed(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
@@ -438,6 +446,9 @@ class TestUploads(unittest.TestCase):
             self.driver.may_go_on.set()
             first.join(10)
         self.assertEqual(len(self.driver.prints), 1)
+        with self.assertRaisesRegex(ValueError, "already printing"):
+            self.hub.start_queued_job(job)
+        self._let_it_print()
         self.hub.start_queued_job(job)  # printing it again afterwards is fine
         self.assertEqual(len(self.driver.prints), 2)
 
@@ -465,6 +476,7 @@ class TestUploads(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "limit reached"):  # all of them still wait
                 self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
             self.hub.start_queued_job(jobs[1])
+            self._let_it_print()
             self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
             self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["0.gcode", "2.gcode", "new.gcode"])
             self.hub.start_queued_job(jobs[0])

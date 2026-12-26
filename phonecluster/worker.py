@@ -21,6 +21,7 @@ import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -129,6 +130,15 @@ _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
 WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore", "storage_volumes")
 WEBHOOK_RETRY_SEC = 30
+VOLUME_SCAN_ENTRIES = 50_000  # what one request counts of the apps' files, and for how long at most
+VOLUME_SCAN_SEC = 3.0
+# Such a result is used again for VOLUME_SCAN_REST times as long as it took, but not longer
+# than VOLUME_SCAN_MAX_AGE_SEC. One that took less than VOLUME_SCAN_CHEAP_SEC is never used again.
+VOLUME_SCAN_CHEAP_SEC = 0.25
+VOLUME_SCAN_REST = 20.0
+VOLUME_SCAN_MAX_AGE_SEC = 600.0
+VOLUME_SCAN_LARGE_ENTRIES = 500_000  # in the background; bounds the memory for a folder full of hard links
+VOLUME_SCAN_LARGE_SEC = 900.0
 HEALTH_SAMPLE_INTERVAL_SEC = 3.0
 HEALTH_SAMPLE_BATTERY_INTERVAL_SEC = 10.0  # a phone in a power cut should spend its battery on its apps
 HEALTH_SAMPLE_QUIET_INTERVAL_SEC = 10.0  # ... and so should one that nobody is watching
@@ -258,6 +268,9 @@ class WorkerState:
         self.autonomous_power_guard = WorkerAutonomousPowerGuard(ups_cfg)
         self._power_resume_thread: threading.Thread | None = None
         self._powered = True  # as of the last battery check
+        self._volume_lock = threading.Lock()  # held while a request counts, so others wait for its result
+        self._volume_scan: dict[str, Any] | None = None  # the last result, with "scanned_at" and "good_until" added
+        self._volume_thread: threading.Thread | None = None
         self._platform_info = detect_platform_info()
         self._code_version = ""
         self._code_sha = ""
@@ -547,13 +560,54 @@ class WorkerState:
     def scan_storage_volumes(
         self,
         *,
-        max_entries: int = 50000,
-        max_sec: float = 3.0,
+        max_entries: int = VOLUME_SCAN_ENTRIES,
+        max_sec: float = VOLUME_SCAN_SEC,
     ) -> dict[str, Any]:
-        """Scan this worker's app persistent volumes without shell calls or following symlinks."""
+        """Scan this worker's app persistent volumes without shell calls or following symlinks.
+
+        This asks the storage about every single file. So a result is used again for a while when it took long, and
+        folders too large for one request (a photo library) are counted to the end in the background.
+        """
+        with self._volume_lock:
+            last, counting = self._volume_scan, self._volume_thread
+            if last is not None and (time.monotonic() < last["good_until"] or (counting and counting.is_alive())):
+                return last
+            if last is not None and last["large"] and self._count_large_volumes(wait_sec=max_sec):
+                return self._volume_scan or last
+            scan = self._scan_volumes(max_entries, max_sec)
+            if scan["truncated"]:
+                self._count_large_volumes()
+            return scan
+
+    def _scan_volumes(self, max_entries: int, max_sec: float) -> dict[str, Any]:
         from .storage_guard import scan_app_volumes
 
-        return scan_app_volumes(self.app_volume_roots(), max_entries=max_entries, max_sec=max_sec)
+        started = time.monotonic()
+        scan = scan_app_volumes(self.app_volume_roots(), max_entries=max_entries, max_sec=max_sec)
+        now = time.monotonic()
+        took = now - started
+        reuse = min(VOLUME_SCAN_MAX_AGE_SEC, took * VOLUME_SCAN_REST) if took >= VOLUME_SCAN_CHEAP_SEC else 0.0
+        large = scan["truncated"] or scan["entries_scanned"] >= VOLUME_SCAN_ENTRIES or took >= VOLUME_SCAN_SEC
+        self._volume_scan = scan = {**scan, "scanned_at": now, "good_until": now + reuse, "large": large}
+        return scan
+
+    def _count_large_volumes(self, wait_sec: float = 0.0) -> bool:
+        """Count in the background, behind everything else the phone does. False when no thread could be started."""
+
+        def run() -> None:
+            if sys.platform in ("linux", "android"):  # there, this is for the calling thread only
+                with contextlib.suppress(OSError):
+                    os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+            self._scan_volumes(VOLUME_SCAN_LARGE_ENTRIES, VOLUME_SCAN_LARGE_SEC)
+
+        thread = threading.Thread(target=run, name="volume-scan", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # the phone is short of processes
+            return False
+        self._volume_thread = thread
+        thread.join(wait_sec)
+        return True
 
     def apply_power_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Take over the Master's power-cut settings and keep them for the time it cannot be reached."""
@@ -2540,9 +2594,10 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         return "PhoneCluster"
 
     def log_request(self, code: Any = "-", size: Any = "-") -> None:
-        # The Master asks for these every few seconds, for as long as the phone lives: thousands of equal
-        # lines a day that would only wear out its flash. Anything but a plain 200 is still logged.
-        if code == HTTPStatus.OK and self.path in ("/health", "/health-jobs") and not LOG.isEnabledFor(logging.DEBUG):
+        # The Master asks for these every few seconds, for as long as the phone lives or an app list is open: thousands
+        # of equal lines a day that would only wear out its flash. Anything but a plain 200 is still logged.
+        if (code == HTTPStatus.OK and self.command == "GET" and not LOG.isEnabledFor(logging.DEBUG)
+                and self.path in ("/health", "/health-jobs", "/services", "/storage/volumes")):
             return
         super().log_request(code, size)
 
@@ -2850,11 +2905,13 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, self.server.state.supervisor.audit_containers())
         elif path == "/storage/volumes":
             scan = self.server.state.scan_storage_volumes()
+            age = max(0, int(time.monotonic() - scan["scanned_at"]))
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "node_id": self.server.state.node_id,
-                    "timestamp": int(time.time()),
+                    "timestamp": int(time.time()) - age,
+                    "age_sec": age,
                     "volumes": scan["volumes"],
                     "roots_scanned": scan["roots_scanned"],
                     "total_bytes": scan["total_bytes"],
