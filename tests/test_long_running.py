@@ -11,13 +11,16 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import test_app_upgrades as upgrades
+from free_ports import free_port
 from phonecluster import app_backups, leftovers
-from phonecluster.config import SafetyConfig
+from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, save_config
 from phonecluster.state_vault import store_received_backup_archive
 from phonecluster.worker import BatteryGuardLoop, WorkerState
 
@@ -169,6 +172,39 @@ class AppLogTests(unittest.TestCase):
         self.assertEqual(self.logs(), everything)
         self.sup.drop_logs_of_removed_apps()
         self.assertEqual(self.logs(), everything - {*self.LOGS})
+
+
+DASHBOARD = """
+import sys
+from phonecluster import cli, log_cap
+log_cap.MAX_BYTES = 4000
+sys.exit(cli.main(["--config", sys.argv[1], "dashboard", "--bind", "127.0.0.1", "--port", sys.argv[2], "--no-usb-watchdog"]))
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "needs /proc")
+class MasterLogTests(Folder):
+    def test_the_log_of_a_master_on_a_phone_stays_small(self) -> None:
+        config, log, port = self.dir / "cluster.json", self.dir / "dashboard.log", free_port()
+        save_config(ClusterConfig(cluster_name="log", auth_token="local-test-token-0123456789", nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")]), config)
+        env = {**os.environ, "HOME": str(self.dir), "PHONECLUSTER_NO_BOOT_SETUP": "1", "XDG_RUNTIME_DIR": str(self.dir)}
+        with log.open("ab") as out, subprocess.Popen([sys.executable, "-c", DASHBOARD, str(config), str(port)], cwd=REPO, env=env,
+                                                     stdin=subprocess.DEVNULL, stdout=out, stderr=out) as proc:
+            self.addCleanup(proc.wait, 20)
+            self.addCleanup(proc.terminate)
+            deadline = time.monotonic() + 60
+            answers = 0
+            while answers < 200:
+                self.assertTrue(proc.poll() is None and time.monotonic() < deadline, log.read_text())
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/auth/status", timeout=10) as reply:
+                        reply.read()
+                        answers += 1
+                except urllib.error.URLError:
+                    time.sleep(0.05)
+            proc.terminate()
+        self.assertTrue(Path(f"{log}.1").exists())
+        self.assertLess(log.stat().st_size + Path(f"{log}.1").stat().st_size, 10_000)
 
 
 class OldImageTests(unittest.TestCase):
