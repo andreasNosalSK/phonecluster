@@ -5694,6 +5694,14 @@ def _cmd_remote(args: argparse.Namespace) -> int:
 def _cmd_storage_audit(args: argparse.Namespace) -> int:
     from .storage_guard import enforce_log_rotation_caps, run_storage_audit
 
+    quota_mb = getattr(args, "quota_mb", None)
+    if quota_mb is not None:
+        if isinstance(quota_mb, bool) or not math.isfinite(float(quota_mb)) or float(quota_mb) < 0.0:
+            print("Error: --quota-mb must be a finite number >= 0", file=sys.stderr)
+            return 2
+        quota_mb = float(quota_mb)
+
+    show_volumes = bool(getattr(args, "volumes", False) or quota_mb is not None)
     cfg_path = resolve_config_path(args.config)
     rep = run_storage_audit(config_path=cfg_path if cfg_path.is_file() else None)
     cap_res = None
@@ -5701,10 +5709,33 @@ def _cmd_storage_audit(args: argparse.Namespace) -> int:
         state_logs = Path(rep.get("state_dir") or (Path.home() / ".phonecluster")) / "logs"
         cap_res = enforce_log_rotation_caps(state_logs, dry_run=bool(getattr(args, "dry_run", False)))
         rep["log_rotation"] = cap_res
+
+    vol_rep: dict[str, Any] | None = None
+    if show_volumes:
+        _load_modules("master")
+
+        try:
+            cfg = load_config(cfg_path)
+        except (OSError, ValueError) as exc:
+            print(f"Error loading cluster config for --volumes: {exc}", file=sys.stderr)
+            return 2
+        ctrl = MasterController(cfg)
+        vol_rep = ctrl.collect_app_volume_usage(quota_mb=quota_mb)
+        rep["volumes"] = vol_rep["volumes"]
+        rep["volume_report"] = vol_rep
+
+    has_volume_alert = bool(
+        vol_rep is not None
+        and any(v.get("status") in ("over_quota", "disk_low") for v in (vol_rep.get("volumes") or []))
+    )
+    exit_code = 1 if (rep.get("status") == "fail" or has_volume_alert) else 0
+
     if getattr(args, "json", False):
         print(json.dumps(rep, indent=2))
-        return 0 if rep.get("status") != "fail" else 1
-    rt = rep.get("runtime_dir") or {}
+        return exit_code
+
+    rt_raw = rep.get("runtime_dir_fs") if isinstance(rep.get("runtime_dir_fs"), dict) else rep.get("runtime_dir")
+    rt = rt_raw if isinstance(rt_raw, dict) else {"path": str(rt_raw or "-"), "fstype": "?", "on_tmpfs": bool(rep.get("on_tmpfs"))}
     fs = rep.get("state_dir_fs") or {}
     print(f"Master Storage & MicroSD Wear Guard: {str(rep.get('status', 'ok')).upper()}")
     print(
@@ -5718,7 +5749,42 @@ def _cmd_storage_audit(args: argparse.Namespace) -> int:
     print(f"  Log bytes   : {rep.get('log_bytes', 0)} bytes")
     for rec in rep.get("recommendations") or []:
         print(f"  TIP         : {rec}")
-    return 0 if rep.get("status") != "fail" else 1
+
+    if vol_rep is not None:
+        checked = ", ".join(vol_rep.get("nodes_checked") or []) or "none"
+        skipped = ", ".join(vol_rep.get("nodes_skipped") or []) or "none"
+        print()
+        print(
+            f"Fleet App Volumes: {len(vol_rep.get('volumes') or [])} volume(s) · "
+            f"{vol_rep.get('total_mb', 0.0):.2f} MB total "
+            f"(checked: {checked}; skipped: {skipped})"
+        )
+        vols = vol_rep.get("volumes") or []
+        if not vols:
+            print("  No app persistent volumes found.")
+        else:
+            rows = []
+            for v in vols:
+                q_mb = float(v.get("quota_mb") or 0.0)
+                q_str = f"{q_mb:.1f}" if q_mb > 0.0 else "-"
+                qp = v.get("quota_pct")
+                qp_str = f"{float(qp):.1f}%" if isinstance(qp, (int, float)) else "-"
+                size_str = f"{float(v.get('mb') or 0.0):.2f}" + ("*" if v.get("truncated") else "")
+                m_free = f"{float(v.get('mount_free_mb') or 0.0):.0f} MB ({float(v.get('mount_used_pct') or 0.0):.0f}%)"
+                rows.append([
+                    str(v.get("app") or "?"),
+                    str(v.get("node_id") or "-"),
+                    size_str,
+                    str(v.get("file_count") or 0),
+                    q_str,
+                    qp_str,
+                    m_free,
+                    str(v.get("status") or "ok").upper(),
+                ])
+            print(_fmt_table(["APP", "NODE", "SIZE (MB)", "FILES", "QUOTA (MB)", "QUOTA %", "MOUNT FREE", "STATUS"], rows))
+        for w in vol_rep.get("warnings") or []:
+            print(f"  WARN        : {w}")
+    return exit_code
 
 
 @_needs("discovery", "master")
@@ -8677,9 +8743,11 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
         sp.add_argument("--state", default="", help=argparse.SUPPRESS)
     p_rm.set_defaults(func=_cmd_remote)
 
-    p_sa = sub.add_parser("storage-audit", help="Audit Master tmpfs runtime, MicroSD wear posture, free space & log caps")
+    p_sa = sub.add_parser("storage-audit", help="Audit Master tmpfs runtime, MicroSD wear posture, free space, log caps & app volumes")
     p_sa.add_argument("--cap-logs", action="store_true", help="Enforce rolling log rotation caps on oversized state logs")
     p_sa.add_argument("--dry-run", action="store_true", help="With --cap-logs: preview actions without modifying files")
+    p_sa.add_argument("--volumes", action="store_true", help="Scan live per-app persistent volume sizes across online cluster nodes")
+    p_sa.add_argument("--quota-mb", type=float, default=None, help="With --volumes: per-app disk quota threshold in MB (0 = disabled)")
     p_sa.add_argument("--json", action="store_true", help="Output raw JSON")
     p_sa.set_defaults(func=_cmd_storage_audit)
 
