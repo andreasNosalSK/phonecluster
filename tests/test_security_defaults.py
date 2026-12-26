@@ -40,6 +40,10 @@ from phonecluster.appsecrets import (
 from phonecluster.config import ClusterConfig, NetworkHardeningConfig, NodeConfig
 from phonecluster.dashboard import DASHBOARD_HTML, DashboardHTTPServer
 from phonecluster.master import JobSpec, MasterController, NodeSnapshot
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APPS_DIR = REPO_ROOT / "apps"
@@ -71,12 +75,6 @@ def _local_lan_ip() -> str:
         return ""
     finally:
         probe.close()
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 class TestAppSecrets(unittest.TestCase):

@@ -13,6 +13,9 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
+
 APPS_DIR = Path(__file__).resolve().parent.parent / "scripts" / "apps"
 SERVICES = (
     "air_quality_hub", "canbus_analyzer", "dsp_workbench", "printfarm_ai_node", "printfarm_fleet_ai",
@@ -28,12 +31,6 @@ LOOPBACK_MAIN = (
     "sys.argv = [sys.argv[1]]\n"
     "runpy.run_path(sys.argv[0], run_name='__main__')\n"
 )
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _wakeups(pid: int) -> int:

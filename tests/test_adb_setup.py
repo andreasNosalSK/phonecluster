@@ -15,7 +15,6 @@ import io
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import tarfile
@@ -48,14 +47,9 @@ from phonecluster.adb_setup import (  # noqa: E402
 )
 from phonecluster.config import ClusterConfig, NodeConfig, load_config, save_config  # noqa: E402
 from phonecluster.usbhub import probe_adb_device_profile  # noqa: E402
+from free_ports import free_port as _free_port  # noqa: E402
 
 ALL_APPS = ["com.termux", "com.termux.boot", "com.termux.api"]
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _fast_sleep(sec: float) -> None:

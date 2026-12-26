@@ -19,6 +19,10 @@ from unittest import mock
 
 from phonecluster import serial_bridge as sb
 from phonecluster.usb_hardening import generate_usb_isolation_rules
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 BY_ID = "usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_1234-if00-port0"
 
@@ -30,12 +34,6 @@ def _wait(pred, timeout: float = 10.0) -> bool:
             return True
         time.sleep(0.01)
     return pred()
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _recv_exact(sock: socket.socket, n: int, timeout: float = 10.0) -> bytes:

@@ -8,7 +8,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import socket
 import subprocess
 import tempfile
 import threading
@@ -37,12 +36,10 @@ from phonecluster.gateway import (
 )
 from phonecluster.master import MasterController
 from phonecluster.state_vault import is_code_only_relpath
+import sys
 
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 
 class TestPhase2GatewayCliDashboardDoctorIntegration(unittest.TestCase):

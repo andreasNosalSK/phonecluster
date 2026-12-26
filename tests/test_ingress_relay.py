@@ -25,11 +25,8 @@ from phonecluster.config import IngressRouteConfig
 from phonecluster.ingress import TcpIngressProxy
 from phonecluster.tls_ca import build_ingress_server_ssl_context, init_local_cluster_ca
 
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port as _free_port  # noqa: E402
 
 
 def _make_route(port: int, target_port: int, *, tls: bool = False, max_connections: int = 32) -> IngressRouteConfig:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
 
 import fake_adb  # noqa: E402
+from free_ports import free_port as _free_port  # noqa: E402
 
 from phonecluster import autostart  # noqa: E402
 from phonecluster.adb_setup import AdbSetupError  # noqa: E402
@@ -32,12 +32,6 @@ from phonecluster.ssh_setup import (  # noqa: E402
     parse_target,
     setup_linux_phone,
 )
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _probe(home: Path, **over: str) -> str:
