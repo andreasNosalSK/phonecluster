@@ -704,6 +704,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_a_question_about_versions_goes_away_when_they_change(self):
         modal = self.open_apps_with_upgrades(rollback={"version": "16.1", "warnings": []}, running_version="16.2", target_version="16.3")
+        expect(self.page.locator(".upg-mark")).to_have_count(1)  # the list of updates has arrived
         self.page.evaluate("() => { openUpgradeDialog('db'); }")
         row = self.get_json["/api/apps/upgrades"]["apps"][0]
         for change in ({"rollback": {"version": "15.0", "warnings": []}}, {"rollback": None}):
