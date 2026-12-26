@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -719,7 +720,7 @@ class AppBackupManager:
             if self._is_stateful(app) and data_files == 0:
                 result["warnings"] = list(result.get("warnings") or []) + [
                     f"'{app}' keeps data but no data files were found; check its persistent folder on {node_id}"]
-        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+        except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
             result["error"] = str(exc)
 
         def _apply(entry: dict[str, Any]) -> None:
@@ -849,7 +850,7 @@ class AppBackupManager:
                 expect_files=apol.expect_files, container_check=self._container_check(app, apol),
             ))
             res["checks"].insert(0, "checksum matches the one recorded at backup time")
-        except (ValueError, OSError, RuntimeError) as exc:
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             res["ok"] = False
             res["error"] = str(exc)
             if str(exc).startswith("Container test:"):

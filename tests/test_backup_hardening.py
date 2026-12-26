@@ -354,6 +354,25 @@ class AppBackupTests(OffsiteFixture):
         self.assertIn(good[1], kept)
         self.assertTrue(Path(kept[good[1]]["path"]).is_file())
 
+    def test_encryption_that_hangs_is_recorded_as_a_failure(self):
+        """Otherwise the job starts again each minute, and `pc backup status` shows nothing."""
+        self.ctrl.config.auto_update.encrypt_backups = True
+        self.place("db", "w1", dict(self.DATA))
+        openssl = self.root / "openssl"
+        openssl.write_text("#!/bin/sh\nexec sleep 60\n")
+        openssl.chmod(0o755)
+        with mock.patch("shutil.which", return_value=str(openssl)), \
+                mock.patch("phonecluster.state_vault._OPENSSL_TIMEOUT_SEC", 0.2):
+            res = self.backups.run_backup("db")
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["error"])
+        self.assertEqual(self.entry()["last_attempt_at"], int(self.clock()))
+        self.backup()
+        with mock.patch("shutil.which", return_value=str(openssl)), \
+                mock.patch("phonecluster.state_vault._OPENSSL_TIMEOUT_SEC", 0.2):
+            res = self.backups.run_verify("db")
+        self.assertIn("timed out", res["error"])
+
     def test_file_names_with_spaces_at_the_end_come_back_unchanged(self):
         """macOS, for example, stores folder icons as "Icon\\r"."""
         names = {"docker-data/Icon\r", "docker-data/a ", "docker-data/a", "docker-data/b\n"}
