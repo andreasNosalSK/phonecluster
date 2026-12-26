@@ -7636,7 +7636,7 @@ input:focus+.file-drop{outline:3px solid var(--gold);outline-offset:2px;}
 #full .none{position:absolute;left:0;right:0;top:46%;text-align:center;}
 #toast{position:fixed;z-index:60;left:12px;right:12px;bottom:80px;margin:auto;max-width:520px;background:var(--ink);color:var(--bg);border-radius:12px;padding:12px 16px;overflow-wrap:anywhere;box-shadow:0 8px 30px rgba(0,0,0,.4);}
 #toast:empty{display:none;}
-@media (max-width:859px){body:not(.lost) #live-say{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);}#live::before{margin:0 6px;}}
+@media (max-width:859px){.wants{display:grid;grid-template-columns:1fr 1fr;}.wants button{font-size:.92rem;line-height:1.25;overflow-wrap:anywhere;}body:not(.lost) #live-say{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);}#live::before{margin:0 6px;}}
 @media (min-width:860px){
 body{padding-bottom:0;}
 header{padding-top:16px;}
@@ -8356,7 +8356,7 @@ main{padding-top:16px;}
     }
     var st = p.stats || {}, due = num(p.service_every_hours) > 0 && num(st.hours_since_service) >= p.service_every_hours;
     var warn = state === "offline" ? (t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
-      : ai.is_failure && live ? "The AI sees a problem: " + (ai.label || "failure") + ". Look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
+      : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? "The AI sees a problem: " + (ai.label || "failure") + ". Look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
     put(h.warn, warn); show(h.warn, !!warn);
 
     // The one thing to do now
@@ -8693,7 +8693,7 @@ main{padding-top:16px;}
     show($("h-csv"), true);
     $("h-say").textContent = "No prints yet. Every print that ends shows up here.";
     show($("h-say"), !items.length); show(box, items.length > 0);
-    var tiles = [["prints", "Prints", t.prints], ["ok", "Finished", t.prints ? Math.round((t.finished || 0) / t.prints * 100) + " %" : ""], ["hours", "Hours", num(t.hours) !== null ? Math.round(t.hours) : ""],
+    var tiles = [["prints", "Prints", t.prints], ["ok", "Finished", t.prints ? Math.round((t.finished || 0) / t.prints * 100) + " %" : ""], ["hours", "Hours", num(t.hours) !== null ? (t.hours < 10 ? Math.round(t.hours * 10) / 10 : Math.round(t.hours)) : ""],
       ["fil", "Filament", num(t.filament_grams) ? weight(t.filament_grams) : ""], ["cost", "Cost", num(t.cost) ? money(t.cost) : ""]];
     sync(box, tiles.filter(function(x){ return x[2] !== "" && x[2] !== undefined; }).map(function(x){ return { id: x[0], n: x[1], v: x[2] }; }), function(){ return add(el("div"), el("b"), el("span", "soft")); },
       function(n, x){ put(n.children[0], x.v); put(n.children[1], x.n); });
