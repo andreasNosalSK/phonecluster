@@ -54,7 +54,7 @@ import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 # ---------------------------------------------------------------------------
 # Global Limits & Constants
@@ -81,6 +81,7 @@ BAMBU_MAX_PACKET_BYTES = 1024 * 1024
 BAMBU_CANCELLED = 0x0300400C  # print_error after someone stopped the print
 FRAME_DIFF_BYTES = 8192
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_PIECE_BYTES = 256 * 1024
 REDACTED_VALUE = "***REDACTED***"
 
 ALLOWED_UPLOAD_EXTENSIONS = (".gcode.3mf", ".bgcode", ".gcode", ".3mf", ".gco")
@@ -783,12 +784,39 @@ def parse_multipart_form_data(
     return fields, files
 
 
+class _UploadBody:
+    """A request body made of parts that stay where they are: a 60 MB file is not copied to be sent.
+
+    It goes out in pieces, so the time limit of a request is one for each piece and not for the whole file.
+    """
+
+    def __init__(self, parts: list[Any]) -> None:
+        self._parts = [memoryview(part) for part in parts]
+
+    def __len__(self) -> int:
+        return sum(len(part) for part in self._parts)
+
+    def __iter__(self) -> Iterator[memoryview]:
+        for part in self._parts:
+            for start in range(0, len(part), UPLOAD_PIECE_BYTES):
+                yield part[start : start + UPLOAD_PIECE_BYTES]
+
+    def __bytes__(self) -> bytes:
+        return b"".join(self._parts)
+
+
 def build_multipart_form_data(
     fields: dict[str, str],
     files: list[tuple[str, str, bytes, str]],
 ) -> tuple[str, bytes]:
     """Build a valid RFC 7578 multipart/form-data payload using stdlib only."""
+    ctype, body = _multipart_body(fields, files)
+    return ctype, bytes(body)
+
+
+def _multipart_body(fields: dict[str, str], files: list[tuple[str, str, Any, str]]) -> tuple[str, _UploadBody]:
     boundary = f"----PhoneClusterForm{secrets.token_hex(12)}"
+    parts: list[Any] = []
     out = bytearray()
     b_bytes = boundary.encode("ascii")
 
@@ -808,11 +836,12 @@ def build_multipart_form_data(
             f'Content-Disposition: form-data; name="{safe_f}"; filename="{safe_fn}"\r\n'.encode("utf-8")
         )
         out.extend(f"Content-Type: {safe_mime}\r\n\r\n".encode("utf-8"))
-        out.extend(data)
-        out.extend(b"\r\n")
+        parts.extend((out, data))
+        out = bytearray(b"\r\n")
 
     out.extend(b"--" + b_bytes + b"--\r\n")
-    return f"multipart/form-data; boundary={boundary}", bytes(out)
+    parts.append(out)
+    return f"multipart/form-data; boundary={boundary}", _UploadBody(parts)
 
 
 def _parse_duration_to_seconds(text: str) -> int | None:
@@ -2934,7 +2963,7 @@ class MoonrakerDriver(BaseDriver):
     ) -> dict[str, Any]:
         safe_fn = validate_upload_filename(filename)
         base = _printer_base_url(printer, self.default_port)
-        ctype, body = build_multipart_form_data(
+        ctype, body = _multipart_body(
             {"print": "true" if start_print else "false"},
             [("file", safe_fn, data, "application/octet-stream")],
         )
@@ -3119,7 +3148,7 @@ class OctoPrintDriver(BaseDriver):
     ) -> dict[str, Any]:
         safe_fn = validate_upload_filename(filename)
         base = _printer_base_url(printer, self.default_port)
-        ctype, body = build_multipart_form_data(
+        ctype, body = _multipart_body(
             {"select": "true", "print": "true" if start_print else "false"},
             [("file", safe_fn, data, "application/octet-stream")],
         )
@@ -3326,11 +3355,15 @@ class PrusaLinkDriver(BaseDriver):
                 "Print-After-Upload": "?1" if start_print else "?0",
             },
         )
+        # A small request first: a login that is refused would otherwise cost sending the whole file a second time.
+        self.hub._http_call(
+            f"{base}/api/v1/status", headers=self._headers(printer), timeout=5.0, digest_user=d_user, digest_pass=d_pass
+        )
         ok, code, txt = self.hub._http_call(
             f"{base}/api/v1/files/{storage}/{quoted}",
             method="PUT",
             headers=hdrs,
-            body=data,
+            body=_UploadBody([data]),
             timeout=30.0,
             digest_user=d_user,
             digest_pass=d_pass,
@@ -3436,7 +3469,7 @@ class BambuLanDriver(BaseDriver):
                 ftp.login("bblp", access_code)
                 ftp.prot_p()
                 remote_path = f"/{safe_fn}"
-                ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data))
+                ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data), blocksize=65536)
                 ftp.quit()
             finally:
                 try:
@@ -3554,8 +3587,8 @@ class ElegooSdcpDriver(BaseDriver):
 
         offset = 0
         while offset < total_size or (total_size == 0 and chunks_sent == 0):
-            chunk = data[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
-            ctype, body = build_multipart_form_data(
+            chunk = memoryview(data)[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
+            ctype, body = _multipart_body(
                 {
                     "S-File-MD5": file_md5,
                     "Check": "1",
@@ -3694,7 +3727,7 @@ class SnapmakerV1Driver(BaseDriver):
         tok = self._token(printer)
         q = f"?token={urllib.parse.quote(tok)}" if tok else ""
         fields = {"token": tok} if tok else {}
-        ctype, body = build_multipart_form_data(fields, [("file", safe_fn, data, "application/octet-stream")])
+        ctype, body = _multipart_body(fields, [("file", safe_fn, data, "application/octet-stream")])
         ok, code, txt = self.hub._http_call(
             f"{base}/api/v1/upload{q}",
             method="POST",
@@ -3812,7 +3845,7 @@ class FlashForgeDriver(BaseDriver):
         host, _tcp_port = _printer_host_port(printer, self.default_port)
         up_port = int(printer.get("upload_port") or 8898)
         url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
-        ctype, body = build_multipart_form_data(
+        ctype, body = _multipart_body(
             {},
             [("gcodeFile", safe_fn, data, "application/octet-stream")],
         )
@@ -4073,7 +4106,7 @@ class DuetRrfDriver(BaseDriver):
             f"{base}/rr_upload?name={dest}",
             method="POST",
             headers={"Content-Type": "application/octet-stream"},
-            body=data,
+            body=_UploadBody([data]),
             timeout=30.0,
         )
         try:
@@ -4408,10 +4441,13 @@ class PrintFarmHub:
         hdrs = dict(headers or {})
         if basic_hdr and "Authorization" not in hdrs:
             hdrs["Authorization"] = basic_hdr
+        if isinstance(body, _UploadBody):
+            hdrs["Content-Length"] = str(len(body))
         extra_sec = (digest_pass,) if digest_pass else ()
         if self._http_client_override is not None:
             try:
-                code, txt = self._http_client_override(method, clean_url, hdrs, body, timeout)
+                raw_body = bytes(body) if isinstance(body, _UploadBody) else body
+                code, txt = self._http_client_override(method, clean_url, hdrs, raw_body, timeout)
                 return (200 <= int(code) < 300), int(code), str(txt)
             except Exception as exc:
                 return False, 0, scrub_text(str(exc), extra_sec)[:200]

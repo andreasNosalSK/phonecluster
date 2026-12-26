@@ -753,5 +753,71 @@ class TestMoonrakerTime(DriverTest):
         self.assertEqual([tool["id"] for tool in self.poll()["toolheads"]], ["T0"])
 
 
+class TestUploads(DriverTest):
+    DATA = bytes(range(256)) * (8 * MB // 256) + b"end"
+
+    def test_the_file_arrives_whole_and_is_not_copied(self) -> None:
+        form = hub_mod.build_multipart_form_data
+        cases: tuple[tuple[Any, dict[str, Any], Any], ...] = (
+            (FakeDuet, {}, None),
+            (FakePrusaLink, {"api_key": FakePrusaLink.password}, None),
+            (FakeMoonraker, {}, ({"print": "false"}, "file")),
+            (FakeOctoPrint, {}, ({"select": "true", "print": "false"}, "file")),
+            (FakeSnapmaker, {}, ({}, "file")),
+        )
+        for kind, printer, fields in cases:
+            with self.subTest(driver=kind.driver), mock.patch.object(hub_mod.secrets, "token_hex", return_value="b" * 24):
+                fake = self.start(kind, **printer)
+                record = self.hub._get_printer_internal("p1")
+                tracemalloc.start()
+                try:
+                    result = self.hub.drivers[kind.driver].upload(record, "a.gcode", self.DATA)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertTrue(result["ok"], result)
+                sent = self.DATA if fields is None else form(fields[0], [(fields[1], "a.gcode", self.DATA, "application/octet-stream")])[1]
+                self.assertEqual((fake.body_size, fake.body_sha), (len(sent), hashlib.sha256(sent).hexdigest()))
+                self.assertLess(peak, 2 * MB)
+
+    def test_elegoo_gets_all_pieces_in_order(self) -> None:
+        fake = self.start(FakeElegoo)
+        got = bytearray()
+
+        def answer(_method: str, _path: str, headers: dict[str, str], _body: bytes) -> Any:
+            got.extend(self.pieces.pop(0))
+            return 200, {}, {"code": "000000", "success": True}
+
+        self.pieces: list[bytes] = []
+        real = hub_mod._multipart_body
+
+        def noted(fields: dict[str, str], files: list[Any]) -> Any:
+            self.assertEqual(int(fields["Offset"]), sum(len(piece) for piece in self.pieces) + len(got))
+            self.pieces.append(bytes(files[0][2]))
+            return real(fields, files)
+
+        with mock.patch.object(fake, "answer", answer), mock.patch.object(hub_mod, "_multipart_body", noted):
+            result = self.hub.drivers["elegoo_sdcp"].upload(self.hub._get_printer_internal("p1"), "a.gcode", self.DATA)
+        self.assertEqual((result["ok"], result["chunks"], bytes(got) == self.DATA), (True, 9, True))
+
+    def test_the_form_can_be_read_back(self) -> None:
+        ctype, body = hub_mod.build_multipart_form_data({"print": "true"}, [("file", "a b.gcode", self.DATA, "application/octet-stream")])
+        fields, files = hub_mod.parse_multipart_form_data(ctype, body)
+        self.assertEqual((fields, files["file"]["filename"], files["file"]["data"] == self.DATA), ({"print": "true"}, "a b.gcode", True))
+
+    def test_a_file_is_not_sent_just_to_be_refused(self) -> None:
+        fake = self.start(FakePrusaLink, api_key=FakePrusaLink.password)
+        self.assertTrue(self.hub.handle_upload("p1", "a.gcode", b"G28\n" * 1000, start_print=True)["print_started"])
+        self.assertEqual([method for method, _path in fake.requests], ["GET", "GET", "PUT"])
+
+    def test_a_slow_printer_has_as_long_as_it_needs(self) -> None:
+        fake = self.start(FakeDuet)
+        fake.slow = lambda _received: time.sleep(0.012)  # 128 blocks: longer than the time limit in all, never at once
+        ok, code, text = self.hub._http_call(
+            f"http://127.0.0.1:{fake.port}/rr_upload?name=a", method="POST", body=hub_mod._UploadBody([self.DATA]), timeout=1.0
+        )
+        self.assertEqual((ok, code), (True, 200), text)
+
+
 if __name__ == "__main__":
     unittest.main()
