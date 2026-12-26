@@ -367,6 +367,7 @@ class UsbFreezeWatchdog:
         self._is_node_intentionally_off = is_node_intentionally_off
         self._adb_rndis_hook = adb_rndis_hook
         self._now_fn = now_fn or time.time
+        self._elapsed_fn = now_fn or time.monotonic  # a clock that is set back must not stop the resets for hours
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -557,7 +558,7 @@ class UsbFreezeWatchdog:
             return ev
 
         # Safety Interlock 4: Cooldown + rolling 1-hour max resets cap
-        now = float(self._now_fn())
+        now = float(self._elapsed_fn())
         with self._lock:
             last_ts = self._last_reset_ts.get(node.id, 0.0)
             if not force and last_ts > 0 and (now - last_ts) < float(cfg.cooldown_sec):
