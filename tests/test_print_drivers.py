@@ -425,6 +425,11 @@ class DriverTest(unittest.TestCase):
         self.addCleanup(self.hub.delete_printer, "p1")
         return self.fake
 
+    def upload(self, filename: str, data: bytes, *, start_print: bool) -> dict[str, Any]:
+        """Through the driver alone: the hub itself first asks a printer whether it is free."""
+        printer = self.hub._get_printer_internal("p1")
+        return self.hub.drivers[printer["driver"]].upload(printer, filename, data, start_print=start_print)
+
     def poll(self) -> dict[str, Any]:
         result = self.hub.poll_printer("p1")
         self.assertTrue(result["ok"], result)
@@ -475,7 +480,7 @@ class TestKeptConnections(DriverTest):
         self.poll()
         fake.requests.clear()
         with mock.patch.object(fake, "answer", return_value=None):
-            self.assertFalse(self.hub.handle_upload("p1", "a.gcode", b"G28\n", start_print=True)["ok"])
+            self.assertFalse(self.upload("a.gcode", b"G28\n", start_print=True)["ok"])
         self.assertEqual(len(fake.requests), 1)
 
     def test_closed_when_the_printer_is_removed_or_gets_another_address_or_driver(self) -> None:
@@ -606,7 +611,7 @@ class TestDuet(DriverTest):
     def test_an_upload_the_printer_could_not_store_is_not_started(self) -> None:
         fake = self.start(FakeDuet)
         fake.upload_err = 1
-        result = self.hub.handle_upload("p1", "a.gcode", b"G28\n", start_print=True)
+        result = self.upload("a.gcode", b"G28\n", start_print=True)
         self.assertEqual((result["ok"], result["print_started"]), (False, False))
         self.assertEqual(len(fake.requests), 1)
 
@@ -815,7 +820,7 @@ class TestUploads(DriverTest):
 
     def test_a_file_is_not_sent_just_to_be_refused(self) -> None:
         fake = self.start(FakePrusaLink, api_key=FakePrusaLink.password)
-        self.assertTrue(self.hub.handle_upload("p1", "a.gcode", b"G28\n" * 1000, start_print=True)["print_started"])
+        self.assertTrue(self.upload("a.gcode", b"G28\n" * 1000, start_print=True)["print_started"])
         self.assertEqual([method for method, _path in fake.requests], ["GET", "GET", "PUT"])
 
     def test_a_slow_printer_has_as_long_as_it_needs(self) -> None:

@@ -4423,7 +4423,7 @@ def _csv_cell(val: Any) -> Any:
     return f"'{val}" if isinstance(val, str) and val.lstrip()[:1] in {"=", "+", "-", "@"} else val
 
 
-UPLOAD_PIECE_BYTES = 64 * 1024
+ARRIVING_PIECE_BYTES = 64 * 1024
 UPLOAD_HEAD_BYTES = 4 * 1024 * 1024  # slicers write pictures and settings at the start of a file
 UPLOAD_TAIL_BYTES = 256 * 1024  # or at its end
 MAX_THUMBNAILS = 300
@@ -4563,7 +4563,7 @@ def _file_for_details(filename: str, path: Path) -> bytes:
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
-        for piece in iter(lambda: fh.read(UPLOAD_PIECE_BYTES), b""):
+        for piece in iter(lambda: fh.read(ARRIVING_PIECE_BYTES), b""):
             digest.update(piece)
     return digest.hexdigest()
 
@@ -8451,7 +8451,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
         def _read_to(self, sink: _UploadToDisk, size: int) -> bool:
             while size > 0:
-                piece = self.rfile.read(min(size, UPLOAD_PIECE_BYTES))
+                piece = self.rfile.read(min(size, ARRIVING_PIECE_BYTES))
                 if not piece:
                     return False
                 sink.write(piece)
