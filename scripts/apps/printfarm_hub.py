@@ -7458,858 +7458,1599 @@ class PrintFarmHub:
 # ---------------------------------------------------------------------------
 
 _WEB_UI_HTML = """<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PhoneCluster PrintFarm Hub</title>
+<meta name="color-scheme" content="dark light">
+<title>Print lab</title>
 <style>
-:root{--bg:#0b0f14;--panel:#131922;--panel2:#1a2230;--border:#293548;--text:#e6edf3;--muted:#8b949e;--accent:#2f81f7;--ok:#2ea043;--warn:#d29922;--err:#f85149;--pill:#21262d;}
+/* Gold is the colour of a print bed, and here it always means: this is for you to do. */
+:root{color-scheme:dark;--bg:#14191b;--card:#1d2427;--in:#273034;--line:#3b474c;--edge:#6f7f85;--ink:#eef2f1;--soft:#adb9bc;--key:#e9b84f;--key-ink:#211703;--gold:#f0c566;
+--go:#79d2bd;--bad:#ff9c8e;--bad-fill:#c0392b;--room:#39464b;--room2:#2b3539;--frame:#8d9ca1;--plain:#9fb0b5;--grid:rgba(255,255,255,.05);--hot:#ff8a4c;}
+[data-theme=light]{color-scheme:light;--bg:#e6ebeb;--card:#fafcfb;--in:#edf1f1;--line:#c6d0d1;--edge:#77878c;--ink:#182022;--soft:#4b5a5f;--key:#e3ad3b;--key-ink:#211703;--gold:#7a5200;
+--go:#0b6656;--bad:#a92a1d;--bad-fill:#b3301f;--room:#d3dcdd;--room2:#bfcbcd;--frame:#5b6b70;--plain:#7d8f95;--grid:rgba(20,40,45,.07);--hot:#c94a10;}
 *{box-sizing:border-box;}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);font-size:14px;}
-header{background:var(--panel);border-bottom:1px solid var(--border);padding:14px 20px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;}
-.brand{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
-.brand h1{margin:0;font-size:18px;letter-spacing:.3px;}
-.pills{display:flex;flex-wrap:wrap;gap:6px;}
-.pill{background:var(--pill);border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600;}
-.pill.ok{border-color:var(--ok);color:#7ee787;}
-.pill.warn{border-color:var(--warn);color:#f2cc60;}
-.pill.err{border-color:var(--err);color:#ff7b72;}
-.pill.accent{border-color:var(--accent);color:#79c0ff;}
-.authbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
-input,select,button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px;}
-button{cursor:pointer;font-weight:600;}
-button:hover{border-color:var(--accent);}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff;}
-button.danger{background:#6e1a1a;border-color:var(--err);color:#ffdcd7;}
-button.warn{background:#5a4109;border-color:var(--warn);color:#fff2cc;}
-button.small{padding:4px 8px;font-size:12px;}
-nav{background:var(--panel);border-bottom:1px solid var(--border);padding:0 20px;display:flex;gap:4px;overflow-x:auto;}
-.tab-btn{background:transparent;border:none;border-bottom:2px solid transparent;border-radius:0;padding:10px 14px;color:var(--muted);font-weight:600;}
-.tab-btn.active{color:var(--text);border-bottom-color:var(--accent);}
-main{padding:18px 20px;max-width:1440px;margin:0 auto;}
-.view{display:none;}
-.view.active{display:block;}
-.toast{position:fixed;bottom:16px;right:16px;background:var(--panel2);border:1px solid var(--accent);padding:10px 14px;border-radius:8px;max-width:420px;display:none;z-index:99;}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px;}
-.cam-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(400px,1fr));gap:14px;}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:10px;}
-.card-info{display:contents;}
-.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;}
-.card-title{font-weight:700;font-size:15px;}
-.muted{color:var(--muted);font-size:12px;}
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;}
-.metric{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:7px 9px;}
-.metric-lbl{font-size:11px;color:var(--muted);}
-.metric-val{font-size:15px;font-weight:700;margin-top:2px;}
-.prog-wrap{background:var(--panel2);border:1px solid var(--border);border-radius:999px;height:10px;overflow:hidden;}
-.prog-bar{background:var(--accent);height:100%;width:0%;transition:width .3s;}
-.snap{width:100%;height:190px;object-fit:cover;border-radius:6px;background:#05070a;border:1px solid var(--border);}
-.cam-snap{width:100%;height:260px;object-fit:cover;border-radius:6px;background:#05070a;border:1px solid var(--border);}
-.btn-row{display:flex;flex-wrap:wrap;gap:6px;}
-.codebox{background:#080c11;border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;word-break:break-all;}
-.form-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-bottom:12px;}
-.field{display:flex;flex-direction:column;gap:4px;}
-.field label{font-size:12px;color:var(--muted);}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;}
-th,td{padding:8px 10px;border-bottom:1px solid var(--border);text-align:left;font-size:12px;}
-th{background:var(--panel2);color:var(--muted);font-weight:600;}
-.preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin-top:12px;}
-.preset-card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px;cursor:pointer;display:flex;flex-direction:column;gap:4px;}
-.preset-card:hover,.preset-card.selected{border-color:var(--accent);background:var(--panel2);}
-.brand-bar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;}
-.section-box{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:16px;}
+[hidden]{display:none !important;}
+html{-webkit-text-size-adjust:100%;}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding-bottom:76px;-webkit-tap-highlight-color:transparent;}
+h1,h2,h3,p,ol,ul,figure{margin:0;padding:0;}
+ol,ul{list-style:none;}
+h2{font-size:1.3rem;line-height:1.25;}
+h3{font-size:1.06rem;line-height:1.3;overflow-wrap:anywhere;}
+a{color:inherit;}
+.soft{color:var(--soft);font-size:.9rem;}
+.num{font-variant-numeric:tabular-nums;}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;}
+:focus{outline:3px solid var(--gold);outline-offset:2px;}
+:focus:not(:focus-visible){outline:none;}
+.skip{position:absolute;left:-999px;top:8px;z-index:40;background:var(--key);color:var(--key-ink);padding:11px 16px;border-radius:10px;}
+.skip:focus{left:8px;}
+
+button,.btn{font:inherit;font-weight:600;color:var(--ink);background:var(--in);border:1px solid var(--edge);border-radius:10px;min-height:44px;min-width:44px;padding:8px 14px;cursor:pointer;touch-action:manipulation;text-align:center;}
+.btn{display:inline-block;text-decoration:none;line-height:1.6;}
+button:hover,.btn:hover{border-color:var(--ink);}
+button:active{transform:translateY(1px);}
+button:disabled{opacity:.55;cursor:default;}
+button.main{background:var(--key);border-color:var(--key);color:var(--key-ink);}
+button.bad{color:var(--bad);border-color:var(--bad);}
+button.bad.sure{background:var(--bad-fill);border-color:var(--bad-fill);color:#fff;}
+button.quiet{background:none;}
+input,select{font:inherit;color:var(--ink);background:var(--in);border:1px solid var(--edge);border-radius:10px;min-height:44px;width:100%;padding:8px 12px;}
+input[type=checkbox]{width:24px;min-height:24px;height:24px;margin:0 10px 0 0;flex:none;accent-color:var(--key);}
+input::placeholder{color:var(--soft);opacity:1;}
+label.f{display:block;}
+label.f>span,.f>label{display:block;font-size:.9rem;color:var(--soft);margin-bottom:4px;}
+label.tick{display:flex;align-items:center;min-height:44px;}
+.fields{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:14px;align-items:end;}
+.row{display:flex;flex-wrap:wrap;align-items:center;margin:-4px;}
+.row>*{margin:4px;}
+.row>.grow{flex:1 1 auto;}
+.between{display:flex;justify-content:space-between;align-items:baseline;}
+.between>*+*{margin-left:12px;}
+
+header{display:flex;align-items:center;justify-content:space-between;max-width:1720px;margin:0 auto;padding:12px 16px 4px;}
+.brand{display:flex;align-items:center;min-width:0;flex:1 1 auto;}
+.brand svg{width:38px;height:38px;flex:none;margin-right:10px;}
+.brand h1{font-size:1.22rem;line-height:1.2;letter-spacing:-.01em;}
+.brand p{font-size:.9rem;color:var(--soft);}
+#live{background:none;border-color:transparent;font-weight:500;font-size:.9rem;color:var(--soft);padding:8px;}
+#live::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--go);margin-right:8px;}
+.lost #live{color:var(--bad);max-width:46%;text-align:right;}
+.lost #live::before{background:var(--bad);}
+.lost #fleet,.lost #cams{opacity:.5;}
+nav{position:fixed;z-index:20;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(5,1fr);padding-bottom:env(safe-area-inset-bottom,0);}
+nav a{display:block;position:relative;text-align:center;text-decoration:none;color:var(--soft);font-size:.8rem;font-weight:600;padding:7px 0 9px;min-height:60px;}
+nav svg{display:block;width:26px;height:26px;margin:0 auto 2px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;}
+nav a[aria-current]{color:var(--ink);}
+nav a[aria-current]::before{content:"";position:absolute;top:-1px;left:22%;right:22%;height:3px;border-radius:0 0 3px 3px;background:var(--key);}
+nav b{position:absolute;top:4px;left:50%;margin-left:8px;min-width:19px;height:19px;border-radius:10px;background:var(--key);color:var(--key-ink);font-size:.74rem;line-height:19px;padding:0 5px;}
+main{max-width:1720px;margin:0 auto;padding:10px 16px 24px;}
+main>section>h2{margin:0 0 12px;}
+.box{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:16px;}
+.box>h2,.box>h3{margin-bottom:10px;}
+.box>*+*{margin-top:12px;}
+.box>.sr+*{margin-top:0;}
+.notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;border:1px solid var(--gold);background:var(--card);border-radius:14px;padding:8px 14px;margin:0 0 14px;}
+.notice>*{margin:4px 0;}
+.notice form{display:flex;flex:1 1 280px;max-width:520px;}
+.notice form button{margin-left:8px;flex:none;}
+.notice p{flex:1 1 240px;margin-right:12px;}
+.wants{margin:0 0 12px;}
+.wants button{padding:8px 12px;border-color:var(--gold);color:var(--gold);background:var(--card);}
+
+#fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px;}
+.card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;contain:content;content-visibility:auto;contain-intrinsic-size:1px 620px;contain-intrinsic-size:auto 620px;}
+.card[data-state=printing]{--tone:var(--go);}
+.card[data-state=paused],.card[data-state=complete]{--tone:var(--gold);}
+.card[data-state=failed]{--tone:var(--bad);}
+.card.drop{outline:3px dashed var(--gold);outline-offset:-3px;}
+.card .in{padding:12px 16px 14px;flex:1 1 auto;display:flex;flex-direction:column;}
+.card .in>*+*{margin-top:10px;}
+.top{padding:13px 16px 9px;display:flex;justify-content:space-between;align-items:baseline;}
+.state{flex:none;margin-left:10px;font-weight:650;font-size:.92rem;color:var(--tone);}
+.state::before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;background:var(--tone);}
+.card[data-state=offline] .state::before,.card[data-state=idle] .state::before{background:none;box-shadow:inset 0 0 0 2px var(--tone);}
+.stage{position:relative;overflow:hidden;background-color:var(--room2);background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);background-size:18px 18px;background-position:center;}
+.stage::before{content:"";display:block;padding-top:66%;}
+.stage>*{position:absolute;}
+.scene{left:0;top:0;width:100%;height:100%;}
+.card[data-state=offline] .scene,.card[data-state=offline] .head{opacity:.45;}
+.head{left:43.333%;width:13.333%;height:auto;margin-top:0;}
+/* The head moves once with every answer of the hub. A movement that never ends cost ten times as much power. */
+.card[data-state=printing] .head{transition:transform 1.3s ease-in-out;will-change:transform;}
+.stage .cam{left:0;top:0;width:100%;height:100%;object-fit:cover;background:#0b0e0f;}
+.stage .none{left:0;right:0;top:44%;text-align:center;color:#c4ced0;}
+.stage .swap{right:6px;bottom:6px;padding:9px;background:var(--card);border-color:var(--line);}
+.swap svg{display:block;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;}
+.fr{fill:none;stroke:var(--frame);stroke-width:5;stroke-linejoin:round;stroke-linecap:round;}
+.thin{fill:none;stroke:var(--frame);stroke-width:1.6;}
+.room{fill:var(--room);}
+.bed{fill:#d9a441;stroke:#6b4a10;stroke-width:.8;}
+.glow{fill:var(--hot);}
+.rows path{fill:none;stroke-width:3.1;stroke-linecap:round;}
+.rows .rim{stroke:var(--frame);stroke-width:4.4;opacity:.55;}
+.ghost{fill:none;stroke:var(--frame);stroke-width:1.2;stroke-linecap:round;opacity:.5;}
+.tool{fill:var(--frame);}
+.tool.lit{fill:var(--ink);}
+.pct{font-size:3.1rem;line-height:1;font-weight:700;letter-spacing:-.045em;font-variant-numeric:tabular-nums;}
+.pct small{font-size:1.4rem;letter-spacing:0;margin-left:2px;font-weight:600;}
+.when{text-align:right;line-height:1.3;}
+.when b{display:block;font-size:1.06rem;}
+.strand{height:10px;border-radius:6px;background:var(--in);box-shadow:inset 0 0 0 1px var(--edge);overflow:hidden;}
+.strand i{display:block;height:100%;width:100%;border-radius:6px;background:var(--fil);box-shadow:inset 0 0 0 1px var(--edge);transform:translateX(-100%);}
+.file{overflow-wrap:anywhere;font-weight:600;}
+.file .soft{font-weight:400;display:block;}
+.bigkey{display:block;width:100%;min-height:72px;border-radius:14px;font-size:1.24rem;line-height:1.25;padding:10px 14px;}
+.bigkey span{display:block;font-size:.92rem;font-weight:500;overflow-wrap:anywhere;margin-top:2px;}
+.temps{display:flex;flex-wrap:wrap;margin:0 -14px -4px 0;}
+.temps>span{margin:0 14px 4px 0;white-space:nowrap;}
+.temps b{font-variant-numeric:tabular-nums;}
+.temps i{display:inline-block;width:12px;height:12px;border-radius:50%;box-shadow:0 0 0 1px var(--edge);margin-right:6px;vertical-align:-1px;}
+.warn{color:var(--bad);overflow-wrap:anywhere;}
+.keys{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;}
+.keys button{padding:6px;line-height:1.2;}
+.card>.in>.keys{grid-auto-columns:auto;}
+.keys.armed{display:block;}
+.keys.armed button{display:none;}
+.keys.armed button.sure{display:block;width:100%;min-height:56px;}
+.sureq{border:1px solid var(--bad);border-radius:12px;padding:12px;}
+.sureq .keys{margin-top:10px;}
+details>summary{cursor:pointer;min-height:44px;display:flex;align-items:center;font-weight:600;list-style:none;}
+details>summary::-webkit-details-marker{display:none;}
+details>summary::after{content:"";width:9px;height:9px;border:solid var(--soft);border-width:0 2px 2px 0;transform:rotate(45deg);margin:-4px 5px 0 auto;flex:none;}
+details[open]>summary::after{transform:rotate(-135deg);margin-top:4px;}
+.card .in>details{border-top:1px solid var(--line);margin-top:auto;margin-bottom:-8px;}
+.card .in>.last{flex:1 1 12px;min-height:12px;margin:0;}
+.card details>*+*{margin-top:10px;}
+.card details .soft{overflow-wrap:anywhere;}
+@media (min-width:760px){
+.solo #fleet{grid-template-columns:minmax(0,1100px);justify-content:center;}
+.solo .card{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,1fr);}
+.solo .top{grid-column:1/-1;}
+.solo .stage{align-self:start;}
+.solo .pct{font-size:4.4rem;}
+}
+
+.file-drop{display:block;border:2px dashed var(--edge);border-radius:14px;text-align:center;padding:22px 14px;cursor:pointer;overflow-wrap:anywhere;}
+.file-drop b{display:block;font-size:1.06rem;}
+.over .file-drop,.file-drop:hover{border-color:var(--gold);}
+input:focus+.file-drop{outline:3px solid var(--gold);outline-offset:2px;}
+.job{display:grid;grid-template-columns:auto 56px minmax(0,1fr);gap:4px 12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;margin-bottom:8px;position:relative;}
+.job.still{grid-template-columns:56px minmax(0,1fr);}
+.job.up{z-index:5;box-shadow:0 10px 30px rgba(0,0,0,.45);border-color:var(--gold);}
+.job .acts{grid-column:1/-1;}
+.grip{touch-action:none;cursor:grab;width:44px;min-height:56px;padding:0;background:none;border:0;margin:0 -8px 0 -8px;}
+.grip::before{content:"";display:block;width:18px;height:14px;margin:auto;background:linear-gradient(var(--soft) 2px,transparent 2px) 0 0/100% 6px;}
+.pic{width:56px;height:56px;border-radius:10px;background:var(--room);overflow:hidden;}
+.pic img,.pic svg{display:block;width:100%;height:100%;object-fit:contain;}
+.name{font-weight:600;overflow-wrap:anywhere;line-height:1.3;}
+.res{font-weight:650;}
+.res.finished{color:var(--go);}
+.res.failed{color:var(--bad);}
+@media (min-width:860px){
+.job{grid-template-columns:auto 56px minmax(0,1fr) auto;}
+.job.still{grid-template-columns:56px minmax(0,1fr) auto;}
+.job .acts{grid-column:auto;}
+}
+.sect{margin:22px 0 10px;}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:16px;}
+.tiles div{box-shadow:1px 1px 0 var(--line);padding:12px 14px;}
+.tiles b{display:block;font-size:1.6rem;line-height:1.2;font-variant-numeric:tabular-nums;letter-spacing:-.02em;}
+.lines>li{border-top:1px solid var(--line);padding:9px 0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;}
+.lines>li>:first-child{flex:1 1 200px;min-width:0;overflow-wrap:anywhere;margin-right:12px;}
+.code{font-family:ui-monospace,Consolas,monospace;font-size:.86rem;overflow-wrap:anywhere;}
+.say{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--in);border-radius:12px;padding:12px;}
+#cams{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr));gap:12px;}
+.shot{display:block;width:100%;padding:0;position:relative;overflow:hidden;border-radius:14px;background:#0b0e0f;border-color:var(--line);text-align:left;}
+.shot::before{content:"";display:block;padding-top:56.25%;}
+.shot img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;}
+.shot .cap{position:absolute;left:0;right:0;bottom:0;padding:24px 12px 9px;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.82));display:flex;justify-content:space-between;}
+.shot .none{position:absolute;left:0;right:0;top:42%;text-align:center;color:#c4ced0;}
+.noimg{visibility:hidden;}
+#full{position:fixed;z-index:50;left:0;top:0;right:0;bottom:0;background:#000;color:#fff;}
+#full img{width:100%;height:100%;object-fit:contain;}
+#full .bar{position:absolute;left:0;right:0;bottom:0;padding:30px 14px 14px;background:linear-gradient(transparent,rgba(0,0,0,.85));display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;}
+#full button{background:#1d2427;color:#eef2f1;border-color:#6f7f85;}
+#full .none{position:absolute;left:0;right:0;top:46%;text-align:center;}
+#toast{position:fixed;z-index:60;left:12px;right:12px;bottom:80px;margin:auto;max-width:520px;background:var(--ink);color:var(--bg);border-radius:12px;padding:12px 16px;overflow-wrap:anywhere;box-shadow:0 8px 30px rgba(0,0,0,.4);}
+#toast:empty{display:none;}
+@media (max-width:859px){.wants{display:grid;grid-template-columns:1fr 1fr;}.wants button{font-size:.92rem;line-height:1.25;overflow-wrap:anywhere;}body:not(.lost) #live-say{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);}#live::before{margin:0 6px;}}
+@media (min-width:860px){
+body{padding-bottom:0;}
+header{padding-top:16px;}
+nav{position:static;max-width:1720px;margin:0 auto;padding:0 16px;background:none;border:0;display:flex;}
+nav a{display:flex;align-items:center;min-height:48px;padding:6px 14px;font-size:1rem;border-radius:10px;}
+nav a:hover{color:var(--ink);}
+nav svg{width:22px;height:22px;margin:0 8px 0 0;}
+nav a[aria-current]::before{top:auto;bottom:0;left:14px;right:14px;border-radius:3px;}
+nav b{position:static;margin-left:8px;}
+main{padding-top:16px;}
+#toast{bottom:20px;}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none !important;}.head{transform:none !important;}}
 </style>
 </head>
 <body>
+<a class="skip" href="#main">Skip to the content</a>
 <header>
-  <div class="brand">
-    <h1>PhoneCluster PrintFarm Hub</h1>
-    <div class="pills" id="header-pills"></div>
-  </div>
-  <div class="authbar">
-    <input id="token-input" type="password" placeholder="Paste APP_API_TOKEN for controls" size="26">
-    <button id="token-save" class="small primary">Use Token</button>
-    <button id="token-clear" class="small">Clear</button>
-    <button id="refresh-btn" class="small">Refresh</button>
-  </div>
+  <div class="brand"><svg viewBox="0 0 38 38" aria-hidden="true"><path d="M12 3h14v9l-5 6h-4l-5-6z" fill="var(--frame)"/><path d="M7 24h24M5 29.5h28M7 35h24" stroke="var(--key)" stroke-width="3.6" stroke-linecap="round"/></svg>
+    <div><h1>Print lab</h1><p id="sum">Asking the printers</p></div></div>
+  <button id="live" type="button" title="Ask again now"><span id="live-say">Live</span></button>
 </header>
-<nav id="nav-tabs">
-  <button class="tab-btn active" data-tab="fleet">Fleet Overview</button>
-  <button class="tab-btn" data-tab="cameras">Camera Wall</button>
-  <button class="tab-btn" data-tab="slicer">OrcaSlicer &amp; Queue</button>
-  <button class="tab-btn" data-tab="ai">AI Vision Phones</button>
-  <button class="tab-btn" data-tab="add">Add Printer (Presets)</button>
+<nav aria-label="Main">
+  <a href="#printers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h16v18H4zM4 8h16M12 8v3M8 18h8M9.5 15h5"/></svg>Printers</a>
+  <a href="#queue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v5H4zM4 14h16M4 19h16"/></svg>Queue<b id="q-badge" hidden></b></a>
+  <a href="#history"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>History</a>
+  <a href="#cameras"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4l2-3h6l2 3h4v13H3z"/><circle cx="12" cy="13" r="4"/></svg>Cameras</a>
+  <a href="#settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>Settings</a>
 </nav>
-<main>
-  <section id="view-fleet" class="view active">
-    <div class="grid" id="fleet-grid"></div>
+<main id="main" tabindex="-1">
+  <div class="notice" id="lock" hidden>
+    <p id="lock-say">You can look. To control printers, enter the access token (APP_API_TOKEN).</p>
+    <form id="lock-form"><input type="text" name="username" value="printlab" autocomplete="username" hidden>
+      <input id="lock-token" type="password" aria-label="Access token" autocomplete="current-password" placeholder="Access token"><button class="main">Unlock</button></form>
+  </div>
+
+  <section id="v-printers" hidden>
+    <h2 class="sr">Printers</h2>
+    <div class="row wants" id="wants"></div>
+    <div id="fleet"></div>
+    <div class="box" id="empty" hidden><h2>No printers yet</h2>
+      <p>Add your first printer: choose its model, type its address in your network, done.</p>
+      <a class="btn" href="#settings" id="empty-add">Add a printer</a></div>
+    <div class="box" style="margin-top:16px"><div class="row"><h2 class="grow">Messages</h2><button type="button" id="brief">Sum up the workshop</button></div>
+      <p class="say" id="brief-out" hidden></p>
+      <ol class="lines" id="alerts"></ol><button type="button" id="alerts-all" class="quiet" hidden>Show all</button></div>
   </section>
-  <section id="view-cameras" class="view">
-    <div class="cam-grid" id="camera-grid"></div>
+
+  <section id="v-queue" hidden>
+    <h2>Queue</h2>
+    <form class="box" id="up">
+      <input class="sr" id="up-file" type="file" multiple accept=".gcode,.bgcode,.3mf,.gco">
+      <label class="file-drop" for="up-file"><b id="up-name">Choose sliced files, or drop them here</b><span class="soft">.gcode, .bgcode, .3mf or .gcode.3mf, up to 64 MB each</span></label>
+      <div class="fields">
+        <label class="f"><span>For</span><select id="up-printer"></select></label>
+        <label class="f" id="up-mode-f"><span>Then</span><select id="up-mode"><option value="queue=1">Add to the queue</option><option value="print=0">Only send it to the printer</option><option value="print=1">Send it and start printing now</option></select></label>
+        <label class="f" id="up-mat-f"><span>Needs material</span><select id="up-mat"></select></label>
+        <label class="f" id="up-model-f"><span>Needs printer model</span><select id="up-model"></select></label>
+      </div>
+      <label class="tick" id="up-clear-f" hidden><input type="checkbox" id="up-clear">The bed is clear and nobody is reaching into the printer</label>
+      <div class="row"><button class="main" id="up-go">Add to the queue</button><button type="button" id="up-stop" hidden>Stop sending</button></div>
+      <div id="up-prog" hidden><div class="strand" id="up-bar" role="progressbar" aria-label="Sending" aria-valuemin="0" aria-valuemax="100"><i></i></div><p class="soft num" id="up-say"></p></div>
+    </form>
+    <div id="q-wait-w"><h3 class="sect">Waiting</h3><ol id="q-wait"></ol><p class="soft" id="q-none">Nothing is waiting. Add a file above, or send one from OrcaSlicer.</p></div>
+    <div id="q-now-w"><h3 class="sect">On the printers</h3><ol id="q-now"></ol></div>
+    <div id="q-done-w"><h3 class="sect">Done</h3><ol id="q-done"></ol><button type="button" class="quiet" id="q-more" hidden>Show all</button></div>
   </section>
-  <section id="view-slicer" class="view">
-    <div class="section-box">
-      <h3>Direct File Upload (G-code / .bgcode / .3mf / .gcode.3mf)</h3>
-      <div class="form-grid">
-        <div class="field"><label for="up-printer">Target Printer</label><select id="up-printer"></select></div>
-        <div class="field"><label for="up-file">Sliced File (max 64 MB)</label><input id="up-file" type="file" accept=".gcode,.bgcode,.3mf,.gco"></div>
-        <div class="field"><label for="up-mode">Action</label>
-          <select id="up-mode">
-            <option value="upload">Upload Only</option>
-            <option value="print">Upload &amp; Start Print</option>
-            <option value="queue">Add to Print Queue</option>
-          </select>
-        </div>
-      </div>
-      <button id="up-submit" class="primary">Send File</button>
-    </div>
-    <div class="section-box">
-      <h3>OrcaSlicer Native Setup (Zero Plugins Required)</h3>
-      <p class="muted">In OrcaSlicer Printer Settings -&gt; Physical Printer -&gt; Host Type: select OctoPrint OR Klipper/Moonraker, paste the printer URL below, and set API Key to your PhoneCluster APP_API_TOKEN.</p>
-      <div id="orcaslicer-urls"></div>
-    </div>
-    <div class="section-box">
-      <h3>Print Queue</h3>
-      <table>
-        <thead><tr><th>Job ID</th><th>Printer</th><th>File</th><th>Metadata</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="queue-tbody"></tbody>
-      </table>
-    </div>
+
+  <section id="v-history" hidden>
+    <div class="row" style="margin-bottom:12px"><h2 class="grow">History</h2><label class="sr" for="h-who">Printer</label><select id="h-who" style="width:auto;max-width:200px"></select><a class="btn" id="h-csv" href="/api/history.csv" download>Download CSV</a></div>
+    <p class="box" id="h-say">Reading the history</p>
+    <div class="tiles" id="h-sum" hidden></div>
+    <ol id="h-list"></ol><button type="button" id="h-more" hidden>Show more</button>
   </section>
-  <section id="view-ai" class="view">
-    <div class="section-box">
-      <h3>Register Remote AI Vision Phone</h3>
-      <div class="form-grid">
-        <div class="field"><label for="aiw-url">AI Worker URL (LAN / WireGuard)</label><input id="aiw-url" placeholder="http://10.77.2.2:8181"></div>
-        <div class="field"><label for="aiw-name">Friendly Name</label><input id="aiw-name" placeholder="pixel-vision-node"></div>
-        <div class="field"><label for="aiw-kind">Worker Protocol</label>
-          <select id="aiw-kind">
-            <option value="printfarm-ai-node">printfarm-ai-node (/api/infer)</option>
-            <option value="printfarm-ai-watcher">printfarm-ai-watcher (/api/analyze)</option>
-            <option value="openai-vlm">openai-vlm (/v1/chat/completions)</option>
-          </select>
-        </div>
-        <div class="field"><label for="aiw-key">Worker API Key / Token (Optional)</label><input id="aiw-key" type="password" placeholder="Uses cluster default if blank"></div>
-      </div>
-      <div class="btn-row">
-        <button id="aiw-add" class="primary">Register AI Phone</button>
-        <button id="ai-briefing-btn">Request Advisory LLM Briefing</button>
-      </div>
-      <div id="ai-briefing-out" class="codebox" style="margin-top:10px;display:none;"></div>
-    </div>
-    <div class="section-box">
-      <h3>Active AI Vision Workers</h3>
-      <table>
-        <thead><tr><th>ID</th><th>Kind</th><th>URL</th><th>Status</th><th>Backend</th><th>Latency</th><th>Req / Fail</th><th>Action</th></tr></thead>
-        <tbody id="workers-tbody"></tbody>
-      </table>
-    </div>
-    <div class="section-box">
-      <h3>Recent Alerts &amp; AI Detections</h3>
-      <table>
-        <thead><tr><th>Time</th><th>Kind / Printer</th><th>Detail</th></tr></thead>
-        <tbody id="alerts-tbody"></tbody>
-      </table>
-    </div>
+
+  <section id="v-cameras" hidden>
+    <h2 class="sr">Cameras</h2>
+    <div id="cams"></div><p class="box" id="cams-none" hidden>No printers yet. Add one in Settings.</p>
   </section>
-  <section id="view-add" class="view">
-    <div class="section-box">
-      <h3>Configure &amp; Save Printer</h3>
-      <div class="form-grid">
-        <div class="field"><label for="p-id">Printer ID (a-z0-9_-)</label><input id="p-id" placeholder="snapmaker-u1-lab"></div>
-        <div class="field"><label for="p-name">Display Name</label><input id="p-name" placeholder="Snapmaker U1"></div>
-        <div class="field"><label for="p-preset">Preset ID</label><input id="p-preset" placeholder="snapmaker-u1"></div>
-        <div class="field"><label for="p-driver">Driver</label>
-          <select id="p-driver">
-            <option value="moonraker">moonraker</option>
-            <option value="octoprint">octoprint</option>
-            <option value="prusalink">prusalink</option>
-            <option value="bambu_lan">bambu_lan</option>
-            <option value="elegoo_sdcp">elegoo_sdcp</option>
-            <option value="snapmaker_v1">snapmaker_v1</option>
-            <option value="flashforge">flashforge</option>
-            <option value="duet_rrf">duet_rrf</option>
-          </select>
+
+  <section id="v-settings" hidden>
+    <h2>Settings</h2>
+    <details class="box" id="s-printers" open><summary><h3>Printers</h3></summary>
+      <ul class="lines" id="s-list"></ul><button type="button" id="p-new">Add a printer</button>
+      <form id="p-form" hidden>
+        <h3 id="p-title">Add a printer</h3><p class="soft" id="p-hint">Choose the model first: it fills in the rest.</p>
+        <div class="fields" style="margin-top:12px">
+          <label class="f"><span>Model</span><select id="p-preset"></select></label>
+          <label class="f"><span>Name</span><input id="p-name" maxlength="64" autocomplete="off"></label>
+          <label class="f"><span>Address in your network</span><input id="p-host" placeholder="192.168.1.50" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <label class="f"><span>Material on it now</span><select id="p-mat"></select></label>
+          <label class="f" data-for="moonraker octoprint prusalink duet_rrf snapmaker_v1"><span>API key, password or token</span><input id="p-apikey" type="password" autocomplete="off"></label>
+          <label class="f" data-for="bambu_lan flashforge"><span>Access code (on the printer's screen)</span><input id="p-access" type="password" autocomplete="off"></label>
+          <label class="f" data-for="bambu_lan flashforge elegoo_sdcp"><span>Serial or mainboard number</span><input id="p-serial" autocomplete="off"></label>
         </div>
-        <div class="field"><label for="p-host">LAN Host / IP</label><input id="p-host" placeholder="192.168.1.50"></div>
-        <div class="field"><label for="p-port">Port</label><input id="p-port" type="number" value="7125"></div>
-        <div class="field"><label for="p-apikey">API Key / Token</label><input id="p-apikey" type="password" placeholder="Optional X-Api-Key / Token"></div>
-        <div class="field"><label for="p-access">Bambu Access Code</label><input id="p-access" type="password" placeholder="8-char LAN Access Code"></div>
-        <div class="field"><label for="p-serial">Serial / Mainboard ID</label><input id="p-serial" placeholder="Bambu Serial or SDCP MainboardID"></div>
-        <div class="field"><label for="p-cam">Camera URL Override</label><input id="p-cam" placeholder="http://192.168.1.50/webcam/?action=snapshot"></div>
-        <div class="field"><label for="p-mat">Active Material</label>
-          <select id="p-mat"><option>PLA</option><option>PETG</option><option>TPU</option><option>ABS</option><option>ASA</option><option>NYLON</option><option>PC</option><option>OTHER</option></select>
-        </div>
-        <div class="field"><label for="p-autopause">Per-Printer Auto-Pause Opt-In</label>
-          <select id="p-autopause"><option value="false">Disabled (Alert-Only Safe Default)</option><option value="true">Enabled (Requires Global AUTO_PAUSE=TRUE)</option></select>
-        </div>
-      </div>
-      <p class="muted" id="preset-hint">Select any printer preset below to auto-fill driver, port, and setup tips.</p>
-      <button id="p-save" class="primary">Save Printer</button>
-    </div>
-    <div class="section-box">
-      <h3>Built-In Multi-Vendor Presets</h3>
-      <div class="brand-bar" id="brand-filters"></div>
-      <input id="preset-search" placeholder="Search brand or model (e.g. Snapmaker U1, CORE One, Centauri Carbon, SV08, H2D)..." style="width:100%;max-width:480px;">
-      <div class="preset-grid" id="preset-grid"></div>
-    </div>
+        <label class="tick" data-new><input type="checkbox" id="p-auto">Start the next job by itself once somebody said the bed is clear</label>
+        <details><summary>More for this printer</summary><div class="fields">
+          <label class="f"><span>Short id (a-z, 0-9, - and _)</span><input id="p-id" maxlength="48" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
+          <label class="f"><span>Protocol</span><select id="p-driver"></select></label>
+          <label class="f"><span>Port</span><input id="p-port" type="number" min="1" max="65535" inputmode="numeric"></label>
+          <label class="f"><span>Camera address, if it is another one</span><input id="p-cam" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <label class="f" data-new><span>Service every (print hours, 0 = never)</span><input id="p-service" type="number" min="0" step="1" inputmode="numeric"></label>
+          <label class="f" data-new><span>Power while printing (watts, 0 = not known)</span><input id="p-watts" type="number" min="0" step="any" inputmode="decimal"></label></div>
+          <label class="tick"><input type="checkbox" id="p-pause">Let the AI pause this printer (works only if the hub runs with AUTO_PAUSE on)</label></details>
+        <div class="row" style="margin-top:12px"><button class="main">Save printer</button><button type="button" id="p-stop">Close without saving</button></div>
+      </form></details>
+    <details class="box" id="s-orca"><summary><h3>Print from OrcaSlicer</h3></summary>
+      <p>In OrcaSlicer open the printer's settings, then the connection (the Wi-Fi symbol). Choose OctoPrint or Klipper as host type, paste the address below, and use your APP_API_TOKEN as API key.</p><ul class="lines" id="s-urls"></ul></details>
+    <details class="box" id="s-prices"><summary><h3>Prices</h3></summary>
+      <p class="soft" id="c-say">With these the history shows what each print cost.</p>
+      <form id="c-form"><div class="fields" id="c-fields"><label class="f"><span>Currency</span><input id="c-cur" maxlength="8" placeholder="€"></label><label class="f"><span>Electricity per kWh</span><input id="c-kwh" type="number" min="0" step="any" inputmode="decimal"></label></div>
+      <div class="row" style="margin-top:12px"><button class="main">Save prices</button></div></form></details>
+    <details class="box" id="s-ai"><summary><h3>AI phones</h3></summary>
+      <p>Old phones that look at the camera pictures and tell you when a print goes wrong. <span id="s-ap"></span></p><ul class="lines" id="s-workers"></ul>
+      <form id="a-form"><div class="fields"><label class="f"><span>Address of the phone</span><input id="a-url" placeholder="http://10.77.2.2:8181" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label class="f"><span>Name</span><input id="a-name" autocomplete="off"></label>
+        <label class="f"><span>Program on it</span><select id="a-kind"><option value="printfarm-ai-node">PrintFarm AI node</option><option value="printfarm-ai-watcher">PrintFarm AI watcher</option><option value="openai-vlm">Vision model with an OpenAI-like API</option></select></label>
+        <label class="f"><span>Its key, if it has its own</span><input id="a-key" type="password" autocomplete="off"></label></div>
+        <div class="row" style="margin-top:12px"><button class="main">Add AI phone</button></div></form></details>
+    <details class="box" id="s-look"><summary><h3>This device</h3></summary>
+      <div class="fields"><label class="f"><span>Colours</span><select id="l-theme"><option value="">Like the device</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
+      <label class="f"><span>Printer cards show</span><select id="l-stage"><option value="">The drawing</option><option value="cam">The camera</option></select></label></div>
+      <form id="t-form" style="margin-top:12px"><input type="text" name="username" value="printlab" autocomplete="username" hidden><label class="f"><span>Access token (kept until this tab is closed)</span><input id="token" type="password" autocomplete="current-password"></label>
+      <div class="row" style="margin-top:12px"><button class="main">Use token</button><button type="button" id="t-clear">Forget it</button></div></form></details>
   </section>
 </main>
-<div id="toast" class="toast"></div>
+<div id="full" role="dialog" aria-modal="true" aria-label="Camera" hidden><img id="full-img" alt=""><p class="none" id="full-none" hidden>No picture from this camera</p>
+  <div class="bar"><div><h2 id="full-name"></h2><p id="full-say" class="num"></p></div><div class="row"><button type="button" id="full-prev">Previous</button><button type="button" id="full-next">Next</button><button type="button" id="full-close">Close</button></div></div></div>
+<div id="toast" role="status" aria-live="polite"></div><div id="aloud" class="sr" aria-live="assertive"></div>
 <script>
 (function(){
   "use strict";
-  var state = { status: null, presets: [], selectedBrand: "All", snapTick: 0, activeTab: "fleet" };
-  var memToken = "";
-  try { memToken = sessionStorage.getItem("pc_hub_token") || ""; } catch (e) {}
+  var $ = function(id){ return document.getElementById(id); };
+  var S = { status: null, text: "", modern: false, view: "", presets: {}, presetList: [], since: 0, wait: 5000 };
+  var LIVE = { printing: 1, paused: 1 };
+  var WORDS = { printing: "Printing", paused: "Paused", complete: "Finished", failed: "Stopped by a fault", offline: "Not reachable", idle: "Ready" };
+  var FILE_OK = /[.](gcode|bgcode|3mf|gco)$/i;
+  var MATERIALS = ["PLA", "PETG", "TPU", "ABS", "ASA", "NYLON", "PC", "OTHER"];
+  var DRIVERS = ["moonraker", "octoprint", "prusalink", "bambu_lan", "elegoo_sdcp", "snapmaker_v1", "flashforge", "duet_rrf"];
 
+  // ---- What this browser remembers ----
+  function keep(store, key, val) {
+    try {
+      if (val === undefined) { return window[store].getItem(key) || ""; }
+      if (val) { window[store].setItem(key, val); } else { window[store].removeItem(key); }
+    } catch (e) {}
+    return val || "";
+  }
+  var token = keep("sessionStorage", "pc_hub_token");
+  var look = { theme: keep("localStorage", "pc_hub_theme"), stage: keep("localStorage", "pc_hub_stage") };
+  var lightNow = window.matchMedia("(prefers-color-scheme: light)");
+  function paintTheme() { document.documentElement.setAttribute("data-theme", look.theme || (lightNow.matches ? "light" : "dark")); }
+  paintTheme();
+  if (lightNow.addEventListener) { lightNow.addEventListener("change", paintTheme); } else { lightNow.addListener(paintTheme); }
+
+  // ---- Making and changing elements. Nothing is written that is already there. ----
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) { node.className = cls; }
     if (text !== undefined && text !== null) { node.textContent = String(text); }
     return node;
   }
-  function clearNode(node) {
-    while (node.firstChild) { node.removeChild(node.firstChild); }
+  function add(parent) {
+    for (var i = 1; i < arguments.length; i++) { if (arguments[i]) { parent.appendChild(arguments[i]); } }
+    return parent;
   }
+  function svg(tag, attrs, parent) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (var k in attrs) { node.setAttribute(k, attrs[k]); }
+    if (parent) { parent.appendChild(node); }
+    return node;
+  }
+  function put(node, text) { text = String(text); if (node._t !== text) { node._t = text; node.textContent = text; } }
+  function attr(node, name, val) {
+    var had = node._a || (node._a = {});
+    if (had[name] === val) { return; }
+    had[name] = val;
+    if (val === null) { node.removeAttribute(name); } else { node.setAttribute(name, val); }
+  }
+  function show(node, yes) { if (node.hidden === !!yes) { node.hidden = !yes; } }
+  function css(node, name, val) { var k = "s" + name; if (node[k] !== val) { node[k] = val; node.style.setProperty(name, val); } }
+  function key(text, cls, fn) {
+    var b = el("button", cls || "", text);
+    b.type = "button";
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function empty(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
+  // One element per item, made once and kept: focus, open parts and scroll position survive every update.
+  function sync(box, items, make, fill) {
+    var old = box._by || {}, by = {}, had = document.activeElement;
+    items.forEach(function(item){
+      var node = old["k" + item.id] || make(item);
+      by["k" + item.id] = node;
+      node.item = item;
+    });
+    for (var k in old) { if (!by[k]) { gone(old[k]); box.removeChild(old[k]); } }
+    items.forEach(function(item, i){
+      var node = by["k" + item.id];
+      if (box.children[i] !== node) { box.insertBefore(node, box.children[i] || null); }
+      fill(node, item, i);
+    });
+    box._by = by;
+    if (had && had !== document.activeElement && box.contains(had)) { had.focus(); }
+  }
+  function options(sel, pairs) {
+    var sig = JSON.stringify(pairs), was = sel.value;
+    if (sel._sig === sig) { return; }
+    sel._sig = sig;
+    empty(sel);
+    pairs.forEach(function(p){ var o = el("option", "", p[1]); o.value = p[0]; sel.appendChild(o); });
+    if (pairs.some(function(p){ return p[0] === was; })) { sel.value = was; }
+  }
+
+  // ---- Words and numbers ----
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : null; }
+  var NB = String.fromCharCode(160);  // keeps "1 h 30 min" on one line
+  function span(sec) {
+    var m = Math.round(sec / 60), h = Math.floor(m / 60);
+    if (m < 1) { return "under a minute"; }
+    if (h >= 48) { return Math.floor(h / 24) + " days " + (h % 24) + NB + "h"; }
+    return h ? h + NB + "h" + (m % 60 ? NB + (m % 60) + NB + "min" : "") : m + NB + "min";
+  }
+  function ending(sec) { return clock(Math.round((Date.now() + sec * 1000) / 6e4) * 6e4); }
+  var clockFmt = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit" });
+  var dayFmt = new Intl.DateTimeFormat([], { weekday: "short", day: "numeric", month: "short" });
+  function clock(ms) {
+    var d = new Date(ms), day = d.toDateString();
+    if (day === new Date().toDateString()) { return clockFmt.format(d); }
+    if (day === new Date(Date.now() + 864e5).toDateString()) { return "tomorrow " + clockFmt.format(d); }
+    if (day === new Date(Date.now() - 864e5).toDateString()) { return "yesterday " + clockFmt.format(d); }
+    return dayFmt.format(d) + ", " + clockFmt.format(d);
+  }
+  function weight(g) { return g >= 1000 ? (g / 1000).toFixed(2) + NB + "kg" : Math.round(g * 10) / 10 + NB + "g"; }
+  function money(v) { return Number(v).toFixed(2) + (S.currency ? NB + S.currency : ""); }
+  function title(name) { return String(name || "").split("/").pop().replace(/([.]gcode)?[.](gcode|bgcode|3mf|gco)$/i, "") || "Print"; }
+  function up(v) { return String(v || "").trim().toUpperCase(); }
+  function dots(list) { return list.filter(Boolean).join(" · "); }
+
+  var toastTimer = 0;
   function toast(msg) {
-    var box = document.getElementById("toast");
+    var box = $("toast");
     box.textContent = String(msg);
-    box.style.display = "block";
-    clearTimeout(box._t);
-    box._t = setTimeout(function(){ box.style.display = "none"; }, 4200);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ box.textContent = ""; }, Math.max(5000, String(msg).length * 80));
   }
-  function copyText(text) {
-    var val = String(text || "");
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(function(){
-        toast("Copied: " + val);
-      }).catch(function(){
-        fallbackCopy(val);
-      });
-    } else {
-      fallbackCopy(val);
-    }
+  function aloud(msg) { $("aloud").textContent = msg; }
+
+  // ---- Talking to the hub ----
+  function lockSay(text) {
+    if (text) { $("lock-say").textContent = text; }
+    show($("lock"), !!text || !token);
   }
-  function fallbackCopy(val) {
-    var ta = document.createElement("textarea");
-    ta.value = val;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand("copy"); toast("Copied: " + val); } catch (e) { toast("Copy failed"); }
-    document.body.removeChild(ta);
+  function setToken(val) {
+    token = keep("sessionStorage", "pc_hub_token", String(val || "").trim());
+    $("token").value = token;
+    $("lock-token").value = "";
+    $("lock-say").textContent = "You can look. To control printers, enter the access token (APP_API_TOKEN).";
+    show($("lock"), !token);
+    toast(token ? "Token set. It is kept until this tab is closed." : "Token forgotten.");
   }
-  function authHeaders(extra) {
-    var h = extra ? Object.assign({}, extra) : {};
-    if (memToken) { h["Authorization"] = "Bearer " + memToken; }
-    return h;
+  function refused(code) {
+    if (code !== 401 && code !== 403) { return; }
+    lockSay(token ? "The hub did not accept this token. Nothing was changed." : "Nothing was changed: this needs the access token (APP_API_TOKEN).");
+    $("lock-token").focus();
   }
-  function apiFetch(url, opts) {
-    var o = Object.assign({ headers: authHeaders() }, opts || {});
-    if (opts && opts.headers) { o.headers = authHeaders(opts.headers); }
-    return fetch(url, o).then(function(resp){
-      return resp.text().then(function(txt){
-        var data = {};
-        try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = { raw: txt }; }
-        if (!resp.ok) { throw new Error(data.error || ("HTTP " + resp.status)); }
-        return data;
-      });
+  function answer(code, text) {
+    var data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
+    if (code >= 200 && code < 300) { return data; }
+    var err = new Error(data.error || ("The hub answered with error " + code));
+    err.code = code;
+    throw err;
+  }
+  function auth() { return token ? { Authorization: "Bearer " + token } : {}; }
+  function ask(url) { return fetch(url, { headers: auth() }).then(function(r){ return r.text().then(function(t){ return answer(r.status, t); }); }); }
+  function send(method, url, body) {
+    var h = auth();
+    if (body !== undefined) { h["Content-Type"] = "application/json"; }
+    return fetch(url, { method: method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) }).then(function(r){
+      return r.text().then(function(t){ refused(r.status); return answer(r.status, t); });
     });
   }
-
-  // Token bar
-  var tokInput = document.getElementById("token-input");
-  if (memToken) { tokInput.value = memToken; }
-  document.getElementById("token-save").addEventListener("click", function(){
-    memToken = tokInput.value.trim();
-    try { sessionStorage.setItem("pc_hub_token", memToken); } catch (e) {}
-    toast(memToken ? "API token stored in browser session." : "API token cleared.");
-  });
-  document.getElementById("token-clear").addEventListener("click", function(){
-    memToken = ""; tokInput.value = "";
-    try { sessionStorage.removeItem("pc_hub_token"); } catch (e) {}
-    toast("API token cleared.");
-  });
-  document.getElementById("refresh-btn").addEventListener("click", function(){ refreshAll(); });
-
-  // Tabs
-  var navBtns = document.querySelectorAll(".tab-btn");
-  function switchTab(target) {
-    state.activeTab = target;
-    for (var j = 0; j < navBtns.length; j++) {
-      navBtns[j].classList.toggle("active", navBtns[j].getAttribute("data-tab") === target);
-    }
-    var views = document.querySelectorAll(".view");
-    for (var k = 0; k < views.length; k++) {
-      views[k].classList.toggle("active", views[k].id === "view-" + target);
-    }
-    if (state.status) {
-      state.snapTick += 1;
-      renderTab(state.status);
-    }
-  }
-  for (var i = 0; i < navBtns.length; i++) {
-    navBtns[i].addEventListener("click", function(ev){
-      switchTab(ev.currentTarget.getAttribute("data-tab"));
+  // A press: the key rests while the hub works, then says what came of it.
+  function press(btn, method, url, body, done) {
+    if (btn) { btn.disabled = true; }
+    var had = btn && document.activeElement === btn;
+    return send(method, url, body).then(function(r){
+      if (r.ok === false) { throw new Error(r.detail || r.error || (r.driver_result && r.driver_result.detail) || "The printer refused"); }
+      if (done) { toast(typeof done === "function" ? done(r) : done); }
+      return r;
+    }).catch(function(e){ toast(e.message === "Failed to fetch" ? "The hub does not answer. Nothing was changed." : e.message); return null; }).then(function(r){
+      if (btn) { btn.disabled = false; if (had && document.activeElement === document.body) { btn.focus(); } }
+      refresh();
+      return r;
     });
   }
+  function pUrl(p, rest) { return "/api/printers/" + encodeURIComponent(p.id) + (rest || ""); }
+  function jUrl(j, rest) { return "/api/queue/" + encodeURIComponent(j.id) + (rest || ""); }
 
-  function openEditPrinter(p) {
-    document.getElementById("p-id").value = p.id || "";
-    document.getElementById("p-name").value = p.name || "";
-    document.getElementById("p-preset").value = p.preset_id || "";
-    document.getElementById("p-driver").value = p.driver || "moonraker";
-    document.getElementById("p-host").value = p.host || "";
-    document.getElementById("p-port").value = String(p.port || 7125);
-    document.getElementById("p-apikey").value = "";
-    document.getElementById("p-apikey").placeholder = "Leave blank to keep saved API key";
-    document.getElementById("p-access").value = "";
-    document.getElementById("p-access").placeholder = "Leave blank to keep saved access code";
-    document.getElementById("p-serial").value = p.mainboard_id || p.serial || "";
-    var camInput = document.getElementById("p-cam");
-    var camVal = String(p.camera_url || "");
-    if (camVal.indexOf("***REDACTED***") !== -1) {
-      camInput.value = "";
-      camInput.setAttribute("data-redacted-cam", "1");
-      camInput.placeholder = "Leave blank to keep saved camera URL";
-    } else {
-      camInput.value = camVal;
-      camInput.removeAttribute("data-redacted-cam");
-      camInput.placeholder = "http://192.168.1.50/webcam/?action=snapshot";
-    }
-    document.getElementById("p-mat").value = p.material || "PLA";
-    document.getElementById("p-autopause").value = p.auto_pause ? "true" : "false";
-    document.getElementById("preset-hint").textContent = "Editing '" + p.id + "' — leave secret fields blank to preserve existing credentials.";
-    switchTab("add");
-    window.scrollTo(0, 0);
-    toast("Editing " + (p.name || p.id));
-  }
-  document.getElementById("p-cam").addEventListener("input", function(){
-    document.getElementById("p-cam").removeAttribute("data-redacted-cam");
-  });
-
-  function statePillClass(st) {
-    if (st === "printing") return "pill ok";
-    if (st === "paused") return "pill warn";
-    if (st === "failed" || st === "offline") return "pill err";
-    return "pill";
-  }
-
-  // Redrawing everything on each refresh swallowed taps, closed open lists and kept phones busy.
-  var drawn = {};
-  function hasChanged(name, data) {
-    var key = JSON.stringify(data);
-    if (drawn[name] === key) return false;
-    drawn[name] = key;
-    return true;
-  }
-  function withoutTimes(key, val) {
-    return (key === "updated_at" || key === "last_check_ts" || key === "latency_ms") ? undefined : val;
-  }
-  // One card per printer, made once by make(card) and filled again by card.fill(p) when the printer changed.
-  function syncCards(grid, printers, make) {
-    var old = grid._cards || Object.create(null);
-    var cards = Object.create(null);
-    printers.forEach(function(p, i){
-      var card = old[p.id];
-      if (!card) {
-        card = el("div", "card");
-        card.p = p;
-        make(card);
-      }
-      cards[p.id] = card;
-      card.p = p;
-      var key = JSON.stringify(p, withoutTimes);
-      if (card._key !== key) {
-        card._key = key;
-        card.fill(p);
-      }
-      if (grid.children[i] !== card) { grid.insertBefore(card, grid.children[i] || null); }
-      showPicture(card.img, p.id);
+  // ---- Camera pictures: only those in sight, never two at once for one printer ----
+  var pics = [];
+  var sight = new IntersectionObserver(function(list){
+    list.forEach(function(e){
+      e.target._seen = e.isIntersecting;
+      e.target.classList.toggle("seen", e.isIntersecting);
     });
-    while (grid.children.length > printers.length) { grid.removeChild(grid.lastChild); }
-    grid._cards = cards;
-  }
-  function makePicture(cls) {
-    var img = el("img", cls);
-    img.loading = "lazy";
-    img.addEventListener("load", function(){ img._busy = false; img.style.opacity = ""; });
-    img.addEventListener("error", function(){ img._busy = false; img.style.opacity = "0.25"; });
+    loadPics();
+  }, { rootMargin: "60px" });
+  function picture(cls, none) {
+    var img = el("img", cls + " noimg");
+    img._bad = 0; img._at = -1e9;
+    img.addEventListener("load", function(){ img._busy = false; img._bad = 0; img.classList.remove("noimg"); show(none, false); });
+    img.addEventListener("error", function(){ img._busy = false; img._bad += 1; if (img._bad > 1 || img.classList.contains("noimg")) { img.classList.add("noimg"); show(none, true); } });
+    show(none, false);
     return img;
   }
-  function showPicture(img, pid) {
-    if (img._busy || img._tick === state.snapTick) return;  // the last one is still on its way
-    img._busy = true;
-    img._tick = state.snapTick;
-    img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + state.snapTick;
+  function load(img, pid, every) {
+    var now = Date.now();
+    if (img._busy && now - img._at < 30000) { return; }
+    if (now - img._at < (img._bad ? 30000 : every)) { return; }
+    img._busy = true; img._at = now;
+    img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + now;
+  }
+  function loadPics() {
+    if (document.hidden || !$("full").hidden) { return; }
+    pics.forEach(function(c){ if (c._seen && c.shows()) { load(c.img, c.item.id, 4500); } });
+  }
+  function gone(node) {
+    sight.unobserve(node);
+    pics = pics.filter(function(c){ return c !== node; });
   }
 
-  function renderHeader(st) {
-    if (!hasChanged("header", [st.fleet, (st.printers || []).length, (st.ai_workers || []).length, st.auto_pause])) return;
-    var box = document.getElementById("header-pills");
-    clearNode(box);
-    var fl = st.fleet || {};
-    box.appendChild(el("span", "pill ok", (fl.printing_count || 0) + " Printing"));
-    box.appendChild(el("span", "pill accent", (fl.online_count || 0) + " / " + (st.printers || []).length + " Online"));
-    box.appendChild(el("span", (fl.paused_or_failed || 0) > 0 ? "pill err" : "pill", (fl.paused_or_failed || 0) + " Paused/Failed"));
-    box.appendChild(el("span", "pill", (st.ai_workers || []).length + " AI Phones"));
-    box.appendChild(el("span", st.auto_pause ? "pill warn" : "pill", st.auto_pause ? "Auto-Pause: ARMED" : "Auto-Pause: SAFE OFF"));
+  // ---- The machine ----
+  var STEPS = 40, HIGH = 86, ROWS = 24;
+  function kindOf(p) {
+    var id = String(p.preset_id || p.id);
+    if (/flsun|delta|kossel/.test(id)) { return "delta"; }
+    return /mk3|mk4|mini|bambu-a1|neptune|sv0[67]|ender|kobra|sidewinder|artisan|giga/.test(id) ? "gantry" : "box";
   }
-
-  function sendCommand(pid, action, params) {
-    apiFetch("/api/printers/" + encodeURIComponent(pid) + "/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.assign({ action: action }, params || {}))
-    }).then(function(r){
-      toast(pid + " " + action + ": " + (r.ok ? "OK" : (r.detail || "failed")));
-      refreshAll();
-    }).catch(function(e){ toast("Error: " + e.message); });
+  // Every file gets its own pot: its name decides the curve, so the same job always looks the same.
+  var shapes = {};
+  function shapeOf(name) {
+    if (shapes[name]) { return shapes[name]; }
+    var h = 2166136261, out = [];
+    for (var i = 0; i < name.length; i++) { h = Math.imul(h ^ name.charCodeAt(i), 16777619) >>> 0; }
+    var a = 14 + h % 9, b = 8 + (h >> 5) % 13, f = 2.2 + (h >> 10) % 30 / 10, ph = (h >> 16) % 62 / 10, neck = (h >> 22) % 3;
+    for (var r = 0; r < ROWS; r++) {
+      var v = r / (ROWS - 1);
+      out.push(Math.max(9, Math.min(38, a + 6 + b * Math.sin(v * f + ph) - (neck === 0 ? v * 7 : 0))));
+    }
+    return (shapes[name] = out);
   }
-
-  function renderFleet(st) {
-    var grid = document.getElementById("fleet-grid");
-    var printers = st.printers || [];
-    if (!printers.length) {
-      clearNode(grid);
-      grid._cards = null;
-      var empty = el("div", "card");
-      empty.appendChild(el("div", "card-title", "No printers registered yet"));
-      empty.appendChild(el("p", "muted", "Open the 'Add Printer (Presets)' tab to add your Snapmaker U1, Prusa CORE One/MK4S, Bambu X1C/P1S/A1/H2D, Elegoo Centauri Carbon, Sovol SV08, Creality K2/K1, Voron, QIDI, FlashForge, or any Klipper/OctoPrint printer."));
-      grid.appendChild(empty);
+  function rowsPath(shape, from, to, bed, pick) {
+    var d = "";
+    for (var r = from; r < to; r++) {
+      if (pick && !pick(r)) { continue; }
+      var w = shape[r].toFixed(1);
+      d += "M" + (120 - w) + " " + (bed - 2 - r * HIGH / ROWS).toFixed(1) + "h" + (2 * w);
+    }
+    return d;
+  }
+  function colourOf(v) {
+    if (Array.isArray(v)) { v = v[0]; }
+    var m = /^#?([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(String(v || "").trim());
+    return m && m[2] !== "00" ? "#" + m[1].toLowerCase() : "";
+  }
+  function spoolsOf(p, t) {
+    var slots = Array.isArray(t.ams_slots) ? t.ams_slots : [], heads = Array.isArray(t.toolheads) ? t.toolheads : [], out;
+    if (slots.length) {
+      out = slots.map(function(s){ return { c: colourOf(s.color || s.colour), left: num(s.remain_pct), on: s.active === true, m: s.material || "" }; });
+    } else {
+      out = heads.map(function(x){ return { c: colourOf(x.color || x.colour), left: num(x.remain_pct), on: x.active === true || (heads.length > 1 && x.target > 0), m: x.material || "" }; });
+    }
+    if (!out.length) { out = [{ c: "", left: null, on: true, m: "" }]; }
+    if (out.length === 1) { out[0].on = true; out[0].c = out[0].c || colourOf(p.filament_color || p.color); }
+    return out.slice(0, 6);
+  }
+  function Machine(stage) {
+    this.root = svg("svg", { viewBox: "0 0 240 158", "class": "scene", "aria-hidden": "true" }, stage);
+    this.root.setAttribute("focusable", "false");
+    this.head = svg("svg", { viewBox: "0 0 32 26", "class": "head", "aria-hidden": "true" }, stage);
+    this.head.setAttribute("focusable", "false");
+    svg("rect", { x: 6, y: 1, width: 20, height: 15, rx: 3, "class": "tool lit" }, this.head);
+    this.tip = svg("path", { d: "M11 17h10l-3.6 6h-2.8z" }, this.head);
+    this.led = svg("rect", { x: 10, y: 5, width: 12, height: 4, rx: 2 }, this.head);
+    this.sig = "";
+  }
+  Machine.prototype.build = function(kind, spools, heads) {
+    var g = this.root, i;
+    empty(g);
+    if (kind === "box") {
+      svg("rect", { x: 48, y: 32, width: 144, height: 120, rx: 7, "class": "room" }, g);
+      svg("path", { d: "M62 60v90M178 60v90", "class": "thin" }, g);
+    } else if (kind === "delta") {
+      svg("path", { d: "M62 146V30h116v116M120 30v110", "class": "fr" }, g);
+    } else {
+      svg("path", { d: "M58 146V32h124v114", "class": "fr" }, g);
+    }
+    if (kind !== "box") { svg("rect", { x: 46, y: 143, width: 148, height: 10, rx: 4, "class": "tool" }, g); }
+    this.spools = [];
+    var n = spools.length, step = Math.min(30, 150 / n), x0 = 120 - step * (n - 1) / 2;
+    for (i = 0; i < n; i++) {
+      svg("circle", { cx: x0 + i * step, cy: 16, r: 11.5, "class": "room" }, g);
+      this.spools.push(svg("circle", { cx: x0 + i * step, cy: 16, r: 10 }, g));
+      svg("circle", { cx: x0 + i * step, cy: 16, r: 11.5, "class": "thin" }, g);
+      svg("circle", { cx: x0 + i * step, cy: 16, r: 3.4, "class": "tool" }, g);
+    }
+    if (kind === "box") { svg("rect", { x: 48, y: 32, width: 144, height: 120, rx: 7, "class": "fr" }, g); }
+    this.docks = [];
+    if (heads > 1) {
+      for (i = 0; i < Math.min(heads, 5); i++) { this.docks.push(svg("rect", { x: 56 + i * 15, y: kind === "box" ? 37 : 36, width: 11, height: 9, rx: 2, "class": "tool" }, g)); }
+    }
+    this.beam = svg("path", { "class": kind === "delta" ? "thin" : "fr" }, g);
+    this.ghost = svg("path", { "class": "ghost", "stroke-dasharray": "1 4" }, g);
+    this.rows = svg("g", { "class": "rows" }, g);
+    this.crop = svg("svg", { x: 74, width: 92, preserveAspectRatio: "none" }, g);
+    this.img = null;
+    this.glow = svg("rect", { x: 72, width: 96, height: 5, rx: 2.5, "class": "glow" }, g);
+    this.bed = svg("rect", { x: kind === "delta" ? 78 : 66, width: kind === "delta" ? 84 : 108, height: 4.5, rx: 1.5, "class": "bed" }, g);
+  };
+  Machine.prototype.draw = function(p, t, state, spools, pct, pic) {
+    var kind = kindOf(p), heads = Math.max(Array.isArray(t.toolheads) ? t.toolheads.length : 0, 1);
+    var step = Math.round(pct / 100 * STEPS), has = t.filename && pct > 0 && state !== "offline" && state !== "idle";
+    if (!has) { step = 0; }
+    var hot = Math.round(Math.max(0, Math.min(1, ((num(t.nozzle_temp) || 0) - 45) / 150)) * 5) / 5;
+    var warm = Math.round(Math.max(0, Math.min(1, ((num(t.bed_temp) || 0) - 38) / 25)) * 5) / 5;
+    var sig = [kind, step, hot, warm, has ? t.filename : "", pic, state === "offline", heads,
+      spools.map(function(s){ return s.c + s.on + Math.round((s.left === null ? 100 : s.left) / 10); }).join()].join("|");
+    if (sig === this.sig) { return; }
+    this.sig = sig;
+    var made = kind + spools.length + "/" + heads;
+    if (made !== this.made) { this.made = made; this.build(kind, spools, heads); }
+    var part = step / STEPS, shape = shapeOf(String(t.filename || "")), done = Math.round(part * ROWS);
+    if (has && step && !done) { done = 1; }
+    var box = kind === "box", tall = part * HIGH, bed = box ? 56 + tall : 140, tip = bed - tall - 2;
+    svgSet(this.bed, "y", bed); svgSet(this.glow, "y", bed + 3); this.glow.style.opacity = warm;
+    var by = tip - 15;
+    svgSet(this.beam, "d", kind === "delta" ? "M62 " + Math.max(34, by - 34) + "L114 " + (by + 6) + "M178 " + Math.max(34, by - 34) + "L126 " + (by + 6) + "M120 " + Math.max(32, by - 40) + "V" + (by + 4)
+      : (box ? "M52 " : "M58 ") + (by + 3) + (box ? "H188" : "H182"));
+    this.beam.style.strokeWidth = kind === "delta" ? 2.4 : 3.4;
+    this.head.style.top = ((tip - 23) / 158 * 100) + "%";
+    this.wide = kind === "delta" ? 0 : Math.round((has ? shape[Math.max(0, done - 1)] : 20) / 32 * 100);
+    this.tip.setAttribute("fill", hot > 0 ? "var(--hot)" : "var(--frame)");
+    this.tip.style.opacity = hot > 0 ? 0.4 + hot * 0.6 : 1;
+    var used = spools.filter(function(s){ return s.on && s.c; });
+    this.led.setAttribute("fill", used.length ? used[0].c : "var(--frame)");
+    this.spools.forEach(function(c, i){
+      var s = spools[i];
+      c.setAttribute("r", s.left === null ? 10 : 4.5 + 5.5 * Math.max(0, Math.min(100, s.left)) / 100);
+      c.setAttribute("fill", s.c || "var(--plain)");
+      c.style.opacity = s.c ? 1 : 0.45;
+    });
+    this.docks.forEach(function(r, i){ if (spools[i] && spools[i].c) { r.setAttribute("style", "fill:" + spools[i].c); } else { r.removeAttribute("style"); } });
+    empty(this.rows);
+    svgSet(this.ghost, "d", has && !box && !pic ? rowsPath(shape, done, ROWS, bed) : "");
+    if (this.img) { this.crop.removeChild(this.img); this.img = null; }
+    if (!has) { this.crop.setAttribute("height", 0); return; }
+    if (pic) {
+      // The slicer's own picture of the part, uncovered from the bed upwards.
+      this.crop.setAttribute("y", tip); this.crop.setAttribute("height", Math.max(0.1, bed - tip));
+      this.img = svg("image", { x: 0, y: bed - 84 - tip, width: 92, height: 92, preserveAspectRatio: "xMidYMax meet", href: pic }, this.crop);
       return;
     }
-    var origin = window.location.origin;
-    function fill(card, p) {
-      var t = p.telemetry || {};
-      var ai = p.ai || {};
-      var pState = String(t.state || p.state || "offline");
-      card.img.alt = p.name || p.id;
-
-      var head = card.head;
-      clearNode(head);
-      var titleCol = el("div");
-      titleCol.appendChild(el("div", "card-title", p.name || p.id));
-      titleCol.appendChild(el("div", "muted", (p.brand || "") + " · " + (p.model || "") + " · " + p.driver + " (" + (p.host || p.url || "") + ")"));
-      head.appendChild(titleCol);
-      var badges = el("div", "pills");
-      badges.appendChild(el("span", statePillClass(pState), pState.toUpperCase()));
-      badges.appendChild(el("span", ai.is_failure ? "pill err" : "pill", "AI " + Number(ai.score || 0).toFixed(2)));
-      head.appendChild(badges);
-
-      var info = card.info;
-      clearNode(info);
-      var metrics = el("div", "metrics");
-      var m1 = el("div", "metric");
-      m1.appendChild(el("div", "metric-lbl", "Nozzle"));
-      m1.appendChild(el("div", "metric-val", (t.nozzle_temp != null ? t.nozzle_temp + "C" : "--") + (t.nozzle_target != null ? " / " + t.nozzle_target + "C" : "")));
-      var m2 = el("div", "metric");
-      m2.appendChild(el("div", "metric-lbl", "Bed"));
-      m2.appendChild(el("div", "metric-val", (t.bed_temp != null ? t.bed_temp + "C" : "--") + (t.bed_target != null ? " / " + t.bed_target + "C" : "")));
-      var m3 = el("div", "metric");
-      m3.appendChild(el("div", "metric-lbl", "Progress"));
-      m3.appendChild(el("div", "metric-val", Number(t.progress_pct || 0).toFixed(1) + "%"));
-      metrics.appendChild(m1); metrics.appendChild(m2); metrics.appendChild(m3);
-      info.appendChild(metrics);
-
-      if (Array.isArray(t.toolheads) && t.toolheads.length > 1) {
-        var thTxt = t.toolheads.map(function(x){ return x.id + ": " + (x.temp != null ? x.temp + "C" : "--"); }).join("  |  ");
-        info.appendChild(el("div", "muted", "Toolheads: " + thTxt));
-      }
-      if (t.chamber_temp != null) {
-        info.appendChild(el("div", "muted", "Chamber: " + t.chamber_temp + "C" + (t.chamber_target != null ? " / " + t.chamber_target + "C" : "")));
-      }
-
-      var pw = el("div", "prog-wrap");
-      var pb = el("div", "prog-bar");
-      pb.style.width = Math.max(0, Math.min(100, Number(t.progress_pct || 0))) + "%";
-      pw.appendChild(pb);
-      info.appendChild(pw);
-
-      var infoLine = (t.filename || "No active file") + (t.layer != null ? (" · Layer " + t.layer + (t.total_layers ? "/" + t.total_layers : "")) : "") + " · " + (p.material || "PLA");
-      info.appendChild(el("div", "muted", infoLine));
-      if (ai.worker_url) {
-        info.appendChild(el("div", "muted", "AI: " + (ai.label || "ok") + " via " + ai.worker_url + " (" + (ai.backend || "") + ", streak " + (ai.failure_streak || 0) + ")"));
-      }
-
+    this.crop.setAttribute("height", 0);
+    svg("path", { "class": "rim", d: rowsPath(shape, 0, done, bed) }, this.rows);
+    var n = Math.max(1, used.length), rows = this.rows;
+    for (var i = 0; i < n; i++) {
+      svg("path", { stroke: used.length ? used[i].c : "var(--plain)", d: rowsPath(shape, 0, done, bed, function(r){ return Math.floor(r / 3) % n === i; }) }, rows);
     }
-    syncCards(grid, printers, function(card){
-      var pid = card.p.id;
-      function label() { return card.p.name || pid; }
-      card.head = el("div", "card-head");
-      card.img = makePicture("snap");
-      card.info = el("div", "card-info");
-      card.appendChild(card.head);
-      card.appendChild(card.img);
-      card.appendChild(card.info);
-      card.fill = function(p){ fill(card, p); };
+  };
+  function svgSet(node, name, val) { node.setAttribute(name, val); }
 
-      var btns = el("div", "btn-row");
-      function addBtn(lbl, cls, fn) {
-        var b = el("button", "small " + (cls || ""), lbl);
-        b.addEventListener("click", fn);
-        btns.appendChild(b);
-      }
-      addBtn("Pause", "warn", function(){ sendCommand(pid, "pause"); });
-      addBtn("Resume", "", function(){ sendCommand(pid, "resume"); });
-      addBtn("Cancel", "danger", function(){
-        if (!window.confirm("Cancel active print on " + label() + "?")) return;
-        sendCommand(pid, "cancel");
-      });
-      addBtn("E-Stop", "danger", function(){
-        if (!window.confirm("EMERGENCY STOP " + label() + "? This halts heaters and motors immediately.")) return;
-        sendCommand(pid, "estop");
-      });
-      addBtn("Home", "", function(){ sendCommand(pid, "home"); });
-      addBtn("Preheat PLA", "", function(){ sendCommand(pid, "preheat", { nozzle: 210, bed: 60 }); });
-      addBtn("Preheat PETG", "", function(){ sendCommand(pid, "preheat", { nozzle: 240, bed: 80 }); });
-      addBtn("Cooldown", "", function(){ sendCommand(pid, "preheat", { nozzle: 0, bed: 0 }); });
-      addBtn("Poll", "", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/poll", { method: "POST" })
-          .then(function(r){ toast(pid + " polled: " + (r.ok ? "online" : r.error)); refreshAll(); })
-          .catch(function(e){ toast("Poll error: " + e.message); });
-      });
-      addBtn("AI Check", "primary", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(pid + " AI score=" + r.score + " (" + r.label + " via " + r.worker_url + ")"); refreshAll(); })
-          .catch(function(e){ toast("AI check error: " + e.message); });
-      });
-      addBtn("Edit", "", function(){ openEditPrinter(card.p); });
-      addBtn("Delete", "danger", function(){
-        if (!window.confirm("Delete printer '" + label() + "' from PrintFarm Hub?")) return;
-        apiFetch("/api/printers/" + encodeURIComponent(pid), { method: "DELETE" })
-          .then(function(){ toast("Deleted " + pid); refreshAll(); })
-          .catch(function(e){ toast("Delete error: " + e.message); });
-      });
-      card.appendChild(btns);
-
-      var slicerUrl = origin + "/slicer/" + pid;
-      var sRow = el("div", "codebox");
-      sRow.style.display = "flex";
-      sRow.style.alignItems = "center";
-      sRow.style.justifyContent = "space-between";
-      sRow.style.gap = "8px";
-      sRow.appendChild(el("span", "", "OrcaSlicer URL: " + slicerUrl));
-      var copyBtn = el("button", "small", "Copy");
-      copyBtn.addEventListener("click", function(){ copyText(slicerUrl); });
-      sRow.appendChild(copyBtn);
-      card.appendChild(sRow);
+  // ---- Which job is next for whom ----
+  function plastic(v) {
+    v = up(v);
+    var base = MATERIALS.filter(function(m){ return v === m || v.indexOf(m + "-") === 0 || v.indexOf(m + " ") === 0 || v.indexOf(m + "+") === 0; })[0];
+    return base || (v.indexOf("PA") === 0 ? "NYLON" : v);
+  }
+  function plain(v) { return String(v || "").toLowerCase().replace(/[^a-z0-9]/g, ""); }
+  function isModel(p, want) {
+    var brand = plain(p.brand);
+    return [p.preset_id, p.model].concat(String(p.model || "").replace(/[(].*?[)]/g, "").split("/")).some(function(m){ m = plain(m); return m && (m === want || brand + m === want || m === brand + want); });
+  }
+  function fits(p, j) {
+    var n = j.needs || {}, made = plain((j.metadata || {}).printer_model);
+    if (n.material && plastic(n.material) !== plastic(p.material)) { return false; }
+    if (n.model) { return isModel(p, plain(n.model)); }
+    // A file sliced for another printer of this workshop belongs there.
+    return !made || isModel(p, made) || !S.status.printers.some(function(x){ return isModel(x, made); });
+  }
+  // The hub only waits for a look at the bed where the next job starts by itself. Elsewhere its "clear" was never confirmed.
+  function sureClear(p) { return p.auto_next === true && p.bed_clear === true; }
+  function plan(st) {
+    var by = {};
+    S.next = {}; S.running = {};
+    (st.queue || []).forEach(function(j){
+      by["k" + j.id] = j;
+      if (j.status === "queued") {
+        st.printers.forEach(function(p){ if (!S.next[p.id] && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j)))) { S.next[p.id] = j; } });
+      } else if (j.status === "printing") { S.running[j.printer_id] = j; }
+      // A hub that says itself which job is next knows better.
+      st.printers.forEach(function(p){ if (p.next_job_id !== undefined && p.next_job_id === j.id) { S.next[p.id] = j; } });
     });
+    st.printers.forEach(function(p){ if (p.current_print !== undefined) { S.running[p.id] = p.current_print ? by["k" + p.current_print.job_id] : undefined; } });
+  }
+  function secondsOf(j) { return num((j.metadata || {}).estimated_time_sec); }
+  function gramsOf(j) { return num((j.metadata || {}).filament_grams); }
+  function stateOf(p) {
+    var t = p.telemetry || {};
+    var s = String(t.state || p.state || "offline");
+    return t.online === false && t.updated_at ? "offline" : s;
+  }
+  function leftOf(t, state, job) {
+    var left = num(t.remaining_sec), pct = num(t.progress_pct) || 0, ran = num(t.elapsed_sec);
+    if (left === null) { left = num(t.time_remaining_sec); }
+    if (left !== null) { return { sec: left, about: false }; }
+    if (ran === null) { ran = num(t.print_duration_sec); }
+    if (ran && pct >= 3) { return { sec: ran * (100 - pct) / pct, about: true }; }
+    if (job && secondsOf(job)) { return { sec: secondsOf(job) * (100 - pct) / 100, about: true }; }
+    return null;
   }
 
-  function renderCameras(st) {
-    syncCards(document.getElementById("camera-grid"), st.printers || [], function(card){
-      var pid = card.p.id;
-      card.head = el("div", "card-head");
-      card.img = makePicture("cam-snap");
-      card.img.alt = pid;
-      card.fill = function(p){
-        var ai = p.ai || {};
-        clearNode(card.head);
-        card.head.appendChild(el("div", "card-title", (p.name || p.id) + " (" + (p.brand || "") + ")"));
-        card.head.appendChild(el("span", ai.is_failure ? "pill err" : "pill ok", (ai.label || "ok") + " · " + Number(ai.score || 0).toFixed(2)));
+  // ---- Printer cards ----
+  function command(btn, p, action, params, done) {
+    return press(btn, "POST", pUrl(p, "/command"), Object.assign({ action: action }, params || {}), done);
+  }
+  function makeCard(p0) {
+    var c = el("article", "card"), h = {};
+    c.h = h;
+    c.id = "p-" + p0.id;
+    c.tabIndex = -1;
+    var now = function(){ return c.item; };
+    h.name = el("h3"); h.state = el("span", "state");
+    add(c, add(el("div", "top"), h.name, h.state));
+    h.stage = add(c, el("div", "stage")).lastChild;
+    c.machine = new Machine(h.stage);
+    h.none = el("p", "none", "No picture from this camera");
+    c.img = picture("cam", h.none);
+    add(h.stage, c.img, h.none);
+    c.mode = look.stage;
+    c.shows = function(){ return c.mode === "cam"; };
+    h.swap = key("", "swap", function(){ c.mode = c.mode === "cam" ? "" : "cam"; stageMode(c); loadPics(); });
+    h.swapI = svg("path", {}, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, h.swap));
+    add(h.stage, h.swap);
+    stageMode(c);
+
+    var box = add(c, el("div", "in")).lastChild;
+    h.pct = el("div", "pct"); h.pctN = add(h.pct, el("span")).lastChild; add(h.pct, el("small", "", "%"));
+    h.left = el("b"); h.end = el("span", "soft");
+    h.when = add(el("div", "when num"), h.left, h.end);
+    h.nums = add(el("div", "between"), h.pct, h.when);
+    h.bar = add(el("div", "strand"), el("i"));
+    h.bar.setAttribute("role", "progressbar"); h.bar.setAttribute("aria-valuemin", "0"); h.bar.setAttribute("aria-valuemax", "100");
+    h.file = el("p", "file"); h.fileN = add(h.file, el("span")).lastChild; h.fileS = add(h.file, el("span", "soft num")).lastChild;
+    h.warn = el("p", "warn");
+    h.act = el("div");
+    h.big = key("", "main bigkey", function(){ bigPress(c); });
+    h.bigT = add(h.big, el("b")).lastChild; h.bigS = add(h.big, el("span")).lastChild;
+    h.sure = el("div", "sureq"); h.sureT = add(h.sure, el("p")).lastChild; h.sureK = add(h.sure, el("div", "keys")).lastChild;
+    add(h.act, h.big, h.sure);
+    show(h.sure, false);
+    h.next = el("p", "soft");
+    h.temps = el("div", "temps");
+    h.keys = el("div", "keys");
+    h.pause = key("Pause", "", function(){ command(h.pause, now(), "pause", null, now().name + " pauses"); });
+    h.resume = key("Resume", "main", function(){ command(h.resume, now(), "resume", null, now().name + " goes on"); });
+    h.cancel = key("Cancel", "", function(){
+      sure(c, h.cancel, "Cancel " + title((now().telemetry || {}).filename) + "? It cannot be continued afterwards.", "Keep printing", "Cancel the print",
+        function(b){ command(b, now(), "cancel", null, now().name + ": print cancelled"); });
+    });
+    h.stop = stopKey(c);
+    add(h.keys, h.pause, h.resume, h.cancel, h.stop);
+    add(box, h.nums, h.bar, h.file, h.warn, h.act, h.next, h.temps, h.keys, el("div", "last"), moreOf(c));
+    sight.observe(c);
+    pics.push(c);
+    ["dragover", "dragleave", "drop"].forEach(function(ev){ c.addEventListener(ev, function(e){
+      if (!hasFiles(e)) { return; }
+      c.classList.toggle("drop", ev === "dragover");
+      if (ev === "drop") { S.dropOn = now().id; }
+    }); });
+    return c;
+  }
+  function stageMode(c) {
+    var cam = c.mode === "cam", h = c.h;
+    c.machine.root.style.display = c.machine.head.style.display = cam ? "none" : "";
+    c.img.style.display = cam ? "" : "none";
+    h.none.style.display = cam ? "" : "none";
+    attr(h.swapI, "d", cam ? "M6 4h12v6l-3.5 4h-5L6 10zM4 18h16M4 21h16" : "M3 7h4l2-3h6l2 3h4v13H3zM12 9a4 4 0 1 0 .01 0");
+  }
+  // Question in place: the harmless answer comes first and gets the focus.
+  function sure(c, from, text, no, yes, go) {
+    var h = c.h;
+    c.asking = true;
+    h.sureT.textContent = text;
+    empty(h.sureK);
+    function close() { c.asking = false; fillCard(c, c.item); if (from) { from.focus(); } }
+    var stay = key(no, "", close);
+    add(h.sureK, stay, key(yes, "bad sure", function(){ close(); go(from); }));
+    h.sure.onkeydown = function(e){ if (e.key === "Escape") { close(); } };
+    fillCard(c, c.item);
+    stay.focus();
+    aloud(text);
+  }
+  // Two presses on the same spot. The second counts after 0.3 s, so a double click by mistake does nothing, but hammering works.
+  function stopKey(c) {
+    var timer = 0, at = 0, b;
+    function rest() { at = 0; clearTimeout(timer); b.className = "bad"; b.textContent = "Emergency stop"; b.parentNode.classList.remove("armed"); }
+    b = key("Emergency stop", "bad", function(){
+      if (!at) {
+        at = Date.now();
+        b.className = "bad sure";
+        b.textContent = "Press again to stop now: heaters and motors off";
+        b.parentNode.classList.add("armed");
+        aloud(b.textContent);
+        timer = setTimeout(rest, 8000);
+      } else if (Date.now() - at > 300) {
+        rest();
+        command(null, c.item, "estop", null, c.item.name + ": emergency stop sent");
+      }
+    });
+    b.addEventListener("keydown", function(e){ if (e.key === "Escape" && at) { rest(); } });
+    return b;
+  }
+  function bigPress(c) {
+    var p = c.item, j = S.next[p.id], h = c.h;
+    // Sending a large file to the printer takes a while: the key says so until the hub has answered.
+    function busy(text) { c.busy = true; put(h.bigT, text); put(h.bigS, j ? title(j.filename) : ""); }
+    function rested() { c.busy = false; fillCard(c, c.item); }
+    if (c.big === "clear") {
+      // The ended print and the job this key named go along, so the hub can refuse if either has changed meanwhile.
+      busy(p.auto_next && j ? "Starting, please wait" : "One moment");
+      press(h.big, "POST", pUrl(p, "/bed-clear"), { print_id: p.last_print_id || "", job_id: j ? j.id : "" }, function(r){
+        var is = (S.status.queue || []).filter(function(x){ return x.id === r.job_id; })[0] || j;
+        return !p.auto_next ? "Noted: the bed of " + p.name + " is clear" : r.started === false ? (j || !/^no job/.test(r.reason) ? "Nothing starts on " + p.name + ": " + (/^nothing was waiting/.test(r.reason) ? "the bed was already noted as clear. Start the job yourself." : r.reason || "no job fits") : "Noted: the bed of " + p.name + " is clear") : is ? title(is.filename) + " starts on " + p.name : "Noted: the bed of " + p.name + " is clear";
+      }).then(rested);
+      return;
+    }
+    if (!j) { return; }
+    var go = function(btn){ busy("Starting, please wait"); startJob(btn, j, p).then(rested); };
+    if (sureClear(p)) { go(h.big); return; }
+    sure(c, h.big, "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
+  }
+  function startJob(btn, j, p) {
+    return press(btn, "POST", jUrl(j, "/start"), j.printer_id === "any" ? { printer_id: p.id } : undefined, function(r){
+      return r.status === "printing" || r.print_started ? title(j.filename) + " starts on " + p.name : title(j.filename) + " is on " + p.name + ", but it did not start printing";
+    });
+  }
+  function moreOf(c) {
+    var d = el("details"), h = c.h, now = function(){ return c.item; };
+    add(d, el("summary", "", "More"));
+    // Made at the first opening: most cards are never opened.
+    d.addEventListener("toggle", function(){
+      if (!d.open || h.more) { return; }
+      h.more = true;
+      h.heat = el("div", "row");
+      [["Heat for PLA", 210, 60], ["Heat for PETG", 240, 80], ["Cool down", 0, 0]].forEach(function(x){
+        add(h.heat, key(x[0], "", function(e){ command(e.currentTarget, now(), "preheat", { nozzle: x[1], bed: x[2] }, now().name + ": " + x[0].toLowerCase()); }));
+      });
+      add(h.heat, key("Home", "", function(e){ command(e.currentTarget, now(), "home", null, now().name + " moves to its home position"); }));
+      h.auto = el("input"); h.auto.type = "checkbox";
+      h.auto.addEventListener("change", function(){
+        press(h.auto, "PUT", pUrl(now()), { auto_next: h.auto.checked }, h.auto.checked ? "The next job starts once somebody said the bed is clear" : "Jobs start only when you start them");
+      });
+      h.autoL = add(el("label", "tick"), h.auto, el("span", "", "Start the next job by itself once the bed is clear"));
+      h.stats = el("p", "soft num");
+      h.served = key("Service done", "", function(){ press(h.served, "POST", pUrl(now(), "/serviced"), undefined, "Service noted for " + now().name); });
+      h.ai = el("p", "soft"); h.where = el("p", "soft");
+      var tools = add(el("div", "row"),
+        key("Check with AI", "", function(e){ press(e.currentTarget, "POST", pUrl(now(), "/ai-check"), undefined, aiSay); }),
+        key("Ask the printer now", "", function(e){ press(e.currentTarget, "POST", pUrl(now(), "/poll"), undefined, function(){ return now().name + " answered"; }); }),
+        key("OrcaSlicer address", "", function(){ copy(location.origin + "/slicer/" + now().id); }),
+        key("Edit", "", function(){ editPrinter(now()); }), h.served);
+      add(d, h.heat, h.autoL, h.stats, h.ai, h.where, tools);
+      fillCard(c, now());
+    });
+    h.moreBox = d;
+    return d;
+  }
+  function aiSay(r) { return "AI sees: " + (r.label || "ok") + " (" + Number(r.score || 0).toFixed(2) + ")"; }
+
+  function fillCard(c, p) {
+    var h = c.h, t = p.telemetry || {}, ai = p.ai || {}, state = stateOf(p), live = !!LIVE[state], job = S.running[p.id], next = S.next[p.id];
+    var pct = Math.max(0, Math.min(100, num(t.progress_pct) || 0)), spools = spoolsOf(p, t), modern = "bed_clear" in p;
+    attr(c, "data-state", state);
+    attr(c, "aria-label", p.name || p.id);
+    put(h.name, p.name || p.id);
+    put(h.state, WORDS[state] || state);
+    if (state === "complete") { pct = 100; }
+    var pic = job && job.has_thumbnail && (!t.filename || title(t.filename) === title(job.filename)) ? jUrl(job, "/thumbnail") : "";
+    if (c.mode !== "cam") {
+      c.machine.draw(p, t, state, spools, pct, pic);
+      if (state !== "printing") { css(c.machine.head, "transform", "none"); }
+    }
+    attr(h.swap, "title", c.mode === "cam" ? "Drawing" : "Camera");
+    attr(h.swap, "aria-label", (c.mode === "cam" ? "Show the drawing of " : "Show the camera of ") + (p.name || p.id));
+    if (c.img._alt !== p.name) { c.img._alt = p.name; c.img.alt = "Camera of " + (p.name || p.id); }
+
+    show(h.nums, live); show(h.bar, live);
+    if (live) {
+      var left = leftOf(t, state, job);
+      put(h.pctN, Math.floor(pct));
+      put(h.left, left ? (left.about ? "about " : "") + span(left.sec) + " left" : "Time not known yet");
+      put(h.end, left && state === "printing" ? "ends " + ending(left.sec) : state === "paused" ? "waits for you" : "");
+      css(h.bar.firstChild, "transform", "translateX(" + (pct - 100).toFixed(1) + "%)");
+      attr(h.bar, "aria-valuenow", String(Math.floor(pct)));
+      attr(h.bar, "aria-label", "Progress of " + (p.name || p.id));
+      var used = spools.filter(function(s){ return s.on && s.c; })[0];
+      css(c, "--fil", used ? used.c : "var(--plain)");
+    }
+    var named = t.filename && state !== "idle" && state !== "offline";
+    show(h.file, named);
+    if (named) {
+      put(h.fileN, title(t.filename));
+      put(h.fileS, dots([live && num(t.layer) !== null ? "Layer " + t.layer + (t.total_layers ? " of " + t.total_layers : "") : "", state === "failed" && pct ? "stopped at " + Math.floor(pct) + " %" : "", p.material]));
+      attr(h.file, "title", t.filename);
+    }
+    var st = p.stats || {}, due = num(p.service_every_hours) > 0 && num(st.hours_since_service) >= p.service_every_hours;
+    var warn = state === "offline" ? (t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
+      : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? "The AI sees a problem: " + (ai.label || "failure") + ". Look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
+    put(h.warn, warn); show(h.warn, !!warn);
+
+    // The one thing to do now
+    var big = "", head = "", sub = "", rest = !live && state !== "offline", bedT = num(t.bed_temp);
+    var hotBed = bedT !== null && bedT >= 45 ? " Careful, the bed still has " + Math.round(bedT) + " °C." : "";
+    var nextSay = next ? title(next.filename) + (secondsOf(next) ? ", " + span(secondsOf(next)) : "") : "";
+    if (rest && modern && !p.bed_clear && (next || state === "complete" || state === "failed")) {
+      big = "clear"; head = "Bed is clear";
+      sub = next ? (p.auto_next ? "Then starts: " : "Next in line, you start it: ") + nextSay : "Nothing is waiting for this printer";
+      sub += hotBed;
+    } else if (rest && next) {
+      big = "start"; head = "Start " + title(next.filename);
+      sub = dots([secondsOf(next) ? span(secondsOf(next)) : "", sureClear(p) ? "the bed is clear" : "asks first if the bed is clear"]);
+    }
+    c.big = big;
+    show(h.act, !!big || c.asking || c.busy); show(h.big, (!!big || c.busy) && !c.asking); show(h.sure, !!c.asking);
+    if (!c.busy) { put(h.bigT, head); put(h.bigS, sub); }
+    show(h.next, live && !!next);
+    if (live && next) { put(h.next, "Next: " + nextSay + (next.printer_id === "any" ? ", if no other printer takes it first" : "")); }
+
+    fillTemps(h.temps, p, t, state, spools);
+    var heats = num(t.nozzle_target) > 0 || num(t.bed_target) > 0;
+    show(h.keys, (live || heats || !!h.more && h.moreBox.open) && state !== "offline" && !c.asking);
+    show(h.pause, state === "printing"); show(h.resume, state === "paused"); show(h.cancel, live);
+    show(h.moreBox, !c.asking);
+    if (h.more) {
+      show(h.heat, !live && state !== "offline" && !/prusalink|elegoo_sdcp/.test(p.driver));
+      show(h.autoL, modern);
+      if (document.activeElement !== h.auto) { h.auto.checked = p.auto_next === true; }
+      put(h.stats, dots([num(st.prints) !== null ? st.prints + " prints" : "", num(st.hours) !== null ? Math.round(st.hours) + " hours" : "", num(st.hours_since_service) !== null && num(p.service_every_hours) > 0 ? "service in " + Math.max(0, Math.round(p.service_every_hours - st.hours_since_service)) + " hours" : ""]));
+      show(h.served, modern && num(p.service_every_hours) > 0);
+      put(h.ai, ai.worker_url ? "Last AI check: " + (ai.label || "ok") + ", " + Number(ai.score || 0).toFixed(2) + (ai.failure_streak ? ", " + ai.failure_streak + " in a row" : "") + ", by " + ai.worker_url : "No AI check yet");
+      put(h.where, dots([p.brand === p.model || String(p.model).indexOf(p.brand) === 0 ? p.model : p.brand + " " + p.model, p.driver, p.host || p.url]));
+    }
+  }
+  function deg(v, goal) { return Math.round(v) + (goal > 0 && Math.abs(goal - v) >= 2 ? " → " + Math.round(goal) : "") + " °C"; }
+  function fillTemps(box, p, t, state, spools) {
+    var list = [], heads = Array.isArray(t.toolheads) ? t.toolheads : [], slots = !!(t.ams_slots || []).length;
+    if (state !== "offline") {
+      if (heads.length > 1) {
+        heads.forEach(function(x, i){ if (num(x.temp) !== null) { list.push([/^T[0-9]+$/.test(x.id) ? "Head " + (Number(x.id.slice(1)) + 1) : x.id || "Head " + (i + 1), deg(x.temp, x.target), !slots && spools[i] ? spools[i].c : ""]); } });
+      } else if (num(t.nozzle_temp) !== null) { list.push(["Nozzle", deg(t.nozzle_temp, t.nozzle_target), ""]); }
+      if (num(t.bed_temp) !== null) { list.push(["Bed", deg(t.bed_temp, t.bed_target), ""]); }
+      if (num(t.chamber_temp) !== null) { list.push(["Chamber", deg(t.chamber_temp, t.chamber_target), ""]); }
+    }
+    while (box.children.length > list.length) { box.removeChild(box.lastChild); }
+    list.forEach(function(x, i){
+      var s = box.children[i];
+      if (!s) { s = add(el("span"), el("i"), el("span", "soft"), el("b")); box.appendChild(s); }
+      show(s.children[0], !!x[2]); if (x[2]) { css(s.children[0], "background-color", x[2]); }
+      put(s.children[1], x[0] + " "); put(s.children[2], x[1]);
+    });
+    show(box, list.length > 0);
+  }
+  function wantsOf(p) {
+    var s = stateOf(p), next = S.next[p.id];
+    if (s === "paused") { return "paused"; }
+    if (s === "failed") { return "fault"; }
+    if ((p.ai || {}).is_failure && s === "printing") { return "looks wrong"; }
+    if ("bed_clear" in p && !p.bed_clear && (s === "complete" || (s === "idle" && !!next))) { return "clear bed"; }
+    if ((s === "idle" || s === "complete") && next) { return "can start"; }
+    return "";
+  }
+  function renderPrinters(st) {
+    var wants = [];
+    sync($("fleet"), st.printers, makeCard, fillCard);
+    document.body.classList.toggle("solo", st.printers.length === 1);
+    show($("empty"), !st.printers.length);
+    if (st.printers.length > 2) { st.printers.forEach(function(p){ var w = wantsOf(p); if (w) { wants.push({ id: p.id, say: (p.name || p.id) + ": " + w }); } }); }
+    sync($("wants"), wants.slice(0, 8), function(){
+      var b = key("", "", function(){ var c = $("p-" + b.item.id); if (c) { c.scrollIntoView({ block: "start" }); c.focus({ preventScroll: true }); } });
+      return b;
+    }, function(b, w){ put(b, w.say); });
+    show($("wants"), wants.length > 0);
+    renderAlerts(st);
+  }
+  function renderAlerts(st) {
+    var list = (st.alerts || []).map(function(a, i){ return { id: a.ts + "/" + a.kind + "/" + a.message, a: a }; });
+    var seen = {};
+    list = list.filter(function(x){ if (seen["k" + x.id]) { return false; } seen["k" + x.id] = 1; return true; });
+    var newest = list.length ? list[0].a.ts : 0;
+    if (S.lastAlert !== undefined && newest > S.lastAlert) { toast(list[0].a.message); }
+    S.lastAlert = newest;
+    show($("alerts-all"), list.length > 4 && !S.allAlerts);
+    if (!list.length) { list = [{ id: "none", a: { message: "Nothing has happened yet. Finished and failed prints show up here." } }]; }
+    sync($("alerts"), S.allAlerts ? list : list.slice(0, 4), function(x){
+      var li = el("li"), bad = /fail|offline|spaghetti|error|pause/i.test(x.a.kind || "");
+      return add(li, el("span", bad ? "warn" : "", x.a.message || x.a.kind), el("span", "soft num", x.a.ts ? clock(x.a.ts * 1000) : ""));
+    }, function(){});
+  }
+
+  // ---- Queue ----
+  function thumbOf(box, name, has, url) {
+    var sig = has ? url : "~" + name;
+    if (box._sig === sig) { return; }
+    box._sig = sig;
+    empty(box);
+    if (has) {
+      var img = el("img"); img.alt = ""; img.loading = "lazy";
+      img.addEventListener("error", function(){ thumbOf(box, name, false); });
+      img.src = url;
+      box.appendChild(img);
+    } else {
+      var s = svg("svg", { viewBox: "68 40 104 104", "aria-hidden": "true" }, box);
+      svg("path", { d: rowsPath(shapeOf(name), 0, ROWS, 138), fill: "none", stroke: "var(--plain)", "stroke-width": 3, "stroke-linecap": "round" }, s);
+    }
+  }
+  function printerName(id) {
+    if (id === "any") { return "Any printer"; }
+    var p = S.status && S.status.printers.filter(function(x){ return x.id === id; })[0];
+    return p ? p.name || id : id;
+  }
+  function jobRow(waits) {
+    return function(){
+      var li = el("li", waits ? "job" : "job still"), r = {}, now = function(){ return li.item; };
+      li.r = r;
+      if (waits) { r.grip = key("", "grip", function(){}); r.grip.tabIndex = -1; r.grip.setAttribute("aria-hidden", "true"); li.appendChild(r.grip); dragging(li, r.grip); }
+      r.pic = el("div", "pic"); r.name = el("p", "name"); r.sub = el("p", "soft num"); r.acts = el("div", "acts row");
+      add(li, r.pic, add(el("div"), r.name, r.sub), r.acts);
+      if (waits) {
+        r.up = key("Up", "", function(){ moveJob(now(), -1, r.up); });
+        r.down = key("Down", "", function(){ moveJob(now(), 1, r.down); });
+        r.go = key("Start", "", function(){ startFromQueue(li, r.go); });
+        add(r.acts, r.up, r.down, r.go);
+      } else {
+        r.again = key("Print again", "", function(){ press(r.again, "POST", jUrl(now(), "/again"), undefined, title(now().filename) + " waits at the end of the queue"); });
+        add(r.acts, r.again);
+      }
+      r.del = key("Remove", "", function(){
+        if (r.del._sure) { r.del._sure = false; press(r.del, "DELETE", jUrl(now()), undefined, title(now().filename) + " removed"); return; }
+        if (!waits && now().status !== "printing") { press(r.del, "DELETE", jUrl(now()), undefined, title(now().filename) + " removed"); return; }
+        r.del._sure = true; r.del.textContent = "Really remove?"; r.del.className = "bad sure"; aloud("Press again to remove");
+        setTimeout(function(){ r.del._sure = false; r.del.textContent = "Remove"; r.del.className = ""; }, 5000);
+      });
+      add(r.acts, r.del);
+      return li;
+    };
+  }
+  var RESULT = { printing: "Printing", uploaded: "On the printer, not started", finished: "Finished", failed: "Failed", upload_failed: "Could not be sent", cancelled: "Cancelled", unknown: "Result not known" };
+  function fillJob(li, j, i) {
+    var r = li.r, md = j.metadata || {}, n = j.needs || {}, waits = j.status === "queued", count = S.waiting.length;
+    put(r.name, title(j.filename));
+    attr(r.name, "title", j.filename);
+    var who = printerName(j.printer_id);
+    if (j.printer_id === "any" && (n.material || n.model)) { who += " with " + [n.material, n.model].filter(Boolean).join(", "); }
+    put(r.sub, dots([waits ? "" : RESULT[j.status] || j.status, who, secondsOf(j) ? span(secondsOf(j)) : "", gramsOf(j) ? weight(gramsOf(j)) : "", md.filament_type]));
+    thumbOf(r.pic, j.filename, j.has_thumbnail, jUrl(j, "/thumbnail"));
+    if (waits) {
+      var movable = S.modern && count > 1;
+      show(r.up, movable); show(r.down, movable); r.grip.style.visibility = movable ? "" : "hidden";
+      attr(r.up, "aria-disabled", i === 0 ? "true" : null); attr(r.down, "aria-disabled", i === count - 1 ? "true" : null);
+      css(r.up, "opacity", i === 0 ? "0.45" : "1"); css(r.down, "opacity", i === count - 1 ? "0.45" : "1");
+      attr(r.up, "aria-label", "Move " + title(j.filename) + " up"); attr(r.down, "aria-label", "Move " + title(j.filename) + " down");
+      attr(r.go, "aria-label", "Start " + title(j.filename));
+    } else { show(r.again, S.modern && j.status !== "printing"); attr(r.again, "aria-label", "Print " + title(j.filename) + " again"); }
+  }
+  // Asks in the row itself which bed is clear: one key for each free printer that fits.
+  function startFromQueue(li, btn) {
+    var j = li.item, r = li.r;
+    var fit = S.status.printers.filter(function(p){ var s = stateOf(p); return !LIVE[s] && s !== "offline" && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j))); });
+    function go(p, from) { from.textContent = "Starting"; startJob(from, j, p).then(function(){ from.textContent = from === btn ? "Start" : p.name; close(); }); }
+    function close() { if (r.ask) { var had = r.ask.contains(document.activeElement); li.removeChild(r.ask); r.ask = null; show(r.acts, true); if (had) { btn.focus(); } } }
+    if (!fit.length) { toast(j.printer_id === "any" ? "No free printer fits this job" : printerName(j.printer_id) + " is busy or not reachable"); return; }
+    if (fit.length === 1 && sureClear(fit[0])) { go(fit[0], btn); return; }
+    var one = fit.length === 1, text = one ? "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
+    r.ask = add(el("div", "acts"), el("p", "", text));
+    var keys = add(r.ask, el("div", "row")).lastChild, no = key("Not now", "", close);
+    keys.appendChild(no);
+    fit.forEach(function(p){ keys.appendChild(key(one ? "Yes, start" : p.name || p.id, "main", function(e){ go(p, e.currentTarget); })); });
+    r.ask.addEventListener("keydown", function(e){ if (e.key === "Escape") { close(); } });
+    show(r.acts, false);
+    li.appendChild(r.ask);
+    no.focus();
+    aloud(text);
+  }
+  function moveTo(j, place) {
+    // `to` is a place in the whole list, which also holds jobs that are printing or done.
+    var all = S.status.queue, target = S.waiting[place];
+    if (!target || target.id === j.id) { return; }
+    var to = all.indexOf(target);
+    all.splice(all.indexOf(j), 1);
+    all.splice(to, 0, j);
+    S.text = "";
+    plan(S.status); renderQueue(S.status);
+    aloud(title(j.filename) + " is now number " + (place + 1) + " of " + S.waiting.length);
+    press(null, "POST", jUrl(j, "/move"), { to: to });
+  }
+  function moveJob(j, by, btn) { moveTo(j, S.waiting.indexOf(j) + by); btn.focus(); }
+  function dragging(li, grip) {
+    var y0 = 0, place = -1;
+    grip.addEventListener("pointerdown", function(e){
+      if (e.button || !S.modern) { return; }
+      y0 = e.clientY; place = S.waiting.indexOf(li.item); S.drag = true;
+      li._mid = Array.prototype.map.call(li.parentNode.children, function(x){ var r = x.getBoundingClientRect(); return r.top + r.height / 2; });
+      grip.setPointerCapture(e.pointerId);
+      li.classList.add("up");
+    });
+    grip.addEventListener("pointermove", function(e){
+      if (place < 0) { return; }
+      var dy = e.clientY - y0, from = S.waiting.indexOf(li.item), mid = li._mid[from] + dy, to = 0, tall = li.offsetHeight + 8;
+      li._mid.forEach(function(m, i){ if (i !== from && mid > m) { to += 1; } });
+      place = to;
+      Array.prototype.forEach.call(li.parentNode.children, function(x, i){
+        x.style.transform = x === li ? "translateY(" + dy + "px)" : i > from && i <= to ? "translateY(" + -tall + "px)" : i < from && i >= to ? "translateY(" + tall + "px)" : "";
+      });
+    });
+    function end(ok) {
+      return function(){
+        if (place < 0) { return; }
+        var to = place;
+        place = -1; S.drag = false;
+        li.classList.remove("up");
+        Array.prototype.forEach.call(li.parentNode.children, function(x){ x.style.transform = ""; });
+        if (ok) { moveTo(li.item, to); }
+        S.text = "";
       };
-      card.appendChild(card.head);
-      card.appendChild(card.img);
-      var row = el("div", "btn-row");
-      var b = el("button", "small primary", "Inspect with AI Phone");
-      b.addEventListener("click", function(){
-        apiFetch("/api/printers/" + encodeURIComponent(pid) + "/ai-check", { method: "POST" })
-          .then(function(r){ toast(pid + ": score=" + r.score + " (" + r.worker_url + ")"); refreshAll(); })
-          .catch(function(e){ toast("Error: " + e.message); });
-      });
-      row.appendChild(b);
-      card.appendChild(row);
-    });
+    }
+    grip.addEventListener("pointerup", end(true));
+    grip.addEventListener("pointercancel", end(false));
+  }
+  function renderQueue(st) {
+    if (S.drag) { return; }
+    var q = st.queue || [], now = q.filter(function(j){ return j.status === "printing" || j.status === "uploaded"; });
+    var done = q.filter(function(j){ return j.status !== "queued" && j.status !== "printing" && j.status !== "uploaded"; }).reverse();
+    sync($("q-wait"), S.waiting, jobRow(true), fillJob);
+    sync($("q-now"), now, jobRow(false), fillJob);
+    sync($("q-done"), S.allDone ? done : done.slice(0, 8), jobRow(false), fillJob);
+    show($("q-none"), !S.waiting.length); show($("q-now-w"), now.length > 0); show($("q-done-w"), done.length > 0); show($("q-more"), done.length > 8 && !S.allDone);
+    options($("up-printer"), st.printers.map(function(p){ return [p.id, p.name || p.id]; }).concat(S.modern && st.printers.length > 1 ? [["any", "Any printer that fits"]] : []));
+    var models = {};
+    st.printers.forEach(function(p){ if (p.preset_id) { models[p.preset_id] = p.model; } });
+    options($("up-model"), [["", "Any that fits the file"]].concat(Object.keys(models).map(function(k){ return [k, models[k]]; })));
+    upForm();
   }
 
-  function renderSlicerAndQueue(st) {
-    var shown = (st.printers || []).map(function(p){ return [p.id, p.name, p.driver, p.brand, p.model]; });
-    if (!hasChanged("slicer", [shown, st.queue])) return;
-    var sel = document.getElementById("up-printer");
-    var prevVal = sel.value;
-    clearNode(sel);
-    var urlsBox = document.getElementById("orcaslicer-urls");
-    clearNode(urlsBox);
-    var origin = window.location.origin;
-
-    (st.printers || []).forEach(function(p){
-      var opt = el("option", "", (p.name || p.id) + " [" + p.driver + "]");
-      opt.value = p.id;
-      sel.appendChild(opt);
-      var uStr = origin + "/slicer/" + p.id;
-      var line = el("div", "codebox");
-      line.style.marginBottom = "6px";
-      line.style.display = "flex";
-      line.style.alignItems = "center";
-      line.style.justifyContent = "space-between";
-      line.style.gap = "8px";
-      line.appendChild(el("span", "", p.id + " (" + p.brand + " " + p.model + ") -> " + uStr));
-      var cBtn = el("button", "small", "Copy");
-      cBtn.addEventListener("click", function(){ copyText(uStr); });
-      line.appendChild(cBtn);
-      urlsBox.appendChild(line);
+  // ---- Sending files ----
+  var files = [], xhr = null;
+  function hasFiles(e) { return !!e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0; }
+  function take(list) {
+    var good = [], bad = "";
+    Array.prototype.forEach.call(list, function(f){
+      if (!FILE_OK.test(f.name)) { bad = f.name + " is not a sliced file (.gcode, .bgcode, .3mf)"; }
+      else if (f.size > 64 * 1048576) { bad = f.name + " is larger than 64 MB"; }
+      else { good.push(f); }
     });
-    if (prevVal) { sel.value = prevVal; }
-
-    var tb = document.getElementById("queue-tbody");
-    clearNode(tb);
-    var q = st.queue || [];
-    if (!q.length) {
-      var tr0 = el("tr");
-      var td0 = el("td", "muted", "Print queue is empty.");
-      td0.colSpan = 6;
-      tr0.appendChild(td0);
-      tb.appendChild(tr0);
-      return;
-    }
-    q.forEach(function(item){
-      var tr = el("tr");
-      tr.appendChild(el("td", "", item.id));
-      tr.appendChild(el("td", "", item.printer_id));
-      tr.appendChild(el("td", "", item.filename));
-      var md = item.metadata || {};
-      var mdTxt = [md.slicer, md.filament_type, md.filament_grams ? (md.filament_grams + "g") : "", md.nozzle_temp ? ("N:" + md.nozzle_temp + "C") : ""].filter(Boolean).join(" · ") || "-";
-      tr.appendChild(el("td", "", mdTxt));
-      tr.appendChild(el("td", "", item.status));
-      var actTd = el("td");
-      var bStart = el("button", "small primary", "Start");
-      bStart.style.marginRight = "6px";
-      bStart.addEventListener("click", function(){
-        apiFetch("/api/queue/" + encodeURIComponent(item.id) + "/start", { method: "POST" })
-          .then(function(r){ toast("Queue start: " + (r.status || (r.ok ? "started" : "failed"))); refreshAll(); })
-          .catch(function(e){ toast("Error: " + e.message); });
-      });
-      var bDel = el("button", "small danger", "Delete");
-      bDel.addEventListener("click", function(){
-        if (!window.confirm("Remove queued job '" + item.filename + "'?")) return;
-        apiFetch("/api/queue/" + encodeURIComponent(item.id), { method: "DELETE" })
-          .then(function(){ toast("Removed " + item.id); refreshAll(); })
-          .catch(function(e){ toast("Error: " + e.message); });
-      });
-      actTd.appendChild(bStart); actTd.appendChild(bDel);
-      tr.appendChild(actTd);
-      tb.appendChild(tr);
+    if (bad) { toast(bad); }
+    files = good;
+    upForm();
+  }
+  function upForm() {
+    var any = $("up-printer").value === "any", mode = any ? "queue=1" : $("up-mode").value;
+    put($("up-name"), files.length ? files.map(function(f){ return f.name; }).join(", ") : "Choose sliced files, or drop them here");
+    show($("up-mode-f"), !any); show($("up-mat-f"), any); show($("up-model-f"), any);
+    show($("up-clear-f"), mode === "print=1");
+    if (mode !== "print=1") { $("up-clear").checked = false; }
+    put($("up-go"), mode === "queue=1" ? "Add to the queue" : mode === "print=1" ? "Send and start printing" : "Send to the printer");
+  }
+  function sendFile(file, url) {
+    return new Promise(function(done, fail){
+      xhr = new XMLHttpRequest();
+      xhr.open("POST", url);
+      if (token) { xhr.setRequestHeader("Authorization", "Bearer " + token); }
+      xhr.upload.onprogress = function(e){
+        var pct = e.lengthComputable ? e.loaded / e.total * 100 : 0;
+        css($("up-bar").firstChild, "transform", "translateX(" + (pct - 100).toFixed(1) + "%)");
+        attr($("up-bar"), "aria-valuenow", String(Math.round(pct)));
+        put($("up-say"), pct >= 100 ? file.name + " is with the hub, which now reads it and passes it on" : file.name + ": " + Math.round(pct) + " % of " + (file.size / 1048576).toFixed(1) + " MB");
+      };
+      xhr.onload = function(){ var c = xhr.status, t = xhr.responseText; refused(c); try { done(answer(c, t)); } catch (e) { fail(e); } };
+      xhr.onerror = function(){ fail(new Error("The connection to the hub broke while sending " + file.name)); };
+      xhr.onabort = function(){ fail(new Error("Stopped. " + file.name + " was not sent.")); };
+      var fd = new FormData();
+      fd.append("file", file, file.name);
+      xhr.send(fd);
     });
   }
-
-  function renderAIWorkers(st) {
-    if (!hasChanged("ai", [st.ai_workers, st.alerts])) return;
-    var tb = document.getElementById("workers-tbody");
-    clearNode(tb);
-    var workers = st.ai_workers || [];
-    if (!workers.length) {
-      var tr0 = el("tr");
-      var td0 = el("td", "muted", "No remote AI phones registered — local stdlib fallback active.");
-      td0.colSpan = 8;
-      tr0.appendChild(td0);
-      tb.appendChild(tr0);
-    } else {
-      workers.forEach(function(w){
-        var tr = el("tr");
-        tr.appendChild(el("td", "", w.id));
-        tr.appendChild(el("td", "", w.kind || "printfarm-ai-node"));
-        tr.appendChild(el("td", "", w.url));
-        tr.appendChild(el("td", "", w.healthy ? "HEALTHY" : ("ERROR: " + (w.last_error || "unreachable"))));
-        tr.appendChild(el("td", "", w.last_backend || "-"));
-        tr.appendChild(el("td", "", (w.last_latency_ms || 0) + " ms"));
-        tr.appendChild(el("td", "", (w.requests || 0) + " / " + (w.failures || 0)));
-        var tdA = el("td");
-        var bDel = el("button", "small danger", "Remove");
-        bDel.addEventListener("click", function(){
-          apiFetch("/api/ai/workers/" + encodeURIComponent(w.id), { method: "DELETE" })
-            .then(function(){ toast("Removed AI worker " + w.id); refreshAll(); })
-            .catch(function(e){ toast("Error: " + e.message); });
-        });
-        tdA.appendChild(bDel);
-        tr.appendChild(tdA);
-        tb.appendChild(tr);
+  $("up").addEventListener("submit", function(e){
+    e.preventDefault();
+    var pid = $("up-printer").value, any = pid === "any", mode = any ? "queue=1" : $("up-mode").value;
+    if (xhr) { return; }
+    if (!pid) { toast("Add a printer first, in Settings"); return; }
+    if (!files.length) { $("up-file").click(); return; }
+    if (mode === "print=1" && !$("up-clear").checked) { toast("Say first that the bed is clear"); $("up-clear").focus(); return; }
+    if (mode === "print=1" && files.length > 1) { toast("Only one file can start at once. Add the others to the queue."); return; }
+    var url = "/api/printers/" + encodeURIComponent(pid) + "/upload?" + mode;
+    if (any && $("up-mat").value) { url += "&material=" + encodeURIComponent($("up-mat").value); }
+    if (any && $("up-model").value) { url += "&model=" + encodeURIComponent($("up-model").value); }
+    show($("up-prog"), true); show($("up-stop"), true); $("up-go").disabled = true;
+    var said = "";
+    files.reduce(function(before, f){
+      return before.then(function(){ return sendFile(f, url); }).then(function(r){
+        if (r.ok === false) { throw new Error(r.error || (r.driver_result && r.driver_result.detail) || "The printer refused " + f.name); }
+        said = title(r.filename || f.name) + (r.queued ? " waits in the queue" : r.print_started ? " starts printing" : " is on the printer" + (mode === "print=1" ? ", but does not print. " + ((r.driver_result || {}).detail || "") : ""));
+        files = files.filter(function(x){ return x !== f; });
       });
-    }
-
-    var ab = document.getElementById("alerts-tbody");
-    clearNode(ab);
-    var alerts = st.alerts || [];
-    if (!alerts.length) {
-      var tr1 = el("tr");
-      var td1 = el("td", "muted", "No alerts recorded yet.");
-      td1.colSpan = 3;
-      tr1.appendChild(td1);
-      ab.appendChild(tr1);
-    } else {
-      alerts.forEach(function(a){
-        var tr = el("tr");
-        tr.appendChild(el("td", "", new Date((a.ts || 0) * 1000).toLocaleTimeString()));
-        tr.appendChild(el("td", "", a.kind || "alert"));
-        tr.appendChild(el("td", "", a.message || ""));
-        ab.appendChild(tr);
-      });
-    }
-  }
-
-  function renderPresets() {
-    var brands = ["All"];
-    state.presets.forEach(function(p){ if (brands.indexOf(p.brand) === -1) brands.push(p.brand); });
-    var bBar = document.getElementById("brand-filters");
-    clearNode(bBar);
-    brands.forEach(function(b){
-      var btn = el("button", "small " + (state.selectedBrand === b ? "primary" : ""), b);
-      btn.addEventListener("click", function(){ state.selectedBrand = b; renderPresets(); });
-      bBar.appendChild(btn);
+    }, Promise.resolve()).then(function(){ toast(said); $("up-file").value = ""; $("up-clear").checked = false; }).catch(function(err){ toast(err.message); }).then(function(){
+      xhr = null;
+      show($("up-prog"), false); show($("up-stop"), false); $("up-go").disabled = false;
+      upForm(); refresh();
     });
-
-    var q = (document.getElementById("preset-search").value || "").trim().toLowerCase();
-    var grid = document.getElementById("preset-grid");
-    clearNode(grid);
-    state.presets.filter(function(p){
-      if (state.selectedBrand !== "All" && p.brand !== state.selectedBrand) return false;
-      if (q && (p.brand + " " + p.model + " " + p.driver + " " + p.id).toLowerCase().indexOf(q) === -1) return false;
-      return true;
-    }).forEach(function(p){
-      var card = el("div", "preset-card");
-      card.appendChild(el("div", "card-title", p.model));
-      card.appendChild(el("div", "muted", p.brand + " · driver: " + p.driver + " · port " + p.default_port));
-      card.appendChild(el("div", "muted", (p.build_volume_mm || []).join("x") + " mm · " + p.toolheads + "T" + (p.ams_supported ? " · AMS/MMU" : "")));
-      card.addEventListener("click", function(){
-        document.getElementById("p-preset").value = p.id;
-        document.getElementById("p-name").value = p.model;
-        document.getElementById("p-driver").value = p.driver;
-        document.getElementById("p-port").value = String(p.default_port);
-        if (!document.getElementById("p-id").value) {
-          document.getElementById("p-id").value = p.id;
-        }
-        document.getElementById("p-cam").removeAttribute("data-redacted-cam");
-        document.getElementById("preset-hint").textContent = p.notes || ("Selected " + p.model);
-        toast("Loaded preset: " + p.model);
-      });
-      grid.appendChild(card);
-    });
-  }
-
-  document.getElementById("preset-search").addEventListener("input", renderPresets);
-
-  document.getElementById("p-save").addEventListener("click", function(){
-    var drv = document.getElementById("p-driver").value;
-    var ser = document.getElementById("p-serial").value.trim();
-    var apiKeyVal = document.getElementById("p-apikey").value.trim();
-    var accessVal = document.getElementById("p-access").value.trim();
-    var camInput = document.getElementById("p-cam");
-    var camVal = camInput.value.trim();
-    var payload = {
-      id: document.getElementById("p-id").value.trim().toLowerCase(),
-      name: document.getElementById("p-name").value.trim(),
-      preset_id: document.getElementById("p-preset").value.trim().toLowerCase(),
-      driver: drv,
-      host: document.getElementById("p-host").value.trim(),
-      port: Number(document.getElementById("p-port").value || 7125),
-      serial: ser,
-      material: document.getElementById("p-mat").value,
-      auto_pause: document.getElementById("p-autopause").value === "true"
-    };
-    if (apiKeyVal) { payload.api_key = apiKeyVal; }
-    if (accessVal) { payload.access_code = accessVal; }
-    if (drv === "elegoo_sdcp" && ser) { payload.mainboard_id = ser; }
-    if (camVal || !camInput.getAttribute("data-redacted-cam")) {
-      payload.camera_url = camVal;
-    }
-    apiFetch("/api/printers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function(r){
-      toast("Saved printer: " + (r.printer ? r.printer.id : payload.id));
-      document.getElementById("p-apikey").value = "";
-      document.getElementById("p-access").value = "";
-      refreshAll();
-    }).catch(function(e){ toast("Save failed: " + e.message); });
+  });
+  $("up-stop").addEventListener("click", function(){ if (xhr) { xhr.abort(); } });
+  $("up-file").addEventListener("change", function(){ take($("up-file").files); });
+  $("up-printer").addEventListener("change", upForm);
+  $("up-mode").addEventListener("change", upForm);
+  document.addEventListener("dragover", function(e){ if (hasFiles(e)) { e.preventDefault(); $("up").classList.add("over"); } });
+  document.addEventListener("dragleave", function(e){ if (!e.relatedTarget) { $("up").classList.remove("over"); } });
+  document.addEventListener("drop", function(e){
+    if (!hasFiles(e)) { return; }
+    e.preventDefault();
+    $("up").classList.remove("over");
+    take(e.dataTransfer.files);
+    var on = S.dropOn;
+    S.dropOn = "";
+    location.hash = "queue";
+    showView();
+    if (on) { $("up-printer").value = on; upForm(); }
+    $("up-go").focus();
   });
 
-  document.getElementById("up-submit").addEventListener("click", function(){
-    var pid = document.getElementById("up-printer").value;
-    var fInput = document.getElementById("up-file");
-    var mode = document.getElementById("up-mode").value;
-    if (!pid) { toast("Select a target printer first."); return; }
-    if (!fInput.files || !fInput.files.length) { toast("Select a sliced file first."); return; }
-    var file = fInput.files[0];
-    var fd = new FormData();
-    fd.append("file", file, file.name);
-    var qs = mode === "print" ? "?print=1" : (mode === "queue" ? "?queue=1" : "?print=0");
-    apiFetch("/api/printers/" + encodeURIComponent(pid) + "/upload" + qs, {
-      method: "POST",
-      body: fd
-    }).then(function(r){
-      if (r && r.ok === false) {
-        toast("Upload failed: " + (r.error || (r.driver_result && r.driver_result.detail) || "printer rejected upload"));
-        refreshAll();
-        return;
+  // ---- History ----
+  var hist = { limit: 50, at: 0, mark: "" };
+  function loadHistory(force) {
+    var mark = JSON.stringify([hist.limit, $("h-who").value, (S.status.queue || []).map(function(j){ return j.status; }), S.lastAlert]);
+    if (!force && hist.mark === mark && Date.now() - hist.at < 60000) { return; }
+    hist.mark = mark; hist.at = Date.now();
+    ask("/api/history?limit=" + hist.limit + "&printer_id=" + encodeURIComponent($("h-who").value)).then(renderHistory).catch(function(e){
+      $("h-say").textContent = e.code === 404 ? "This hub does not keep a history yet. Update it to see past prints here." : "The history could not be read: " + e.message;
+      show($("h-say"), true); show($("h-csv"), e.code !== 404);
+    });
+  }
+  function renderHistory(d) {
+    var items = d.items || [], t = d.totals || {}, box = $("h-sum");
+    show($("h-csv"), true);
+    $("h-say").textContent = "No prints yet. Every print that ends shows up here.";
+    show($("h-say"), !items.length); show(box, items.length > 0);
+    var tiles = [["prints", "Prints", t.prints], ["ok", "Finished", t.prints ? Math.round((t.finished || 0) / t.prints * 100) + " %" : ""], ["hours", "Hours", num(t.hours) !== null ? (t.hours < 10 ? Math.round(t.hours * 10) / 10 : Math.round(t.hours)) : ""],
+      ["fil", "Filament", num(t.filament_grams) ? weight(t.filament_grams) : ""], ["cost", "Cost", num(t.cost) ? money(t.cost) : ""]];
+    sync(box, tiles.filter(function(x){ return x[2] !== "" && x[2] !== undefined; }).map(function(x){ return { id: x[0], n: x[1], v: x[2] }; }), function(){ return add(el("div"), el("b"), el("span", "soft")); },
+      function(n, x){ put(n.children[0], x.v); put(n.children[1], x.n); });
+    sync($("h-list"), items, function(){
+      var li = el("li", "job still"), r = li.r = { pic: el("div", "pic"), name: el("p", "name"), sub: el("p", "soft num"), res: el("b", "res") };
+      return add(li, r.pic, add(el("div"), r.name, r.sub), add(el("div", "acts"), r.res));
+    }, function(li, x){
+      var r = li.r;
+      put(r.name, title(x.filename)); attr(r.name, "title", x.filename);
+      put(r.sub, dots([x.printer_name || printerName(x.printer_id), x.ended_at ? clock(x.ended_at * 1000) : "", num(x.duration_sec) ? span(x.duration_sec) : "", num(x.filament_grams) ? weight(x.filament_grams) : "", x.material, num(x.cost) ? money(x.cost) : ""]));
+      put(r.res, RESULT[x.result] || x.result); attr(r.res, "class", "res " + x.result);
+      thumbOf(r.pic, x.filename, x.has_thumbnail, "/api/history/" + encodeURIComponent(x.id) + "/thumbnail");
+    });
+    show($("h-more"), items.length >= hist.limit && (num(t.prints) || 0) > items.length);
+  }
+  $("h-more").addEventListener("click", function(){ hist.limit += 100; loadHistory(true); });
+  $("h-who").addEventListener("change", function(){ hist.limit = 50; loadHistory(true); });
+
+  // ---- Cameras ----
+  function camSay(p) {
+    var s = stateOf(p), t = p.telemetry || {};
+    return (WORDS[s] || s) + (LIVE[s] ? " " + Math.floor(num(t.progress_pct) || 0) + " %" : "");
+  }
+  function renderCams(st) {
+    show($("cams-none"), !st.printers.length);
+    sync($("cams"), st.printers, function(){
+      var b = key("", "shot", function(){ openFull(b.item.id, b); }), none = el("span", "none", "No picture");
+      b.img = picture("", none); b.img.alt = "";
+      b.nm = el("b"); b.st = el("span", "num");
+      add(b, b.img, none, add(el("span", "cap"), b.nm, b.st));
+      b.shows = function(){ return true; };
+      pics.push(b); sight.observe(b);
+      return b;
+    }, function(b, p){ put(b.nm, p.name || p.id); put(b.st, (p.ai || {}).is_failure && LIVE[stateOf(p)] ? "AI: " + p.ai.label : camSay(p)); attr(b, "aria-label", "Camera of " + (p.name || p.id) + ", " + camSay(p) + ". Show large"); });
+  }
+  var full = { id: "", from: null, timer: 0 };
+  var fullImg = $("full-img");
+  fullImg.addEventListener("load", function(){ fullImg._busy = false; show($("full-none"), false); fullImg.style.visibility = ""; fullNext(); });
+  fullImg.addEventListener("error", function(){ fullImg._busy = false; show($("full-none"), true); fullImg.style.visibility = "hidden"; fullNext(6000); });
+  function fullNext(ms) { clearTimeout(full.timer); full.timer = setTimeout(fullLoad, ms || 2000); }
+  function fullLoad() {
+    if (!full.id || document.hidden) { return; }
+    fullImg.src = "/api/printers/" + encodeURIComponent(full.id) + "/snapshot?t=" + Date.now();
+  }
+  function fullSay() {
+    var p = S.status.printers.filter(function(x){ return x.id === full.id; })[0];
+    if (!p) { closeFull(); return; }
+    put($("full-name"), p.name || p.id); put($("full-say"), camSay(p)); fullImg.alt = "Camera of " + (p.name || p.id);
+  }
+  function openFull(id, from) {
+    full.id = id; full.from = from || full.from;
+    show($("full"), true); show($("full-prev"), S.status.printers.length > 1); show($("full-next"), S.status.printers.length > 1);
+    fullImg.style.visibility = "hidden";
+    fullSay(); fullLoad();
+    if (from) {
+      $("full-close").focus();
+      if ($("full").requestFullscreen) { $("full").requestFullscreen().catch(function(){}); }
+    }
+  }
+  function closeFull() {
+    if ($("full").hidden) { return; }
+    full.id = ""; clearTimeout(full.timer);
+    show($("full"), false); fullImg.removeAttribute("src");
+    if (document.fullscreenElement) { document.exitFullscreen().catch(function(){}); }
+    if (full.from) { full.from.focus(); }
+    loadPics();
+  }
+  function fullStep(by) {
+    var list = S.status.printers, i = list.map(function(p){ return p.id; }).indexOf(full.id);
+    openFull(list[(i + by + list.length) % list.length].id);
+  }
+  $("full-close").addEventListener("click", closeFull);
+  $("full-prev").addEventListener("click", function(){ fullStep(-1); });
+  $("full-next").addEventListener("click", function(){ fullStep(1); });
+  document.addEventListener("fullscreenchange", function(){ if (!document.fullscreenElement) { closeFull(); if (full.from) { full.from.focus(); } } });  // before this nothing outside takes the focus
+  $("full").addEventListener("keydown", function(e){
+    if (e.key === "Escape") { closeFull(); }
+    if (e.key === "ArrowLeft") { fullStep(-1); }
+    if (e.key === "ArrowRight") { fullStep(1); }
+    if (e.key === "Tab") {
+      var keys = Array.prototype.filter.call($("full").querySelectorAll("button"), function(b){ return !b.hidden; }), at = keys.indexOf(document.activeElement);
+      e.preventDefault();
+      keys[(at + (e.shiftKey ? -1 : 1) + keys.length) % keys.length].focus();
+    }
+  });
+
+  // ---- Settings ----
+  function copy(text) {
+    function old() {
+      var ta = el("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      var had = document.activeElement;
+      document.body.appendChild(ta); ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      if (had) { had.focus(); }
+      toast(ok ? "Copied: " + text : "Copy this: " + text);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(function(){ toast("Copied: " + text); }, old); } else { old(); }
+  }
+  function lineWith(cls, buttons) {
+    return function(){
+      var li = el("li"), keys = el("div", "row");
+      li.a = el("b"); li.b = el("span", "soft " + cls);
+      add(li, add(el("div"), li.a, el("br"), li.b), keys);
+      buttons.forEach(function(x){ keys.appendChild(key(x[0], x[2] || "", function(e){ x[1](li.item, e.currentTarget); })); });
+      return li;
+    };
+  }
+  function twice(btn, text, go) {
+    if (btn._sure) { btn._sure = false; go(); return; }
+    var was = btn.textContent;
+    btn._sure = true; btn.textContent = text; btn.classList.add("sure"); aloud(text);
+    setTimeout(function(){ btn._sure = false; btn.textContent = was; btn.classList.remove("sure"); }, 6000);
+  }
+  function renderSettings(st) {
+    sync($("s-list"), st.printers, lineWith("", [["Edit", function(p){ editPrinter(p); }], ["Remove", function(p, b){ twice(b, "Really remove?", function(){ press(b, "DELETE", pUrl(p), undefined, p.name + " removed"); }); }, "bad"]]),
+      function(li, p){ put(li.a, p.name || p.id); put(li.b, dots([p.model, p.host || p.url, WORDS[stateOf(p)] || stateOf(p)])); });
+    sync($("s-urls"), st.printers, lineWith("code", [["Copy", function(p){ copy(location.origin + "/slicer/" + p.id); }]]), function(li, p){ put(li.a, p.name || p.id); put(li.b, location.origin + "/slicer/" + p.id); });
+    sync($("s-workers"), st.ai_workers || [], lineWith("num", [["Remove", function(w, b){ twice(b, "Really remove?", function(){ press(b, "DELETE", "/api/ai/workers/" + encodeURIComponent(w.id), undefined, "AI phone removed"); }); }, "bad"]]),
+      function(li, w){ put(li.a, w.name || w.id); put(li.b, dots([w.healthy ? "Works" : "Problem: " + (w.last_error || "does not answer"), w.url, w.last_backend, Math.round(w.last_latency_ms || 0) + " ms", (w.requests || 0) + " checks", (w.failures || 0) + " failed"])); });
+    put($("s-ap"), ((st.ai_workers || []).length ? "" : "None yet: the hub does a simple check itself. ") + "Pausing by AI is " + (st.auto_pause ? "ON for printers that allow it." : "off, the AI only tells you."));
+    Array.prototype.forEach.call(document.querySelectorAll("[data-new]"), function(n){ show(n, S.modern || !st.printers.length); });
+  }
+  function presetNote() {
+    var p = S.presets[$("p-preset").value];
+    put($("p-hint"), p ? (p.build_volume_mm || []).join(" x ") + " mm. " + (p.notes || "") : "Choose the model first: it fills in the rest.");
+  }
+  function driverFields() {
+    var d = $("p-driver").value;
+    Array.prototype.forEach.call(document.querySelectorAll("[data-for]"), function(n){ show(n, n.getAttribute("data-for").split(" ").indexOf(d) >= 0); });
+  }
+  function openForm(p) {
+    var cam = String(p && p.camera_url || ""), secret = cam.indexOf("***REDACTED***") >= 0;
+    S.editing = p ? p.id : "";
+    put($("p-title"), p ? "Edit " + (p.name || p.id) : "Add a printer");
+    $("p-preset").value = p && p.preset_id || "";
+    $("p-name").value = p && p.name || "";
+    $("p-host").value = p && p.host || "";
+    $("p-mat").value = p && MATERIALS.indexOf(up(p.material)) >= 0 ? up(p.material) : "PLA";
+    $("p-id").value = p ? p.id : ""; $("p-id").readOnly = !!p; $("p-id")._mine = !!p;
+    $("p-driver").value = p && p.driver || "moonraker";
+    $("p-port").value = p && p.port || 7125;
+    $("p-serial").value = p && (p.mainboard_id || p.serial) || "";
+    ["p-apikey", "p-access"].forEach(function(id){ $(id).value = ""; $(id).placeholder = p ? "Leave empty to keep the saved one" : ""; });
+    $("p-cam").value = secret ? "" : cam; $("p-cam")._secret = secret; $("p-cam").placeholder = secret ? "Leave empty to keep the saved one" : "http://192.168.1.50/webcam/?action=snapshot";
+    $("p-auto").checked = !!(p && p.auto_next); $("p-pause").checked = !!(p && p.auto_pause);
+    $("p-service").value = p && p.service_every_hours || 0; $("p-watts").value = p && p.watts || 0;
+    presetNote(); driverFields();
+    show($("p-form"), true); show($("p-new"), false);
+    $("p-form").scrollIntoView({ block: "start" });
+    $(p ? "p-name" : "p-preset").focus({ preventScroll: true });
+  }
+  function closeForm() { show($("p-form"), false); show($("p-new"), true); }
+  function editPrinter(p) { location.hash = "settings"; showView(); $("s-printers").open = true; openForm(p); }
+  function idFrom(name) {
+    var id = String(name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "printer", n = 2, out = id;
+    var used = S.status ? S.status.printers.map(function(p){ return p.id; }) : [];
+    while (used.indexOf(out) >= 0 || out === "any") { out = id + "-" + n++; }
+    return out;
+  }
+  $("p-new").addEventListener("click", function(){ openForm(null); });
+  $("empty-add").addEventListener("click", function(e){ e.preventDefault(); location.hash = "settings"; showView(); $("s-printers").open = true; openForm(null); });
+  $("p-stop").addEventListener("click", function(){ closeForm(); $("p-new").focus(); });
+  $("p-preset").addEventListener("change", function(){
+    var p = S.presets[$("p-preset").value];
+    presetNote();
+    if (!p) { return; }
+    $("p-driver").value = p.driver; $("p-port").value = p.default_port;
+    if (!S.editing) { $("p-name").value = p.model; if (!$("p-id")._mine) { $("p-id").value = idFrom(p.id); } }
+    driverFields();
+  });
+  $("p-id").addEventListener("input", function(){ $("p-id")._mine = !!$("p-id").value; });
+  $("p-cam").addEventListener("input", function(){ $("p-cam")._secret = false; });
+  $("p-driver").addEventListener("change", driverFields);
+  $("p-form").addEventListener("submit", function(e){
+    e.preventDefault();
+    var drv = $("p-driver").value, ser = $("p-serial").value.trim(), cam = $("p-cam").value.trim();
+    var body = { id: ($("p-id").value.trim() || idFrom($("p-name").value)).toLowerCase(), name: $("p-name").value.trim(), preset_id: $("p-preset").value, driver: drv,
+      host: $("p-host").value.trim(), port: Number($("p-port").value || 7125), serial: ser, material: $("p-mat").value, auto_pause: $("p-pause").checked };
+    if (!body.host) { toast("The printer's address is missing, for example 192.168.1.50"); $("p-host").focus(); return; }
+    if ($("p-apikey").value.trim()) { body.api_key = $("p-apikey").value.trim(); }
+    if ($("p-access").value.trim()) { body.access_code = $("p-access").value.trim(); }
+    if (drv === "elegoo_sdcp" && ser) { body.mainboard_id = ser; }
+    if (cam || !$("p-cam")._secret) { body.camera_url = cam; }
+    if (S.modern || !S.status.printers.length) { body.auto_next = $("p-auto").checked; body.service_every_hours = Math.max(0, Math.round(Number($("p-service").value) || 0)); body.watts = Math.max(0, Number($("p-watts").value) || 0); }
+    press($("p-form").querySelector(".main"), "POST", "/api/printers", body, (body.name || body.id) + " saved").then(function(r){ if (r) { closeForm(); $("p-new").focus(); } });
+  });
+  function loadPrices() {
+    ask("/api/settings").then(function(d){
+      S.currency = d.currency || "";
+      hist.mark = "";
+      if (S.view === "history" && S.status) { loadHistory(); }
+      $("c-cur").value = S.currency; $("c-kwh").value = d.price_per_kwh || "";
+      MATERIALS.forEach(function(m){ $("c-" + m).value = (d.price_per_kg || {})[m] || ""; });
+    }).catch(function(e){
+      if (e.code === 404) { put($("c-say"), "This hub does not know prices yet. Update it to use them."); show($("c-form"), false); } else { S.priced = false; }
+    });
+  }
+  MATERIALS.forEach(function(m){
+    var i = el("input"); i.id = "c-" + m; i.type = "number"; i.min = "0"; i.step = "any"; i.inputMode = "decimal";
+    $("c-fields").appendChild(add(el("label", "f"), el("span", "", (m === "OTHER" ? "Other filament" : m) + " per kg"), i));
+  });
+  $("c-form").addEventListener("submit", function(e){
+    e.preventDefault();
+    var per = {};
+    MATERIALS.forEach(function(m){ if (Number($("c-" + m).value) > 0) { per[m] = Number($("c-" + m).value); } });
+    press($("c-form").querySelector(".main"), "POST", "/api/settings", { currency: $("c-cur").value.trim(), price_per_kwh: Number($("c-kwh").value) || 0, price_per_kg: per }, "Prices saved").then(function(r){ if (r) { S.currency = $("c-cur").value.trim(); hist.mark = ""; } });
+  });
+  $("a-form").addEventListener("submit", function(e){
+    e.preventDefault();
+    var body = { url: $("a-url").value.trim(), name: $("a-name").value.trim(), kind: $("a-kind").value };
+    if ($("a-key").value.trim()) { body.api_key = $("a-key").value.trim(); }
+    press($("a-form").querySelector(".main"), "POST", "/api/ai/workers", body, "AI phone added").then(function(r){ if (r) { $("a-form").reset(); } });
+  });
+  $("brief").addEventListener("click", function(){
+    press($("brief"), "POST", "/api/ai/briefing", {}).then(function(r){ if (r) { $("brief-out").textContent = r.briefing || r.deterministic_summary || r.error || "Done"; show($("brief-out"), true); } });
+  });
+  $("alerts-all").addEventListener("click", function(){ S.allAlerts = true; renderAlerts(S.status); });
+  $("q-more").addEventListener("click", function(){ S.allDone = true; renderQueue(S.status); });
+  $("lock-form").addEventListener("submit", function(e){ e.preventDefault(); if ($("lock-token").value.trim()) { setToken($("lock-token").value); } });
+  $("t-form").addEventListener("submit", function(e){ e.preventDefault(); setToken($("token").value); });
+  $("t-clear").addEventListener("click", function(){ setToken(""); });
+  $("l-theme").value = look.theme; $("l-stage").value = look.stage;
+  $("l-theme").addEventListener("change", function(){ look.theme = keep("localStorage", "pc_hub_theme", $("l-theme").value); paintTheme(); });
+  $("l-stage").addEventListener("change", function(){
+    look.stage = keep("localStorage", "pc_hub_stage", $("l-stage").value);
+    Array.prototype.forEach.call($("fleet").children, function(c){ c.mode = look.stage; stageMode(c); });
+  });
+  options($("p-mat"), MATERIALS.map(function(m){ return [m, m === "OTHER" ? "Other" : m]; }));
+  options($("up-mat"), [["", "What the file says"]].concat(MATERIALS.map(function(m){ return [m, m]; })));
+  options($("p-driver"), DRIVERS.map(function(d){ return [d, d]; }));
+  function loadPresets() {
+    return ask("/api/presets").then(function(d){
+      var sel = $("p-preset"), groups = {}, was = sel.value;
+      empty(sel);
+      sel.appendChild(el("option", "", "Another one, set up by hand")).value = "";
+      (d.presets || []).forEach(function(p){
+        S.presets[p.id] = p;
+        if (!groups[p.brand]) { groups[p.brand] = el("optgroup"); groups[p.brand].label = p.brand; sel.appendChild(groups[p.brand]); }
+        groups[p.brand].appendChild(el("option", "", p.model)).value = p.id;
+      });
+      sel.value = S.editing ? (S.status.printers.filter(function(p){ return p.id === S.editing; })[0] || {}).preset_id || "" : was;
+    });
+  }
+
+  // ---- Views and the regular update ----
+  var VIEWS = { printers: "Printers", queue: "Queue", history: "History", cameras: "Cameras", settings: "Settings" };
+  function showView() {
+    var v = location.hash.slice(1);
+    if (!VIEWS[v]) { v = "printers"; }
+    if (v === S.view) { return; }
+    var first = !S.view;
+    S.view = v;
+    Object.keys(VIEWS).forEach(function(k){ show($("v-" + k), k === v); });
+    Array.prototype.forEach.call(document.querySelectorAll("nav a"), function(a){ if (a.getAttribute("href") === "#" + v) { a.setAttribute("aria-current", "page"); } else { a.removeAttribute("aria-current"); } });
+    if (!first) { window.scrollTo(0, 0); }
+    if (v === "settings" && !S.presetsAsked) { S.presetsAsked = true; loadPresets().catch(function(){ S.presetsAsked = false; }); }
+    if ((v === "settings" || v === "history") && !S.priced) { S.priced = true; loadPrices(); }
+    if (S.status) { render(S.status); }
+  }
+  window.addEventListener("hashchange", showView);
+
+  function render(st) {
+    plan(st);
+    S.modern = st.printers.some(function(p){ return "bed_clear" in p; });
+    S.waiting = (st.queue || []).filter(function(j){ return j.status === "queued"; });
+    var busy = 0, off = 0, ends = 0;
+    st.printers.forEach(function(p){
+      var s = stateOf(p), l;
+      if (s === "offline") { off += 1; }
+      if (s === "printing") { busy += 1; l = leftOf(p.telemetry || {}, s, S.running[p.id]); if (l && (!ends || l.sec < ends)) { ends = l.sec; } }
+    });
+    put($("sum"), !st.printers.length ? "No printers yet" : dots([busy ? busy + " of " + st.printers.length + " printing" : st.printers.length === 1 ? "Not printing" : "Nothing is printing", ends ? "next done " + ending(ends) : "", off ? off + " not reachable" : ""]));
+    var name = (busy ? busy + " printing, " : "") + VIEWS[S.view] + " - Print lab";
+    if (document.title !== name) { document.title = name; }
+    put($("q-badge"), S.waiting.length); show($("q-badge"), S.waiting.length > 0);
+    if (S.view === "printers") { renderPrinters(st); }
+    if (S.view === "queue") { renderQueue(st); }
+    if (S.view === "cameras") { renderCams(st); }
+    if (S.view === "settings") { renderSettings(st); }
+    if (S.view === "history") {
+      options($("h-who"), [["", "All printers"]].concat(st.printers.map(function(p){ return [p.id, p.name || p.id]; })));
+      loadHistory();
+    }
+    if (full.id) { fullSay(); }
+  }
+  function beat() {
+    S.side = S.side === 1 ? -1 : 1;
+    if (S.view !== "printers") { return; }
+    Array.prototype.forEach.call($("fleet").children, function(c){
+      if (c._seen && c.mode !== "cam" && c.item && stateOf(c.item) === "printing") { css(c.machine.head, "transform", "translateX(" + S.side * c.machine.wide + "%)"); }
+    });
+  }
+  var timer = 0, asking = false, again = false;
+  function refresh() {
+    clearTimeout(timer);
+    if (asking) { again = true; return; }
+    asking = true;
+    var stop = window.AbortController ? new AbortController() : null;
+    var late = setTimeout(function(){ if (stop) { stop.abort(); } }, 20000);
+    fetch("/api/status", { headers: auth(), signal: stop ? stop.signal : undefined }).then(function(r){ return r.text().then(function(t){ if (!r.ok) { answer(r.status, t); } return t; }); }).then(function(text){
+      S.wait = 5000; S.since = Date.now();
+      document.body.classList.remove("lost");
+      put($("live-say"), "Live");
+      if (text !== S.text) {
+        S.text = text;
+        S.status = JSON.parse(text);
+        S.status.printers = S.status.printers || [];
+        S.minute = 0;
       }
-      toast("File " + r.filename + (r.queued ? " queued" : (r.print_started ? " started!" : " uploaded.")));
-      refreshAll();
-    }).catch(function(e){ toast("Upload failed: " + e.message); });
-  });
-
-  document.getElementById("aiw-add").addEventListener("click", function(){
-    var payload = {
-      url: document.getElementById("aiw-url").value.trim(),
-      name: document.getElementById("aiw-name").value.trim(),
-      kind: document.getElementById("aiw-kind").value
-    };
-    var wKey = document.getElementById("aiw-key").value.trim();
-    if (wKey) { payload.api_key = wKey; }
-    apiFetch("/api/ai/workers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }).then(function(r){
-      toast("Registered AI phone: " + (r.worker ? r.worker.url : payload.url));
-      document.getElementById("aiw-key").value = "";
-      refreshAll();
-    }).catch(function(e){ toast("Error: " + e.message); });
-  });
-
-  document.getElementById("ai-briefing-btn").addEventListener("click", function(){
-    apiFetch("/api/ai/briefing", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
-      .then(function(r){
-        var box = document.getElementById("ai-briefing-out");
-        box.style.display = "block";
-        box.textContent = r.briefing || r.deterministic_summary || r.error || "Done";
-      })
-      .catch(function(e){ toast("Briefing error: " + e.message); });
-  });
-
-  function renderTab(st) {
-    if (state.activeTab === "fleet") {
-      renderFleet(st);
-    } else if (state.activeTab === "cameras") {
-      renderCameras(st);
-    } else if (state.activeTab === "slicer") {
-      renderSlicerAndQueue(st);
-    } else if (state.activeTab === "ai") {
-      renderAIWorkers(st);
-    }
+      // The same answer still moves the clock: "ends 14:05" is looked at again once a minute.
+      var minute = Math.floor(Date.now() / 6e4);
+      if (S.minute !== minute) { S.minute = minute; render(S.status); }
+      beat();
+    }).catch(function(e){
+      if (window.console && !(e instanceof TypeError && /fetch/i.test(e.message))) { console.warn(e); }
+      S.wait = Math.min(30000, S.wait * 1.6);
+      document.body.classList.add("lost");
+      put($("live-say"), S.since ? "No answer since " + clock(S.since) : "The hub does not answer");
+      if (!S.status) { put($("sum"), "Waiting for the hub"); }
+    }).then(function(){
+      clearTimeout(late);
+      asking = false;
+      loadPics();
+      if (again) { again = false; refresh(); return; }
+      if (!document.hidden) { timer = setTimeout(refresh, S.wait); }
+    });
   }
-
-  function refreshAll() {
-    state.snapTick += 1;
-    apiFetch("/api/status").then(function(st){
-      state.status = st;
-      renderHeader(st);
-      renderTab(st);
-    }).catch(function(e){ toast("Status error: " + e.message); });
-  }
-
-  apiFetch("/api/presets").then(function(data){
-    state.presets = data.presets || [];
-    renderPresets();
-  }).catch(function(){});
-
-  refreshAll();
-  // Nobody looks at a hidden page: rest until it is shown again.
-  setInterval(function(){ if (!document.hidden) { refreshAll(); } }, 5000);
-  document.addEventListener("visibilitychange", function(){ if (!document.hidden) { refreshAll(); } });
+  $("live").addEventListener("click", function(){ S.text = ""; refresh(); });
+  // Nobody looks at a hidden page: it rests until it is shown again.
+  document.addEventListener("visibilitychange", function(){
+    if (document.hidden) { clearTimeout(timer); } else { refresh(); if (full.id) { fullLoad(); } }
+  });
+  if (token) { $("token").value = token; }
+  lockSay("");
+  showView();
+  refresh();
 })();
 </script>
 </body>
