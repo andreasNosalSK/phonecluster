@@ -1,6 +1,6 @@
 # Unified Multi-Brand 3D Print Farm Guide
 
-**Control Prusa, Bambu Lab, Elegoo, Snapmaker (including Snapmaker U1), Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, and Duet3D printers from one self-hosted PhoneCluster app — with unified cameras, direct OrcaSlicer upload, Spoolman filament tracking, and local AI failure detection running on a second phone.**
+**Control Prusa, Bambu Lab, Elegoo, Snapmaker (including Snapmaker U1), Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, and Duet3D printers from one self-hosted PhoneCluster app — with unified cameras, direct OrcaSlicer upload, Spoolman filament tracking, and camera checks by a local AI model running on a second phone.**
 
 ---
 
@@ -67,7 +67,7 @@ pc apps deploy printguard --node usb2 --allow-from 192.168.1.0/24
 pc apps deploy printfarm-hub --node node0
 ```
 
-You can also point `printfarm-hub` at multiple AI phones at once (round-robin + automatic failover) via:
+You can also name several AI phones. Each printer keeps its own one, and another steps in if it fails:
 
 ```bash
 pc apps deploy printfarm-hub --env AI_VISION_WORKERS="http://10.77.2.2:8181,http://10.77.3.2:8181"
@@ -123,6 +123,18 @@ You can use **desktop OrcaSlicer** (Windows/Linux/macOS) **OR** PhoneCluster's b
    - **API Key:** the `APP_API_TOKEN` from `pc apps credentials printfarm-hub`
 3. Click **Test** -> **OK**, then slice and hit **Print Plate** (or **Upload**)!
    - `printfarm-hub` archives the `.gcode` / `.bgcode` / `.3mf`, parses OrcaSlicer filament grams / material / ETA metadata, pushes the file to that printer using its **native brand driver** (Moonraker, PrusaLink, Bambu FTPS+MQTT, Elegoo SDCP chunked upload, OctoPrint, Snapmaker, FlashForge, Duet), follows the print to its end, and begins AI camera monitoring!
+
+---
+
+## What the Camera Check Can Do
+
+- **Without a vision model** the hub and the AI phone only compare pictures. They tell you when a camera is dark, frozen or
+  gone, and they notice some sudden tangles. **They miss many failures**, among them an object that came off the bed.
+- **To recognise failures, connect a vision model** (`ENABLE_VLM=TRUE` above, or an OpenAI-compatible server added on the hub's
+  page). Only an answer that agrees with itself counts.
+- **Pausing** needs `AUTO_PAUSE=TRUE` and the switch of the printer. It then also applies to the plain comparison, which can be
+  wrong, mostly with prints that grow very fast. Use it with a vision model.
+- **Camera size:** 1280x720 JPEG is enough. Larger pictures cost a phone much more work.
 
 ---
 
@@ -190,6 +202,6 @@ the price per kg and per kWh under Settings, and the watts of a printer in its o
 
 ## Safety Defaults
 
-- **`AUTO_PAUSE=FALSE` by default:** AI failure detection starts in **alert-only** mode so you can verify camera lighting and false-positive rate before enabling automatic printer pausing (globally or per printer).
+- **`AUTO_PAUSE=FALSE` by default:** the camera check starts in **alert-only** mode so you can verify camera lighting and false-positive rate before enabling automatic printer pausing (globally or per printer).
 - **SSRF & Credential Isolation:** All printer URLs, camera URLs, and AI worker URLs are restricted to private LAN/cluster ranges; printer API keys and Bambu access codes are stored `0600` on disk and redacted from all GET APIs and logs.
 - **Zero Cloud Required:** Every component (`printfarm-hub`, `printfarm-ai-node`, `orcaslicer`, `manyfold`, `spoolman`, `fluidd`, `mainsail`, `octoprint`, `printguard`, `bambuddy`, `go2rtc-camera-hub`) runs 100% locally on your LAN/USB cluster.

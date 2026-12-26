@@ -8836,7 +8836,7 @@ main{padding-top:16px;}
       h.served = key("Service done", "", function(){ press(h.served, "POST", pUrl(now(), "/serviced"), undefined, "Service noted for " + now().name); });
       h.ai = el("p", "soft"); h.where = el("p", "soft");
       var tools = add(el("div", "row"),
-        key("Check with AI", "", function(e){ press(e.currentTarget, "POST", pUrl(now(), "/ai-check"), undefined, aiSay); }),
+        key("Check the picture", "", function(e){ press(e.currentTarget, "POST", pUrl(now(), "/ai-check"), undefined, aiSay); }),
         key("Ask the printer now", "", function(e){ press(e.currentTarget, "POST", pUrl(now(), "/poll"), undefined, function(){ return now().name + " answered"; }); }),
         key("OrcaSlicer address", "", function(){ copy(location.origin + "/slicer/" + now().id); }),
         key("Edit", "", function(){ editPrinter(now()); }), h.served);
@@ -8846,7 +8846,14 @@ main{padding-top:16px;}
     h.moreBox = d;
     return d;
   }
-  function aiSay(r) { return "AI sees: " + (r.label || "ok") + " (" + Number(r.score || 0).toFixed(2) + ")"; }
+  var SEEN = { ok: "nothing unusual", learning: "still learning what this printer looks like", dark: "too dark to see anything", frozen: "the camera sends the same picture again and again",
+    same_picture: "the same picture as before", not_checked: "could not check the picture", looks_different: "the picture looks very different", spaghetti: "loose strands", detached: "the object came loose",
+    blob: "a lump at the nozzle", layer_shift: "shifted layers" };
+  // Only a model can recognise a failure; the hub itself just compares pictures, and the words must not promise more.
+  function aiSay(r) {
+    var said = SEEN[r.label] || r.label || "ok", own = r.worker_url === "local";
+    return (own ? "Picture check: " : "AI: ") + said + (r.reason && r.label !== "learning" && r.label !== "same_picture" ? " (" + r.reason + ")" : "") + (own || !num(r.score) ? "" : ", score " + Number(r.score).toFixed(2));
+  }
 
   function fillCard(c, p) {
     var h = c.h, t = p.telemetry || {}, ai = p.ai || {}, state = stateOf(p), live = !!LIVE[state], job = S.running[p.id], next = S.next[p.id];
@@ -8886,7 +8893,7 @@ main{padding-top:16px;}
     }
     var st = p.stats || {}, due = num(p.service_every_hours) > 0 && num(st.hours_since_service) >= p.service_every_hours;
     var warn = state === "offline" ? (t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
-      : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? "The AI sees a problem: " + (ai.label || "failure") + ". Look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
+      : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? aiSay(ai) + ". Please look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
     put(h.warn, warn); show(h.warn, !!warn);
 
     // The one thing to do now
@@ -8918,7 +8925,7 @@ main{padding-top:16px;}
       if (document.activeElement !== h.auto) { h.auto.checked = p.auto_next === true; }
       put(h.stats, dots([num(st.prints) !== null ? st.prints + " prints" : "", num(st.hours) !== null ? Math.round(st.hours) + " hours" : "", num(st.hours_since_service) !== null && num(p.service_every_hours) > 0 ? "service in " + Math.max(0, Math.round(p.service_every_hours - st.hours_since_service)) + " hours" : ""]));
       show(h.served, modern && num(p.service_every_hours) > 0);
-      put(h.ai, ai.worker_url ? "Last AI check: " + (ai.label || "ok") + ", " + Number(ai.score || 0).toFixed(2) + (ai.failure_streak ? ", " + ai.failure_streak + " in a row" : "") + ", by " + ai.worker_url : "No AI check yet");
+      put(h.ai, ai.camera && ai.camera !== "ok" && ai.reason ? "Camera: " + ai.reason : ai.worker_url ? aiSay(ai) + (ai.failure_streak ? ", " + ai.failure_streak + " in a row" : "") + (ai.worker_url === "local" ? "" : ", by " + ai.worker_url) : "No picture check yet");
       put(h.where, dots([p.brand === p.model || String(p.model).indexOf(p.brand) === 0 ? p.model : p.brand + " " + p.model, p.driver, p.host || p.url]));
     }
   }
@@ -8973,7 +8980,7 @@ main{padding-top:16px;}
     show($("alerts-all"), list.length > 4 && !S.allAlerts);
     if (!list.length) { list = [{ id: "none", a: { message: "Nothing has happened yet. Finished and failed prints show up here." } }]; }
     sync($("alerts"), S.allAlerts ? list : list.slice(0, 4), function(x){
-      var li = el("li"), bad = /fail|offline|spaghetti|error|pause/i.test(x.a.kind || "");
+      var li = el("li"), bad = /fail|offline|spaghetti|error|pause|camera_problem/i.test(x.a.kind || "");
       return add(li, el("span", bad ? "warn" : "", x.a.message || x.a.kind), el("span", "soft num", x.a.ts ? clock(x.a.ts * 1000) : ""));
     }, function(){});
   }
@@ -9257,7 +9264,7 @@ main{padding-top:16px;}
       b.shows = function(){ return true; };
       pics.push(b); sight.observe(b);
       return b;
-    }, function(b, p){ put(b.nm, p.name || p.id); put(b.st, (p.ai || {}).is_failure && LIVE[stateOf(p)] ? "AI: " + p.ai.label : camSay(p)); attr(b, "aria-label", "Camera of " + (p.name || p.id) + ", " + camSay(p) + ". Show large"); });
+    }, function(b, p){ put(b.nm, p.name || p.id); put(b.st, (p.ai || {}).is_failure && LIVE[stateOf(p)] ? "Looks wrong" : camSay(p)); attr(b, "aria-label", "Camera of " + (p.name || p.id) + ", " + camSay(p) + ". Show large"); });
   }
   var full = { id: "", from: null, timer: 0 };
   var fullImg = $("full-img");
@@ -9345,7 +9352,7 @@ main{padding-top:16px;}
     sync($("s-urls"), st.printers, lineWith("code", [["Copy", function(p){ copy(location.origin + "/slicer/" + p.id); }]]), function(li, p){ put(li.a, p.name || p.id); put(li.b, location.origin + "/slicer/" + p.id); });
     sync($("s-workers"), st.ai_workers || [], lineWith("num", [["Remove", function(w, b){ twice(b, "Really remove?", function(){ press(b, "DELETE", "/api/ai/workers/" + encodeURIComponent(w.id), undefined, "AI phone removed"); }); }, "bad"]]),
       function(li, w){ put(li.a, w.name || w.id); put(li.b, dots([w.healthy ? "Works" : "Problem: " + (w.last_error || "does not answer"), w.url, w.last_backend, Math.round(w.last_latency_ms || 0) + " ms", (w.requests || 0) + " checks", (w.failures || 0) + " failed"])); });
-    put($("s-ap"), ((st.ai_workers || []).length ? "" : "None yet: the hub does a simple check itself. ") + "Pausing by AI is " + (st.auto_pause ? "ON for printers that allow it." : "off, the AI only tells you."));
+    put($("s-ap"), ((st.ai_workers || []).length ? "" : "None yet: the hub only compares pictures, which shows a dark camera and some sudden tangles but misses many failures. ") + "Pausing by AI is " + (st.auto_pause ? "ON for printers that allow it." : "off, you only get a message."));
     Array.prototype.forEach.call(document.querySelectorAll("[data-new]"), function(n){ show(n, S.modern || !st.printers.length); });
   }
   function presetNote() {

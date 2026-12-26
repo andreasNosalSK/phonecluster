@@ -112,7 +112,7 @@ hostname settings. Details: [Security Architecture](docs/SECURITY.md#4-dashboard
 ## Apps & Stacks
 
 1,070 ready-made profiles (379 apps/toolchains and 691 multi-app stacks) in 15 categories deploy as Docker containers (Tier 3), Debian services
-(Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and offloaded AI phone failure detection ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)).
+(Tier 2) or Termux processes (Tier 1) — including **`unified-printfarm-stack`** (`printfarm-hub`), the recommended all-brand 3D printer controller (Prusa, Bambu Lab, Elegoo, Snapmaker U1, Sovol, Creality, Voron, QIDI, FlashForge, Anycubic, Duet) with OrcaSlicer upload and camera checks on an AI phone ([Print Farm Guide](docs/PRINTFARM_UNIFIED_GUIDE.md)).
 
 | Category | `--category` | What's in it |
 |---|---|---|

@@ -414,6 +414,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Clusters with more than 32 phones:** `pc run --target all` reaches up to 128 phones at once, and phones that are silent delay new settings for the others less.
 - **Quieter databases:** while nobody uses them, QuestDB and Kafka need about half the processor time and write far less (QuestDB nothing instead of 2.4 MB a minute, Kafka 1 MB instead of 8.5). SurrealDB writes about a fifth less, and Kavita needs 294 MB of memory instead of 423. Your data is saved as before. Applies to each app at its next deploy.
 ### Fixed
+- **The print failure check without an AI model** called every picture a failure in a test with drawn camera pictures, even an empty bed, so each print raised an alarm. It now compares pictures over time, says so honestly, and reports a dark, frozen or missing camera. It still misses many failures: connect a vision model to recognise them. Contradictory answers of a model no longer count.
 - **Farm templates keep their connections** when Spoolman or the cameras move to another phone.
 - **Printers:** a pause, a tool change or a short loss of Wi-Fi is no longer taken for the end of a print. Large files to slow printers no longer stop after 30 seconds. Weight, time and material are read correctly from PrusaSlicer, OrcaSlicer, Bambu Studio and Cura files.
 - **SDS011 dust sensor:** found again after it came back under another name, as long as it stays in the same USB socket.
