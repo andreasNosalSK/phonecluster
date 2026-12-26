@@ -2495,6 +2495,42 @@ def _validate_ssh_public_key(public_key: str) -> str:
     return clean
 
 
+_TERMUX_PACKAGES = "python openssl-tool openssh termux-api"
+
+
+def _termux_mirror_script(mirror: str) -> str:
+    """Commands that make `mirror` the only server for Termux packages ($PREFIX must be set)."""
+    if not mirror:
+        return ""
+    # A newer Termux names its server in main.sources. With both files, all package lists would be downloaded twice.
+    return (
+        'mkdir -p "$PREFIX/etc/apt"\n'
+        'if [ -f "$PREFIX/etc/apt/sources.list.d/main.sources" ]; then\n'
+        f'  sed -i "s#^URIs:.*#URIs: {mirror}#" "$PREFIX/etc/apt/sources.list.d/main.sources"\n'
+        "else\n"
+        f"  printf 'deb {mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"\n"
+        "fi\n"
+    )
+
+
+def _termux_packages_script() -> str:
+    """Commands for Termux that upgrade it and install what the worker needs, or do nothing if that is all there.
+
+    The status is 0 only if every package is installed. After an interruption the next run continues.
+    """
+    opts = "-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Get::Fix-Broken=true"
+    wanted = len(_TERMUX_PACKAGES.split())
+    return (
+        "export DEBIAN_FRONTEND=noninteractive\n"
+        f"if [ \"$(dpkg-query -W -f='${{db:Status-Status}}\\n' {_TERMUX_PACKAGES} 2>/dev/null | grep -cx installed)\" != {wanted} ]; then\n"
+        "  # If the phone went off during an installation, apt refuses all work until dpkg has finished it.\n"
+        "  dpkg --force-confdef --force-confold --configure -a </dev/null || true\n"
+        # apt-get and not pkg, which would test the mirrors again and might leave the one chosen with --termux-mirror.
+        f"  apt-get update </dev/null && apt-get upgrade {opts} </dev/null && apt-get install {opts} {_TERMUX_PACKAGES} </dev/null\n"
+        "fi\n"
+    )
+
+
 def render_unrooted_termux_bootstrap_script(
     node_id: str,
     public_key: str,
@@ -2506,7 +2542,6 @@ def render_unrooted_termux_bootstrap_script(
     clean_id = validate_onboard_node_id(node_id)
     clean_mirror = validate_termux_mirror(termux_mirror)
     clean_pub = _validate_ssh_public_key(public_key) if public_key else ""
-    pkgs = "python openssl-tool openssh termux-api tsu" if rooted else "python openssl-tool openssh termux-api"
     boot_script = render_termux_boot_script(clean_id)
 
     lines: list[str] = [
@@ -2515,22 +2550,18 @@ def render_unrooted_termux_bootstrap_script(
         '[ -d /data/data/com.termux ] || { echo "ERROR: Run inside Termux on the phone, not on the Linux Master."; exit 1; }',
         "set -eu",
         "",
-        "export DEBIAN_FRONTEND=noninteractive",
+        _termux_mirror_script(clean_mirror)
+        + "termux_packages() {\n"
+        + _termux_packages_script()
+        + "}\n"
+        + 'echo "Installing packages. The first time this takes several minutes: keep Termux open."\n'
+        + "termux_packages || {\n"
+        + '  echo "ERROR: Not all packages were installed. Check the Wi-Fi, then run this script again: it continues where it stopped."\n'
+        + "  exit 1\n"
+        + "}\n",
     ]
-    if clean_mirror:
-        lines.extend(
-            [
-                "# Configure custom Termux APT mirror",
-                'mkdir -p "$PREFIX/etc/apt"',
-                f"printf 'deb {clean_mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"",
-            ]
-        )
     lines.extend(
         [
-            "apt-get update -y",
-            'apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"',
-            f"pkg install -y {pkgs}",
-            "",
             'mkdir -p "$HOME/.ssh" "$HOME/.termux/boot" "$HOME/phonecluster/logs"',
             'chmod 700 "$HOME/.ssh"',
         ]
@@ -2613,12 +2644,7 @@ def _inject_rooted_termux_ssh_and_boot(
         timeout=30.0,
     )
 
-    mirror_cmd = ""
-    if clean_mirror:
-        mirror_cmd = (
-            'mkdir -p "$PREFIX/etc/apt"\n'
-            f"printf 'deb {clean_mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"\n"
-        )
+    mirror_cmd = _termux_mirror_script(clean_mirror)
 
     pub_block = ""
     if clean_pub:
@@ -2648,12 +2674,7 @@ def _inject_rooted_termux_ssh_and_boot(
         "PATH=/data/data/com.termux/files/usr/bin:/system/bin "
         "DEBIAN_FRONTEND=noninteractive; "
     )
-    termux_pkg_cmd = (
-        termux_env_prefix
-        + "apt-get update -y && "
-        + 'apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && '
-        + "pkg install -y python openssl-tool openssh termux-api tsu"
-    )
+    termux_pkg_cmd = termux_env_prefix + "\n" + _termux_packages_script()
     termux_sshd_start_cmd = (
         termux_env_prefix
         + "(pkill -x sshd >/dev/null 2>&1 || true); sshd"
@@ -2673,7 +2694,7 @@ def _inject_rooted_termux_ssh_and_boot(
         f"{pub_block}"
         f"{mirror_cmd}"
         f"{chown_block}"
-        f"{run_as_prefix}{shlex.quote(termux_pkg_cmd)}\n"
+        f"{run_as_prefix}{shlex.quote(termux_pkg_cmd)} </dev/null\n"  # stdin is the rest of this script
         'SSHD_CFG="$PREFIX/etc/ssh/sshd_config"\n'
         'mkdir -p "$PREFIX/etc/ssh"\n'
         'if [ -f "$SSHD_CFG" ]; then\n'
@@ -2689,7 +2710,13 @@ def _inject_rooted_termux_ssh_and_boot(
         f"{run_as_prefix}{shlex.quote(termux_sshd_start_cmd)}\n"
     )
 
-    proc = helpers.adb_run_root(clean_serial, root_script, timeout=180.0, cmd_runner=cmd_runner)
+    try:
+        # Slow Wi-Fi and an old phone can need many minutes. Stopping early would cut an installation in half.
+        proc = helpers.adb_run_root(clean_serial, root_script, timeout=1800.0, cmd_runner=cmd_runner)
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess([], 124, "", "The packages were not installed within 30 minutes. Check the phone's Wi-Fi")
+    if proc.returncode != 0:
+        proc.stderr = f"{(proc.stderr or proc.stdout or '').strip()[-200:]} (run the same command again: it continues where it stopped)"
     return {
         "ok": proc.returncode == 0 and bool(boot_res.get("ok", True)),
         "dry_run": False,
@@ -2857,12 +2884,17 @@ def _run_tier2_debian_upgrade(
         f"  bash {shlex.quote(remote_setup_path)} --dir {shlex.quote(clean_chroot)}\n"
         "fi\n"
     )
-    setup_proc = helpers.adb_run_root(
-        clean_serial,
-        tier2_root_script,
-        timeout=600.0,
-        cmd_runner=cmd_runner,
-    )
+    try:
+        # Downloads and unpacks about 90 MB: slow Wi-Fi and an old phone can need more than the ten minutes this once had.
+        setup_proc = helpers.adb_run_root(
+            clean_serial,
+            tier2_root_script,
+            timeout=1800.0,
+            cmd_runner=cmd_runner,
+        )
+    except subprocess.TimeoutExpired:
+        setup_proc = subprocess.CompletedProcess(
+            [], 124, "", "not finished within 30 minutes. Run the same command again: it continues where it stopped")
     if setup_proc.returncode != 0:
         return {
             "ok": False,
@@ -3446,6 +3478,8 @@ def run_onboard(
             stage3["termux_boot_script"] = render_termux_boot_script(allocated_id)
 
             if effective_has_root and target_serial:
+                if not is_dry_run:
+                    _emit("  Installing packages on the phone. The first time this takes several minutes...")
                 inj = _inject_rooted_termux_ssh_and_boot(
                     target_serial,
                     allocated_id,
@@ -3978,7 +4012,7 @@ def run_onboard(
                 )
         stages["stage6_tier2_chroot"] = t2_res
     elif strategy["install_tier2_chroot"] and effective_has_root and target_serial:
-        _emit(f"[Stage 6] Upgrading '{allocated_id}' to Tier 2 Debian 13 ARM64 chroot...")
+        _emit(f"[Stage 6] Upgrading '{allocated_id}' to Tier 2 Debian 13 ARM64 chroot (downloads about 90 MB, takes several minutes)...")
         t2_res = _run_tier2_debian_upgrade(
             target_serial,
             chroot_path=legacy_chroot,

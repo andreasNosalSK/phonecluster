@@ -609,6 +609,56 @@ class TestStage3TermuxSuiteAndScripts(unittest.TestCase):
             self.assertFalse((bad_cache / apk_name).exists())
             self.assertEqual(list(bad_cache.glob("*.tmp")), [])
 
+    def test_termux_packages_continue_after_an_interruption_and_are_fetched_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = {
+                "apt-get": 'echo "$1" >> "$T/apt.log"; [ ! -e "$T/interrupted" ] || exit 100; [ ! -e "$T/offline" ] || exit 100\n'
+                           '[ "$1" != install ] || touch "$T/installed"',
+                "dpkg": 'case "$*" in *"--configure -a") rm -f "$T/interrupted" ;; esac',
+                "dpkg-query": 'shift 2; [ ! -e "$T/installed" ] || for p; do echo installed; done',
+                "sshd": 'touch "$T/sshd-ran"', "pkill": ":", "termux-wake-lock": ":",
+            }
+            for name, body in tools.items():
+                (root / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                (root / name).chmod(0o755)
+            sources = root / "etc" / "apt" / "sources.list.d" / "main.sources"
+            sources.parent.mkdir(parents=True)
+            sources.write_text("Types: deb\nURIs: https://packages.example/termux-main\nSuites: stable\n", encoding="utf-8")
+            script = render_unrooted_termux_bootstrap_script("n1", "ssh-ed25519 AAAAC3Nz pc@master", termux_mirror="https://near.example/t")
+            guard = "[ -d /data/data/com.termux ]"
+            self.assertIn(guard, script)
+
+            def run() -> tuple[int, str, list[str]]:
+                log = root / "apt.log"
+                log.write_text("")
+                # The script is read from stdin, as on a rooted phone: no command in it may swallow the rest.
+                res = subprocess.run(["sh"], input=script.replace(guard, "true"), capture_output=True, text=True, timeout=30,
+                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": str(root / "home"), "PREFIX": str(root), "T": td})
+                return res.returncode, res.stdout, log.read_text().split()
+
+            (root / "offline").touch()
+            code, out, runs = run()
+            self.assertEqual((code, runs), (1, ["update"]))
+            self.assertIn("continues where it stopped", out)
+            self.assertFalse((root / "sshd-ran").exists())
+            (root / "offline").unlink()
+            (root / "interrupted").touch()  # the phone went off in the middle of an installation
+            self.assertEqual(run()[::2], (0, ["update", "upgrade", "install"]))
+            self.assertTrue((root / "sshd-ran").exists())
+            self.assertEqual(run()[::2], (0, []))
+            self.assertIn("URIs: https://near.example/t\n", sources.read_text(encoding="utf-8"))
+            self.assertFalse((root / "etc" / "apt" / "sources.list").exists(), "both servers would be asked")
+
+    def test_packages_that_need_too_long_do_not_end_the_onboarding(self) -> None:
+        from phonecluster.onboard import _inject_rooted_termux_ssh_and_boot
+
+        with mock.patch("phonecluster.android_helpers.adb_install_root_file", return_value={"ok": True}), \
+             mock.patch("phonecluster.android_helpers.adb_run_root", side_effect=subprocess.TimeoutExpired("adb", 1)):
+            res = _inject_rooted_termux_ssh_and_boot("SER1", "usb1", "u0_a118", "")
+        self.assertFalse(res["ok"])
+        self.assertIn("run the same command again", res["detail"])
+
     def test_an_app_download_that_stops_is_continued(self) -> None:
         name = "termux-app_v0.119.0+apt-android-7-github-debug_arm64-v8a.apk"
         base = "https://github.com/termux/termux-app/releases/download/v0.119.0/"
@@ -1343,7 +1393,7 @@ class TestRemoveClusterNodeAndWrapper(unittest.TestCase):
         self.assertNotIn("su - u0_a118", rs)
         self.assertIn("su u0_a118 -c", rs)
         self.assertIn("00-start-cluster.sh", rs)
-        idx_pkg = rs.index("pkg install -y python openssl-tool openssh")
+        idx_pkg = rs.index("apt-get install ")
         idx_cfg = rs.index("PasswordAuthentication no")
         idx_sshd = rs.index("pkill -x sshd")
         self.assertLess(idx_pkg, idx_cfg)
