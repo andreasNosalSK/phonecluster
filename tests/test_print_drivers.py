@@ -753,6 +753,13 @@ class TestMoonrakerTime(DriverTest):
         self.assertEqual([tool["id"] for tool in self.poll()["toolheads"]], ["T0"])
 
 
+class TestPresets(unittest.TestCase):
+    def test_prusa_printers_are_not_asked_for_pictures_they_do_not_have(self) -> None:
+        for name in ("prusa-core-one", "prusa-mk4s", "prusa-xl", "prusa-mini", "prusa-mk35"):
+            self.assertEqual(hub_mod.PRINTER_PRESETS[name]["camera_template"], "")
+        self.assertIn("cameras/snap", hub_mod.PRINTER_PRESETS["generic-prusalink"]["camera_template"])
+
+
 class TestUploads(DriverTest):
     DATA = bytes(range(256)) * (8 * MB // 256) + b"end"
 
