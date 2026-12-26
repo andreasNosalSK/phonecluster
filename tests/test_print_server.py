@@ -560,7 +560,7 @@ class TestStatusAnswer(ServerCase):
             self.assertEqual(self.ask("GET", "/api/status", If_None_Match=headers["etag"])[0], 200, "times in the page would get old")
 
     def test_the_page_gets_a_short_queue_and_the_rest_has_its_own_address(self) -> None:
-        for number in range(12):
+        for number in range(32):
             self.hub._emit_alert("test", f"alert {number}")
         self.hub.ai_history.appendleft({"printer_id": "a", "score": 0.1})
         self.hub.queue.append({
@@ -573,14 +573,14 @@ class TestStatusAnswer(ServerCase):
             "id": "job-1", "printer_id": "a", "filename": "x.gcode", "status": "failed", "size_bytes": 5, "new_field": 1, "has_thumbnail": False,
             "metadata": {"slicer": "S" * 60, "filament_type": "PLA", "filament_grams": 3.5}, "detail": "the printer is busy",
         }])
-        self.assertEqual((len(brief["alerts"]), brief["alerts_total"], "ai_history" in brief), (10, 12, False))
-        self.assertEqual(brief["alerts"][0]["message"], "alert 11")
-        self.assertEqual(len(json.loads(self.ask("GET", "/api/alerts")[2])["alerts"]), 12)
+        self.assertEqual((len(brief["alerts"]), brief["alerts_total"], "ai_history" in brief), (30, 32, False))
+        self.assertEqual(brief["alerts"][0]["message"], "alert 31")
+        self.assertEqual(len(json.loads(self.ask("GET", "/api/alerts")[2])["alerts"]), 32)
         self.assertEqual(json.loads(self.ask("GET", "/api/ai/history")[2])["ai_history"], [{"printer_id": "a", "score": 0.1}])
         job = json.loads(self.ask("GET", "/api/queue")[2])["queue"][0]
         self.assertEqual((job["sha256"], job["driver_result"]["raw"]), ("f" * 64, "y" * 500))
         full = json.loads(self.ask("GET", "/api/status?full=1")[2])
-        self.assertEqual((full["queue"], len(full["alerts"]), len(full["ai_history"])), ([job], 12, 1))
+        self.assertEqual((full["queue"], len(full["alerts"]), len(full["ai_history"])), ([job], 30, 1))
         for path in ("/api/status", "/api/status?full=1", "/api/queue"):
             self.assertNotIn(b"/secret/", self.ask("GET", path)[2])
 

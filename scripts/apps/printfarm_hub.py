@@ -7449,7 +7449,7 @@ class PrintFarmHub:
 
     def status(self, *, brief: bool = False) -> dict[str, Any]:
         """Everything about the hub. `brief` is for the page, which asks again and again: a job without what only its
-        own answer needs (`/api/queue` has it), the newest alerts (`/api/alerts` has all) and no `/api/ai/history`."""
+        own answer needs (`/api/queue` has it), and no `/api/ai/history`. Older alerts are at `/api/alerts`."""
         with self._lock:
             full = {
                 "service": "printfarm-hub",
@@ -7480,7 +7480,7 @@ class PrintFarmHub:
                 "last_hub_push_result": self._last_hub_push_result,
                 "last_batch_alert": self._last_batch_alert,
                 "last_ai_briefing": self._last_ai_briefing,
-                "alerts": list(self.alerts)[: BRIEF_ALERTS if brief else 30],
+                "alerts": list(self.alerts)[:30],
                 "alerts_total": len(self.alerts),
             }
             if not brief:
@@ -7496,7 +7496,6 @@ POLL_AWAY_AFTER_SEC = 1800.0
 POLL_AWAY_SEC = 60.0
 POLL_AFTER_COMMAND_SEC = 1.5
 PAGE_IN_USE_SEC = 20.0
-BRIEF_ALERTS = 10
 _JOB_DETAILS = frozenset({"archived_path", "driver_result", "sha256"})
 _NOISE_KEYS = frozenset({"updated_at", "last_check_ts", "latency_ms", "last_latency_ms", "last_seen", "requests", "filament_used_mm"})
 
