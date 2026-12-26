@@ -5724,9 +5724,9 @@ _WEB_UI_HTML = """<!doctype html>
 <title>Print lab</title>
 <style>
 /* Gold is the colour of a print bed, and here it always means: this is for you to do. */
-:root{--bg:#14191b;--card:#1d2427;--in:#273034;--line:#3b474c;--edge:#6f7f85;--ink:#eef2f1;--soft:#adb9bc;--key:#e9b84f;--key-ink:#211703;--gold:#f0c566;
+:root{color-scheme:dark;--bg:#14191b;--card:#1d2427;--in:#273034;--line:#3b474c;--edge:#6f7f85;--ink:#eef2f1;--soft:#adb9bc;--key:#e9b84f;--key-ink:#211703;--gold:#f0c566;
 --go:#79d2bd;--bad:#ff9c8e;--bad-fill:#c0392b;--room:#39464b;--room2:#2b3539;--frame:#8d9ca1;--plain:#9fb0b5;--grid:rgba(255,255,255,.05);--hot:#ff8a4c;}
-[data-theme=light]{--bg:#e6ebeb;--card:#fafcfb;--in:#edf1f1;--line:#c6d0d1;--edge:#77878c;--ink:#182022;--soft:#4b5a5f;--key:#e3ad3b;--key-ink:#211703;--gold:#7a5200;
+[data-theme=light]{color-scheme:light;--bg:#e6ebeb;--card:#fafcfb;--in:#edf1f1;--line:#c6d0d1;--edge:#77878c;--ink:#182022;--soft:#4b5a5f;--key:#e3ad3b;--key-ink:#211703;--gold:#7a5200;
 --go:#0b6656;--bad:#a92a1d;--bad-fill:#b3301f;--room:#d3dcdd;--room2:#bfcbcd;--frame:#5b6b70;--plain:#7d8f95;--grid:rgba(20,40,45,.07);--hot:#c94a10;}
 *{box-sizing:border-box;}
 [hidden]{display:none !important;}
@@ -5798,7 +5798,7 @@ main>section>h2{margin:0 0 12px;}
 .wants button{border-color:var(--gold);color:var(--gold);background:var(--card);}
 
 #fleet{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:16px;}
-.card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;contain:content;content-visibility:auto;contain-intrinsic-size:auto 620px;}
+.card{display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;overflow:hidden;--tone:var(--soft);--fil:var(--plain);scroll-margin-top:12px;contain:content;content-visibility:auto;contain-intrinsic-size:1px 620px;contain-intrinsic-size:auto 620px;}
 .card[data-state=printing]{--tone:var(--go);}
 .card[data-state=paused],.card[data-state=complete]{--tone:var(--gold);}
 .card[data-state=failed]{--tone:var(--bad);}
@@ -5815,9 +5815,8 @@ main>section>h2{margin:0 0 12px;}
 .scene{left:0;top:0;width:100%;height:100%;}
 .card[data-state=offline] .scene,.card[data-state=offline] .head{opacity:.45;}
 .head{left:43.333%;width:13.333%;height:auto;margin-top:0;}
-.card[data-state=printing] .head.go{animation:sweep 3.4s ease-in-out infinite alternate;will-change:transform;}
-.card:not(.seen) .head.go,.hidden .head.go{animation-play-state:paused !important;}
-@keyframes sweep{from{transform:translateX(calc(var(--w,60%) * -1));}to{transform:translateX(var(--w,60%));}}
+/* The head moves once with every answer of the hub. A movement that never ends cost ten times as much power. */
+.card[data-state=printing] .head{transition:transform 1.3s ease-in-out;will-change:transform;}
 .stage .cam{left:0;top:0;width:100%;height:100%;object-fit:cover;background:#0b0e0f;}
 .stage .none{left:0;right:0;top:44%;text-align:center;color:#c4ced0;}
 .stage .swap{right:6px;bottom:6px;padding:9px;background:var(--card);border-color:var(--line);}
@@ -5927,7 +5926,7 @@ nav b{position:static;margin-left:8px;}
 main{padding-top:16px;}
 #toast{bottom:20px;}
 }
-@media (prefers-reduced-motion:reduce){*{animation:none !important;transition:none !important;}}
+@media (prefers-reduced-motion:reduce){*{transition:none !important;}.head{transform:none !important;}}
 </style>
 </head>
 <body>
@@ -6357,7 +6356,7 @@ main{padding-top:16px;}
       : (box ? "M52 " : "M58 ") + (by + 3) + (box ? "H188" : "H182"));
     this.beam.style.strokeWidth = kind === "delta" ? 2.4 : 3.4;
     this.head.style.top = ((tip - 23) / 158 * 100) + "%";
-    css(this.head, "--w", kind === "delta" ? "0%" : Math.round((has ? shape[Math.max(0, done - 1)] : 20) / 32 * 100) + "%");
+    this.wide = kind === "delta" ? 0 : Math.round((has ? shape[Math.max(0, done - 1)] : 20) / 32 * 100);
     this.tip.setAttribute("fill", hot > 0 ? "var(--hot)" : "var(--frame)");
     this.tip.style.opacity = hot > 0 ? 0.4 + hot * 0.6 : 1;
     var used = spools.filter(function(s){ return s.on && s.c; });
@@ -6536,17 +6535,20 @@ main{padding-top:16px;}
   }
   function bigPress(c) {
     var p = c.item, j = S.next[p.id], h = c.h;
+    // Sending a large file to the printer takes a while: the key says so until the hub has answered.
+    function busy(text) { c.busy = true; put(h.bigT, text); put(h.bigS, j ? title(j.filename) : ""); }
+    function rested() { c.busy = false; fillCard(c, c.item); }
     if (c.big === "clear") {
       // The ended print and the job this key named go along, so the hub can refuse if either has changed meanwhile.
-      put(h.bigT, p.auto_next && j ? "Starting, please wait" : "One moment");
+      busy(p.auto_next && j ? "Starting, please wait" : "One moment");
       press(h.big, "POST", pUrl(p, "/bed-clear"), { print_id: p.last_print_id || "", job_id: j ? j.id : "" }, function(r){
         var is = (S.status.queue || []).filter(function(x){ return x.id === r.job_id; })[0] || j;
         return !p.auto_next ? "Noted: the bed of " + p.name + " is clear" : r.started === false ? "Nothing starts on " + p.name + ": " + (r.reason || "no job fits") : is ? title(is.filename) + " starts on " + p.name : "Noted: the bed of " + p.name + " is clear";
-      });
+      }).then(rested);
       return;
     }
     if (!j) { return; }
-    var go = function(btn){ startJob(btn, j, p); };
+    var go = function(btn){ busy("Starting, please wait"); startJob(btn, j, p).then(rested); };
     if (p.bed_clear === true) { go(h.big); return; }
     sure(c, h.big, "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
   }
@@ -6599,8 +6601,7 @@ main{padding-top:16px;}
     var pic = job && job.has_thumbnail && (!t.filename || title(t.filename) === title(job.filename)) ? jUrl(job, "/thumbnail") : "";
     if (c.mode !== "cam") {
       c.machine.draw(p, t, state, spools, pct, pic);
-      var go = "head" + (state === "printing" ? " go" : "");
-      if (c._go !== go) { c._go = go; c.machine.head.setAttribute("class", go); }
+      if (state !== "printing") { css(c.machine.head, "transform", "none"); }
     }
     attr(h.swap, "title", c.mode === "cam" ? "Drawing" : "Camera");
     attr(h.swap, "aria-label", (c.mode === "cam" ? "Show the drawing of " : "Show the camera of ") + (p.name || p.id));
@@ -6643,8 +6644,8 @@ main{padding-top:16px;}
       sub = dots([secondsOf(next) ? span(secondsOf(next)) : "", p.bed_clear ? "the bed is clear" : "asks first if the bed is clear"]);
     }
     c.big = big;
-    show(h.act, !!big || c.asking); show(h.big, !!big && !c.asking); show(h.sure, !!c.asking);
-    put(h.bigT, head); put(h.bigS, sub);
+    show(h.act, !!big || c.asking || c.busy); show(h.big, (!!big || c.busy) && !c.asking); show(h.sure, !!c.asking);
+    if (!c.busy) { put(h.bigT, head); put(h.bigS, sub); }
     show(h.next, live && !!next);
     if (live && next) { put(h.next, "Next: " + nextSay + (next.printer_id === "any" ? ", if no other printer takes it first" : "")); }
 
@@ -7029,7 +7030,7 @@ main{padding-top:16px;}
   $("full-close").addEventListener("click", closeFull);
   $("full-prev").addEventListener("click", function(){ fullStep(-1); });
   $("full-next").addEventListener("click", function(){ fullStep(1); });
-  document.addEventListener("fullscreenchange", function(){ if (!document.fullscreenElement) { closeFull(); } });
+  document.addEventListener("fullscreenchange", function(){ if (!document.fullscreenElement) { closeFull(); if (full.from) { full.from.focus(); } } });  // before this nothing outside takes the focus
   $("full").addEventListener("keydown", function(e){
     if (e.key === "Escape") { closeFull(); }
     if (e.key === "ArrowLeft") { fullStep(-1); }
@@ -7117,7 +7118,7 @@ main{padding-top:16px;}
     return out;
   }
   $("p-new").addEventListener("click", function(){ openForm(null); });
-  $("empty-add").addEventListener("click", function(){ setTimeout(function(){ $("s-printers").open = true; openForm(null); }, 0); });
+  $("empty-add").addEventListener("click", function(e){ e.preventDefault(); location.hash = "settings"; showView(); $("s-printers").open = true; openForm(null); });
   $("p-stop").addEventListener("click", function(){ closeForm(); $("p-new").focus(); });
   $("p-preset").addEventListener("change", function(){
     var p = S.presets[$("p-preset").value];
@@ -7242,6 +7243,13 @@ main{padding-top:16px;}
     }
     if (full.id) { fullSay(); }
   }
+  function beat() {
+    S.side = S.side === 1 ? -1 : 1;
+    if (S.view !== "printers") { return; }
+    Array.prototype.forEach.call($("fleet").children, function(c){
+      if (c._seen && c.mode !== "cam" && c.item && stateOf(c.item) === "printing") { css(c.machine.head, "transform", "translateX(" + S.side * c.machine.wide + "%)"); }
+    });
+  }
   var timer = 0, asking = false, again = false;
   function refresh() {
     clearTimeout(timer);
@@ -7262,6 +7270,7 @@ main{padding-top:16px;}
       // The same answer still moves the clock: "ends 14:05" is looked at again once a minute.
       var minute = Math.floor(Date.now() / 6e4);
       if (S.minute !== minute) { S.minute = minute; render(S.status); }
+      beat();
     }).catch(function(e){
       if (window.console && !(e instanceof TypeError && /fetch/i.test(e.message))) { console.warn(e); }
       S.wait = Math.min(30000, S.wait * 1.6);
@@ -7279,7 +7288,6 @@ main{padding-top:16px;}
   $("live").addEventListener("click", function(){ S.text = ""; refresh(); });
   // Nobody looks at a hidden page: it rests until it is shown again.
   document.addEventListener("visibilitychange", function(){
-    document.body.classList.toggle("hidden", document.hidden);
     if (document.hidden) { clearTimeout(timer); } else { refresh(); if (full.id) { fullLoad(); } }
   });
   if (token) { $("token").value = token; }

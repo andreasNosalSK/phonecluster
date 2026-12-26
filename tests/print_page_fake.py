@@ -327,6 +327,9 @@ def make_server(hub: FakeHub, port: int = 0) -> ThreadingHTTPServer:
     class Server(ThreadingHTTPServer):
         daemon_threads = True
 
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            return  # a browser that closes in the middle of a picture
+
     return Server(("127.0.0.1", port), Handler)
 
 
