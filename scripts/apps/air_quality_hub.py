@@ -2295,6 +2295,11 @@ class AirQualityHub:
             raise ValueError("Payload must be a JSON object")
 
         now_clock = self._clock()
+        occ_raw = payload.get("occupancy")
+        occ_clean = str(occ_raw).strip().lower() if occ_raw is not None else ""
+        if occ_clean in VALID_OCCUPANCY and occ_clean != "empty":
+            with self._lock:  # at once: a wrong number further on refuses the message, but somebody is in the room
+                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt)
 
         def _opt_float(raw_v: Any, key: str) -> float | None:
             if raw_v is None:
@@ -2352,11 +2357,8 @@ class AirQualityHub:
         interval = _opt_float(payload.get("interval_sec"), "interval_sec") or 0.0  # a dust sensor measures every 5 minutes
         interval = max(0.0, min(MAX_REPORT_INTERVAL_SEC, interval))
 
-        occ_raw = payload.get("occupancy")
-        occ_clean = str(occ_raw).strip().lower() if occ_raw is not None else ""
-
         with self._lock:
-            if occ_clean in VALID_OCCUPANCY:
+            if occ_clean == "empty":
                 self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt)
 
             # Cap distinct zones to prevent unbounded RAM growth from arbitrary zone names

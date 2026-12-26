@@ -732,10 +732,17 @@ class PrintFarmFleetAI:
             return alert
 
         safe = bool(hub_st.get("safe_to_enter", False))
+        # Newer air hubs also say when nobody can know: no sensor, a silent one, or only dust measured after ABS.
+        entry = hub_st.get("entry") if isinstance(hub_st.get("entry"), dict) else {}
+        answer = str(entry.get("answer") or ("yes" if safe else "no"))
         dominant = str(hub_st.get("dominant_pollutant") or "None")
         purge_active = bool(hub_st.get("purge_active", False))
 
-        if safe and not purge_active and target_pct <= 20 and severity < 0.42:
+        is_clean: bool | None
+        if safe and answer == "unknown":
+            msg = f"Batch complete — not known if the lab air is clean: {str(entry.get('why') or 'no measurement')[:160]}"
+            is_clean = None
+        elif safe and answer == "yes" and not purge_active and target_pct <= 20 and severity < 0.42:
             msg = "Batch complete — lab air is clean"
             is_clean = True
         else:

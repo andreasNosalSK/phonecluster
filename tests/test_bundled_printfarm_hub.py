@@ -554,6 +554,22 @@ class TestOddAnswersFromOtherServices(unittest.TestCase):
                     self.assertIn("verify ventilation", alert["message"])
                     self._assert_a_browser_can_read(hub.status())
 
+    def test_air_that_nobody_measured_is_not_called_clean(self) -> None:
+        quiet = {"safe_to_enter": True, "target_pct": 0, "severity": 0.0}
+        cases = (
+            ({}, True, "is clean"),  # an air hub from before it had this answer
+            ({"entry": {"answer": "yes", "why": "Dust is within the limits."}}, True, "is clean"),
+            ({"entry": {"answer": "unknown", "why": "No air sensor has reported yet."}}, None, "No air sensor has reported yet."),
+            ({"entry": {"answer": "no", "why": "ozone is armed"}}, False, "purging"),
+        )
+        for extra, clean, text in cases:
+            answer = json.dumps({**quiet, **extra})
+            fleet = fleet_mod.PrintFarmFleetAI(air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args, a=answer: (200, a))
+            for hub in (self._hub(answer), fleet):
+                with self.subTest(extra=extra, hub=type(hub).__name__):
+                    alert = hub._check_batch_finished_air_safety()
+                    self.assertIs(alert["safe_to_enter"], clean)
+                    self.assertIn(text, alert["message"])
 
 
 if __name__ == "__main__":

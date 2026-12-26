@@ -379,6 +379,18 @@ class TestMqtt(_HubCase):
                             hub.control_sanitizer("ozone", action)
                     hub.close()
 
+    def test_occupied_counts_although_a_number_beside_it_is_wrong(self) -> None:
+        for text in ('{"occupancy": "occupied", "pm2_5": "much"}', '{"pm2_5": NaN, "occupancy": "Occupied"}'):
+            with self.subTest(text=text):
+                hub = self._sanitizer("arm", "start")
+                hub.handle_mqtt_message("printfarm/air/lab", text)
+                st = hub.status()
+                self.assertEqual((st["sanitizers"]["ozone"]["active"], st["sanitizers"]["ozone"]["armed"]), (False, False))
+                self.assertEqual(st["occupancy"], "occupied")
+                hub.handle_mqtt_message("printfarm/air/lab", '{"occupancy": "empty", "pm2_5": "much"}')
+                self.assertEqual(hub.status()["occupancy"], "occupied")  # a refused message never says that the room is empty
+                hub.close()
+
     def test_empty_from_before_a_lost_connection_starts_nothing(self) -> None:
         for over in (self.ROOM, "printfarm/air/lab"):
             with self.subTest(over=over):
