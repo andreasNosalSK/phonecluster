@@ -102,6 +102,11 @@ if [[ "${BOOT_ONLY}" -eq 0 ]]; then
   fi
 fi
 
+docker_group_is_set_up() {
+  [[ -S /var/run/docker.sock && "$(stat -c '%G' /var/run/docker.sock 2>/dev/null)" == "docker" ]] \
+    && [[ " $(id -nG "${CURRENT_USER}" 2>/dev/null) " == *" docker "* ]]
+}
+
 # 2. Snap Docker confinement & group setup
 DOCKER_DATA_DIR="${REPO_DIR}/docker-data"
 mkdir -p "${DOCKER_DATA_DIR}" "${REPO_DIR}/logs" "${REPO_DIR}/config"
@@ -118,7 +123,12 @@ if [[ "${BOOT_ONLY}" -eq 0 && "${NO_DOCKER_FIX}" -eq 0 ]]; then
       fi
 
       NEED_RESTART=0
-      if [[ ! -r /var/run/docker.sock || ! -w /var/run/docker.sock ]]; then
+      if [[ -r /var/run/docker.sock && -w /var/run/docker.sock ]]; then
+        echo "  This login can use Docker."
+      elif docker_group_is_set_up; then
+        # Restarting Docker would stop all its containers and change nothing: only a new login gets the group.
+        echo "  '${CURRENT_USER}' is in the 'docker' group. Restart the phone (or log out and in) so that it takes effect."
+      else
         echo "  Configuring 'docker' group for user '${CURRENT_USER}'..."
         sudo addgroup --system docker 2>/dev/null || sudo groupadd -r docker 2>/dev/null || true
         sudo adduser "${CURRENT_USER}" docker 2>/dev/null || sudo usermod -aG docker "${CURRENT_USER}" 2>/dev/null || true

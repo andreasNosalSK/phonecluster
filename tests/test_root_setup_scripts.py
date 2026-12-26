@@ -247,6 +247,54 @@ class RootSetupScriptTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(self._apt_runs(), wanted)
 
+    def test_postmarketos_packages_are_fetched_only_when_one_is_missing(self) -> None:
+        self._tool("id", 'case "$*" in "-u") echo 0 ;; "-u user") echo 1000 ;; *) echo user ;; esac')
+        self._tool("apk", 'if [ "$1" = info ]; then shift 2; for p; do grep -xF "$p" "$T/have"; done; exit 0; fi\n'
+                          'echo "$1" >> "$T/apk.log"; [ ! -e "$T/offline" ] || exit 1\n'
+                          'shift 2; printf "%s\\n" "$@" | tee "$T/have" > "$T/world"')
+        for name in ("rc-update", "rc-service", "addgroup"):
+            self._tool(name, ":")
+        for name in ("have", "world", "offline"):
+            (self.dir / name).touch()
+        folders = {"/etc/apk/world": "world", "/etc/init.d/phonecluster-worker": "worker-service"}
+
+        def setup(*args: str) -> subprocess.CompletedProcess:
+            return self._run("09_postmarketos_node_setup.sh", folders, "--user", "user", "--repo-dir", str(self.dir / "repo"),
+                             "--rc-conf", str(self.dir / "rc.conf"), *args)
+
+        res = setup("--no-docker")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("run this again", res.stderr)
+        (self.dir / "offline").unlink()
+        for args in (("--no-docker",), ("--no-docker",), (), ()):  # the third run adds Docker
+            res = setup(*args)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((self.dir / "apk.log").read_text().split(), ["add"] * 3)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can use every socket")
+    def test_ubuntu_touch_does_not_restart_docker_for_a_group_that_needs_a_new_login(self) -> None:
+        (self.dir / "snap").mkdir()
+        self._tool("snap", 'echo "docker:home :home"')
+        self._tool("sudo", 'echo "$*" >> "$T/sudo.log"; case "$1" in adduser) touch "$T/member" ;; esac')
+        self._tool("id", 'case "$*" in "-nG "*) [ -e "$T/member" ] && echo "phablet docker" || echo phablet ;; -u) echo 1000 ;; *) echo phablet ;; esac')
+        self._tool("stat", "echo docker")
+        for name in ("systemctl", "loginctl"):
+            self._tool(name, "exit 0")
+        docker = self.dir / "snap" / "docker"
+        docker.write_text("#!/bin/sh\n")
+        docker.chmod(0o755)
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        sock.bind(str(self.dir / "docker.sock"))
+        (self.dir / "docker.sock").chmod(0)  # this login is not in the group yet, before and after the first run
+        for wanted in (1, 0):
+            (self.dir / "sudo.log").write_text("")
+            res = self._run("06_ubuntu_touch_node_setup.sh", {"/snap/bin": "snap", "/var/run/docker.sock": "docker.sock"},
+                            "--node-id", "node1", "--repo-dir", str(self.dir / "repo"))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((self.dir / "sudo.log").read_text().count("snap disable docker"), wanted, res.stdout)
+        self.assertIn("Restart the phone", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
