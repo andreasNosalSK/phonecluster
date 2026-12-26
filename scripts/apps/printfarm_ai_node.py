@@ -7,16 +7,20 @@ to offload 3D print failure (spaghetti / bed detachment / anomaly) detection for
 
 - Pluggable 3-tier local AI inference pipeline (`PrintVisionEngine`):
   1. ONNX Runtime (`MODEL_PATH`, e.g. `/models/spaghetti.onnx`) when the model
-     file exists and `onnxruntime` + `numpy` are installed.
+     file exists and `onnxruntime`, `numpy` and `Pillow` are installed (this program and
+     its profile do not install them). It must be an image classifier: RGB or grey input
+     from 0 to 1, output either the chance of a failure or two numbers [fine, failed].
+     Detectors that return boxes (YOLO, Obico) are refused.
   2. Local Multimodal Vision LLM (`VLM_URL` or auto-discovered `ollama` /
      `llama-server` via `$PHONECLUSTER_SERVICES` when `ENABLE_VLM=TRUE`),
      supporting both OpenAI-compatible vision chat (`/v1/chat/completions`) and
      native Ollama (`/api/generate`), with SSRF validation, bounded responses,
      strict JSON extraction, and automatic fallback to Tier 3.
-  3. Always-available pure-Python stdlib Multi-Zone Computer Vision & Temporal
-     Baseline Analyzer (`stdlib-vision-cv`): 4x4 spatial grid (16 zones) entropy
-     and edge variation with hotspot localization plus thread-safe per-printer
-     rolling EMA baselines (bounded to 64 printers).
+  3. Always there: a look at the picture without any model (`stdlib-picture-watch`).
+     It compares brightness and detail of 576 areas with the pictures before it (up to
+     64 printers). It can say that the camera is dark, or that a part of the picture
+     became much more cluttered and stayed that way. It does not know what a failed
+     print looks like.
 - Authenticated REST API (`POST /api/infer`, `POST /api/baseline/reset`) guarded
   by fail-closed Bearer auth (`APP_API_TOKEN`), plus lightweight unauthenticated
   `GET /api/health`, redacted `GET /api/status`, and server-rendered `GET /`.
@@ -35,7 +39,6 @@ import io
 import ipaddress
 import json
 import math
-import operator
 import os
 import re
 import signal
@@ -47,10 +50,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from array import array
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 MAX_BODY_BYTES = 6 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
@@ -59,13 +63,11 @@ MAX_PRINTERS = 64
 HISTORY_MAXLEN = 200
 STATE_SAVE_SEC = 300.0  # counters and baselines go to flash at most this often, not after every frame
 STATUS_HISTORY_LIMIT = 50
-GRID_SIZE = 4
-NUM_ZONES = GRID_SIZE * GRID_SIZE
-SIGNATURE_BYTES = 1024
+VLM_REST_SEC = (30.0, 600.0)  # a model server that failed is left alone this long, twice as long after each failure
 REDACTED_VALUE = "***REDACTED***"
 
 _PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,63}$")
-_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_NO_FAILURE = frozenset({"ok", "learning", "dark", "not_checked"})
 _DATA_URI_B64_RE = re.compile(r"^data:[A-Za-z0-9.+/-]+;base64,", re.IGNORECASE)
 
 _SENSITIVE_KEY_TOKENS = (
@@ -331,13 +333,6 @@ def normalize_printer_id(raw: Any) -> str:
     return pid
 
 
-def _sanitize_label(raw: Any, *, is_failure: bool) -> str:
-    s = str(raw or "").strip().lower().replace(" ", "_")
-    if _LABEL_RE.fullmatch(s):
-        return s
-    return "spaghetti" if is_failure else "ok"
-
-
 def _detect_image_mime(raw_bytes: bytes) -> str:
     if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -407,130 +402,419 @@ def _resolve_onnx_image_layout(raw_shape: list[Any]) -> tuple[str, int, int, int
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Stdlib Multi-Zone Computer Vision Primitives
+# What a vision model is asked, and the look at the picture without a model
 # ---------------------------------------------------------------------------
 
-
-def _shannon_entropy(data: bytes) -> float:
-    if not data:
-        return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
-    n = float(len(data))
-    ent = 0.0
-    for c in counts:
-        if c:
-            p = c / n
-            ent -= p * math.log2(p)
-    return ent
-
-
-def _edge_variation(data: bytes) -> float:
-    if len(data) < 2:
-        return 0.0
-    step = max(1, len(data) // 8192)
-    sample = data[::step]
-    if len(sample) < 2:
-        return 0.0
-    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
-    return diffs / ((len(sample) - 1) * 255.0)
+VISION_LABELS = ("ok", "spaghetti", "detached", "blob", "layer_shift")
+VISION_QUESTION = (
+    "You look at one camera picture of a running 3D printer and decide whether the print has failed. "
+    "Failed means: loose strands of filament in the air or on the bed (spaghetti), the object came off the bed (detached), "
+    "a lump of plastic around the nozzle (blob), or layers that no longer lie on top of each other (layer_shift). "
+    "A print head in front of the object, an unfinished object and supports are normal. If you cannot see enough, the label is ok. "
+    "Reply with one JSON object and nothing else. Its keys: label (one of ok, spaghetti, detached, blob, layer_shift), "
+    "score (a number from 0 for surely fine to 1 for surely failed), is_failure (true or false), reason (a few words)."
+)
+VISION_ANSWER = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "string", "enum": list(VISION_LABELS)},
+        "score": {"type": "number", "minimum": 0, "maximum": 1},
+        "is_failure": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["label", "score", "is_failure"],
+}
 
 
-def _uniform_sample(data: bytes, max_len: int) -> bytes:
-    if len(data) <= max_len:
-        return data
-    step = max(1, len(data) // max_len)
-    return data[::step][:max_len]
+# --- picture watch: the same text in printfarm_hub.py, printfarm_ai_node.py and printfarm_fleet_ai.py (a test compares them)
+WATCH_COLS, WATCH_ROWS = 32, 18  # pictures are compared as this many areas
+WATCH_CELLS = WATCH_COLS * WATCH_ROWS
+WATCH_MAX_PIXELS = 12_000_000
+WATCH_MAX_PRINTERS = 64
+WATCH_LEARN_LOOKS = 8  # pictures with movement in them before anything is judged
+WATCH_LEARN = 0.03  # how fast "normal" follows the pictures
+WATCH_RECENT = 0.2  # how fast "now" follows them: one odd picture alone changes little
+WATCH_LIMIT = 0.035  # this share of the picture must have changed and stayed changed
+WATCH_GAP_SEC = 900.0  # after a longer break the old pictures say nothing about the new one
+# Cameras that send MJPEG often leave the usual tables out (JPEG standard, annex K).
+_JPEG_USUAL_TABLES = bytes.fromhex(
+    "0000010501010101010100000000000000000102030405060708090a0b"
+    "100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f0243362728209"
+    "0a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a83848586"
+    "8788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6"
+    "e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    "0100030101010101010101010000000000000102030405060708090a0b"
+    "1100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a16"
+    "2434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a828384"
+    "85868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5"
+    "e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+)
 
 
-def _signature_diff(cur: bytes, prev: bytes | None) -> float:
-    if not cur or not prev:
-        return 0.0
-    n = min(len(cur), len(prev))
-    if n <= 0:
-        return 0.0
-    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
-    return diff / (n * 255.0)
+class PictureError(ValueError):
+    """A picture that cannot be looked at; the text says why."""
+
+
+class _JpegTable:
+    """One Huffman table, looked up with the next 16 bits of the picture."""
+
+    def __init__(self, spec: bytes) -> None:
+        one = array("H", bytes(131072))  # symbol << 8 | length of its code; 0: no such code
+        code, at = 0, 16
+        for length in range(1, 17):
+            for symbol in spec[at:at + spec[length - 1]]:
+                first, count = code << (16 - length), 1 << (16 - length)
+                if first + count > 65536:
+                    raise PictureError("the picture is damaged")
+                one[first:first + count] = array("H", [symbol << 8 | length]) * count
+                code += 1
+            at += spec[length - 1]
+            code <<= 1
+        self.one = one
+        self.many = array("I", bytes(262144))  # filled when needed, see skip()
+
+    def skip(self, window: int) -> int:
+        """All codes that fit in these 16 bits at once: end of block << 16 | coefficients << 8 | bits."""
+        used = passed = 0
+        while used < 16:
+            entry = self.one[window << used & 0xFFFF]
+            length, symbol = entry & 255, entry >> 8
+            if not entry or used + length > 16:
+                break
+            used += length
+            if symbol == 0:
+                self.many[window] = found = 65536 | passed << 8 | used
+                return found
+            used += symbol & 15
+            passed += (symbol >> 4) + 1
+        if not used:
+            raise PictureError("the picture is damaged")
+        self.many[window] = found = passed << 8 | used
+        return found
+
+
+_JPEG_TABLES: dict[bytes, _JpegTable] = {}
+
+
+def _jpeg_table(spec: bytes) -> _JpegTable:
+    table = _JPEG_TABLES.get(spec)
+    if table is None:
+        if len(_JPEG_TABLES) >= 8:  # a camera that makes its own tables for each picture must not fill the memory
+            _JPEG_TABLES.clear()
+        table = _JPEG_TABLES[spec] = _JpegTable(spec)
+    return table
+
+
+def _jpeg_tables(data: bytes) -> dict[int, bytes]:
+    found: dict[int, bytes] = {}
+    at = 0
+    while at + 17 <= len(data):
+        size = 17 + sum(data[at + 1:at + 17])
+        if at + size > len(data):
+            break
+        found[data[at]] = data[at + 1:at + size]
+        at += size
+    return found
+
+
+def picture_areas(data: bytes) -> tuple[list[float], list[float]]:
+    """Brightness (0 to 255) and detail (bits per 8x8 block) of each area of a JPEG.
+
+    JPEG stores the average of every block; the other numbers of a block are only skipped and their length counted. That
+    makes it cheap enough for a phone without any library.
+    """
+    if data[:2] != b"\xff\xd8":
+        raise PictureError("the camera does not send JPEG pictures")
+    tables = _jpeg_tables(_JPEG_USUAL_TABLES)
+    quant: dict[int, int] = {}
+    parts: list[tuple[int, int, int, int]] = []
+    width = height = restart = 0
+    progressive = False
+    at, end = 2, len(data)
+    while True:
+        while at < end and data[at] != 0xFF:
+            at += 1
+        while at < end and data[at] == 0xFF:
+            at += 1
+        if at + 3 > end:
+            raise PictureError("the picture is damaged")
+        marker = data[at]
+        size = data[at + 1] << 8 | data[at + 2]
+        body = data[at + 3:at + 1 + size]
+        at += 1 + size
+        if size < 2 or at > end:
+            raise PictureError("the picture is damaged")
+        if marker == 0xDB:
+            i = 0
+            while i < len(body):
+                wide = body[i] >> 4
+                if i + (129 if wide else 65) > len(body):
+                    raise PictureError("the picture is damaged")
+                quant[body[i] & 15] = body[i + 1] << 8 | body[i + 2] if wide else body[i + 1]
+                i += 129 if wide else 65
+        elif marker == 0xC4:
+            tables.update(_jpeg_tables(body))
+        elif marker == 0xDD and len(body) >= 2:
+            restart = body[0] << 8 | body[1]
+        elif marker in (0xC0, 0xC1, 0xC2):
+            if len(body) < 6 or len(body) < 6 + 3 * body[5] or body[0] != 8:
+                raise PictureError("this kind of JPEG picture is not supported")
+            progressive = marker == 0xC2
+            height, width = body[1] << 8 | body[2], body[3] << 8 | body[4]
+            parts = [(body[i], body[i + 1] >> 4, body[i + 1] & 15, body[i + 2]) for i in range(6, 6 + 3 * body[5], 3)]
+        elif 0xC3 <= marker <= 0xCF and marker != 0xC8 and marker != 0xCC:
+            raise PictureError("this kind of JPEG picture is not supported")
+        elif marker == 0xD9:
+            raise PictureError("the picture is damaged")
+        elif marker == 0xDA:
+            break
+    if not parts or not body or len(body) < 4 + 2 * body[0]:
+        raise PictureError("the picture is damaged")
+    if width * height > WATCH_MAX_PIXELS:
+        raise PictureError("the camera picture is larger than 12 megapixels")
+    if not width or not height or any(not 1 <= h <= 4 or not 1 <= v <= 4 for _, h, v, _ in parts):
+        raise PictureError("the picture is damaged")
+    chosen = {body[1 + 2 * i]: body[2 + 2 * i] for i in range(body[0])}
+    if parts[0][0] not in chosen or (progressive and (body[-3] != 0 or body[-2] != 0)):
+        raise PictureError("this kind of JPEG picture is not supported")
+    shift = body[-1] & 15 if progressive else 0
+    most_h, most_v = max(p[1] for p in parts), max(p[2] for p in parts)
+    scanned = [p for p in parts if p[0] in chosen]
+    if len(scanned) == 1:  # a picture without colour (or one part per scan) is stored block by block
+        _, h, v, q = scanned[0]
+        unit_w, unit_h = 8 * most_h // h, 8 * most_v // v
+        scanned = [(scanned[0][0], 1, 1, q)]
+    else:
+        unit_w, unit_h = 8 * most_h, 8 * most_v
+    across, down = -(-width // unit_w), -(-height // unit_h)
+    main_h, main_v = scanned[0][1], scanned[0][2]
+    plan: list[tuple[array[int], _JpegTable | None, bool]] = []
+    try:
+        for index, (part, h, v, _q) in enumerate(scanned):
+            pick = chosen[part]
+            plan += [(
+                _jpeg_table(tables[pick >> 4]).one, None if progressive else _jpeg_table(tables[16 | pick & 15]), index == 0,
+            )] * (h * v)
+        step = quant[scanned[0][3]] << shift
+    except KeyError:
+        raise PictureError("the picture is damaged") from None
+
+    averages: list[int] = []
+    lengths: list[int] = []
+    units = across * down
+    # Without restart marks the rest is one piece; the marks start with a byte that cannot appear in a piece.
+    pieces = re.split(rb"\xff+[\xd0-\xd7]", data[at:]) if restart else [data[at:]]
+    del data
+    left = units
+    for piece in pieces:
+        if left <= 0:
+            break
+        count = min(left, restart) if restart else left
+        left -= count
+        _jpeg_piece(piece, count, plan, averages, lengths)
+    if left > 0:
+        raise PictureError("the picture is damaged")
+
+    # Which area does each block belong to?
+    sums, bits, counts = [0] * WATCH_CELLS, [0] * WATCH_CELLS, [0] * WATCH_CELLS
+    cols = [min(WATCH_COLS - 1, x * unit_w // main_h * WATCH_COLS // width) for x in range(across * main_h)]
+    per_unit = main_h * main_v
+    for y in range(down):
+        for v in range(main_v):
+            row = min(WATCH_ROWS - 1, (y * main_v + v) * unit_h // main_v * WATCH_ROWS // height) * WATCH_COLS
+            for h in range(main_h):
+                start = y * across * per_unit + v * main_h + h
+                span = slice(start, start + across * per_unit, per_unit)
+                for col, value, length in zip(cols[h::main_h], averages[span], lengths[span]):
+                    sums[row + col] += value
+                    bits[row + col] += length
+                    counts[row + col] += 1
+    before = 1
+    for i in range(WATCH_CELLS):  # a very small picture has fewer blocks than areas
+        if i % WATCH_COLS == 0:
+            before = 1 if counts[i] else WATCH_COLS  # the area to the left, or in an empty row the one above
+        if not counts[i]:
+            j = i - before
+            sums[i], bits[i], counts[i] = sums[j], bits[j], counts[j]
+    scale = step / 8.0
+    return (
+        [min(255.0, max(0.0, total / n * scale + 128.0)) for total, n in zip(sums, counts)],
+        [total / n for total, n in zip(bits, counts)],
+    )
+
+
+def _jpeg_piece(
+    piece: bytes, units: int, plan: list[tuple[array[int], _JpegTable | None, bool]], averages: list[int], lengths: list[int]
+) -> None:
+    """Read `units` groups of blocks; adds the average of each block of the first part (the brightness) and its length."""
+    stop = piece.find(b"\xff\xd9")
+    bits = (piece[:stop] if stop >= 0 else piece).replace(b"\xff\x00", b"\xff")
+    limit = len(bits) * 8
+    bits += bytes(12 - len(bits) % 4)
+    # words[i] holds the 32 bits from bit 16 * i on: any 16 bits can then be read with one look.
+    words = array("I", bytes(2 * len(bits)))
+    words[0::2], words[1::2] = array("I", bits), array("I", bits[2:] + b"\0\0")
+    if sys.byteorder == "little":
+        words.byteswap()
+    del bits, piece
+    at = value = 0
+    note = averages.append
+    try:
+        for _ in range(units):
+            for first, rest, bright in plan:
+                entry = first[words[at >> 4] >> 16 - (at & 15) & 0xFFFF]
+                if not entry:
+                    raise PictureError("the picture is damaged")
+                at += entry & 255
+                size = entry >> 8 & 15
+                if bright:
+                    if size:
+                        step = words[at >> 4] >> 32 - size - (at & 15) & (1 << size) - 1
+                        value += step if step >> size - 1 else step - (1 << size) + 1
+                    note(value)
+                at += size
+                if rest is None:
+                    if bright:
+                        lengths.append(0)
+                    continue
+                began = at
+                many = rest.many
+                passed = 0
+                while passed < 63:
+                    window = words[at >> 4] >> 16 - (at & 15) & 0xFFFF
+                    entry = many[window] or rest.skip(window)
+                    now = passed + (entry >> 8 & 255)
+                    if now >= 63 and (now > 63 or entry > 65535):  # what follows belongs to the next block
+                        entry = rest.one[window]
+                        symbol = entry >> 8
+                        at += (entry & 255) + (symbol & 15)
+                        if not symbol:
+                            break
+                        passed += (symbol >> 4) + 1
+                        continue
+                    at += entry & 255
+                    if entry > 65535:
+                        break
+                    passed = now
+                if bright:
+                    lengths.append(at - began)
+    except IndexError:
+        raise PictureError("the picture is cut off") from None
+    if at > limit:
+        raise PictureError("the picture is cut off")
+
+
+class PictureWatch:
+    """Compares each picture of a printer with the ones before it. It does not know what a failed print looks like.
+
+    What it can say: the camera shows nothing, or a part of the picture changed and stayed changed while the printer moves.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+
+    def forget(self, printer_id: str) -> None:
+        with self._lock:
+            self._seen.pop(printer_id, None)
+
+    def look(self, printer_id: str, data: bytes, *, print_id: str = "", threshold: float = 0.65) -> dict[str, Any]:
+        """`label`: ok, learning, dark, looks_different or not_checked. Only looks_different is a reason to go and look."""
+        started = time.monotonic()
+        changed = 0.0
+        try:
+            areas = picture_areas(data)
+        except PictureError as exc:
+            label, reason = "not_checked", str(exc)
+        else:
+            with self._lock:
+                label, reason, changed = self._compare(printer_id, areas, print_id, started)
+        score = round(min(1.0, 0.65 * changed / WATCH_LIMIT), 4)
+        failed = label == "ok" and score >= threshold
+        if failed:
+            label = "looks_different"
+            reason = f"{round(changed * 100)}% of the picture became much more cluttered within the last minutes and stayed that way"
+        return {
+            "score": score,
+            "is_failure": failed,
+            "label": label,
+            "reason": reason,
+            "confidence": 0.0,  # comparing pictures gives no probability
+            "backend": "stdlib-picture-watch",
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+        }
+
+    def _compare(
+        self, printer_id: str, areas: tuple[list[float], list[float]], print_id: str, now: float
+    ) -> tuple[str, str, float]:
+        light, detail = areas
+        seen = self._seen.pop(printer_id, None)
+        if seen is None or seen["print"] != print_id or now - seen["at"] > WATCH_GAP_SEC:
+            seen = {"print": print_id, "still": 0, "normal": None}
+        self._seen[printer_id] = seen
+        while len(self._seen) > WATCH_MAX_PRINTERS:
+            self._seen.popitem(last=False)
+        seen["at"] = now
+
+        ordered = sorted(light)
+        if ordered[WATCH_CELLS * 95 // 100] < 24 or ordered[WATCH_CELLS * 98 // 100] - ordered[WATCH_CELLS // 50] < 4:
+            seen["normal"] = None  # what comes after the dark may be lit differently
+            return "dark", "the camera picture is dark or shows nothing", 0.0
+
+        normal = seen["normal"]
+        if normal is not None:
+            moved = _areas_off(light, seen["last"], 6.0)
+            seen["still"] = seen["still"] + 1 if moved * 100 < WATCH_CELLS else 0
+            if seen["still"] >= 3 or _areas_off(light, seen["usual"], 25.0) * 10 > WATCH_CELLS * 3:
+                # Parked or heating, or a different view altogether: what is normal has to be learned again.
+                normal = None
+        seen["last"] = array("f", light)
+        if normal is None:
+            seen.update(
+                looks=0, usual=array("f", light), normal=array("f", detail),
+                spread=array("f", bytes(4 * WATCH_CELLS)), recent=array("f", bytes(4 * WATCH_CELLS)),
+            )
+            return "learning", "learning what this printer looks like", 0.0
+
+        usual, spread, recent = seen["usual"], seen["spread"], seen["recent"]
+        seen["looks"] += 1
+        learning = seen["looks"] <= WATCH_LEARN_LOOKS
+        learn = 1.0 / (seen["looks"] + 1) if learning else WATCH_LEARN
+        gain = _middle_ratio(detail, normal)
+        more = 0
+        for i, value in enumerate(detail):
+            off = (value + 4.0) / gain - 4.0 - normal[i]
+            recent[i] += WATCH_RECENT * (off - recent[i])
+            most = 8.0 + 1.5 * spread[i]
+            if recent[i] > most:
+                more += 1
+            elif recent[i] < -most:
+                more -= 2  # something moved away from here: a knock against the camera is no new tangle
+            if not learning:
+                off = max(-most, min(most, off))
+            normal[i] += learn * off
+            spread[i] += learn * (abs(off) - spread[i])
+            usual[i] += 0.1 * (light[i] - usual[i])
+        if learning:
+            return "learning", "learning what this printer looks like", 0.0
+        return "ok", "", max(0, more) / WATCH_CELLS
+
+
+def _middle_ratio(now: Sequence[float], before: Sequence[float]) -> float:
+    """A lamp or the camera's own exposure changes everything by about the same factor: this one."""
+    return sorted((a + 4.0) / (b + 4.0) for a, b in zip(now, before))[len(now) // 2]
+
+
+def _areas_off(now: Sequence[float], before: Sequence[float], limit: float) -> int:
+    gain = _middle_ratio(now, before)
+    return sum(1 for a, b in zip(now, before) if abs((a + 4.0) / gain - 4.0 - b) > limit)
+
+
+# --- picture watch: end
 
 
 def _clamp01(val: float) -> float:
     return 0.0 if val < 0.0 else (1.0 if val > 1.0 else val)
-
-
-def _chaos_index(ent_bits: float, edge_var: float, *, ent_floor: float = 3.2, ent_span: float = 4.1) -> float:
-    """Combine normalized entropy and high-frequency edge variation into `[0.0, 1.0]`.
-
-    Smooth gradients (high entropy, near-zero edge) and regular stripes (low entropy,
-    high edge) remain below 0.35, whereas true chaotic spaghetti (high entropy AND
-    high edge variation) scores >= 0.75.
-    """
-    e_norm = _clamp01((ent_bits - ent_floor) / ent_span)
-    g_norm = _clamp01(edge_var / 0.28)
-    return _clamp01(0.20 * e_norm + 0.20 * g_norm + 0.60 * math.sqrt(e_norm * g_norm))
-
-
-def _extract_zone_features(raw_bytes: bytes) -> dict[str, Any]:
-    """Compute global + 4x4 spatial zone metrics (16 zones) in bounded time."""
-    total_len = len(raw_bytes)
-    if total_len == 0:
-        return {
-            "entropy_bits": 0.0,
-            "edge_variation": 0.0,
-            "zone_scores": [0.0] * NUM_ZONES,
-            "mean_zone_score": 0.0,
-            "zone_variance": 0.0,
-            "localized_clump": 0.0,
-            "global_chaos": 0.0,
-            "hotspots": [],
-            "signature": b"",
-        }
-
-    global_sample = _uniform_sample(raw_bytes, 16384)
-    g_ent = _shannon_entropy(global_sample)
-    g_edge = _edge_variation(global_sample)
-    g_chaos = _chaos_index(g_ent, g_edge, ent_floor=3.2, ent_span=4.2)
-
-    zone_scores: list[float] = []
-    for z in range(NUM_ZONES):
-        start = (z * total_len) // NUM_ZONES
-        end = ((z + 1) * total_len) // NUM_ZONES
-        chunk = raw_bytes[start:end]
-        if not chunk:
-            zone_scores.append(0.0)
-            continue
-        z_sample = _uniform_sample(chunk, 2048)
-        z_ent = _shannon_entropy(z_sample)
-        z_edge = _edge_variation(z_sample)
-        # Finite-sample random chunks (e.g. 256B) saturate ~7.15 bits, so span=3.85 calibrates cleanly.
-        zone_scores.append(_chaos_index(z_ent, z_edge, ent_floor=3.1, ent_span=3.85))
-
-    mean_z = sum(zone_scores) / float(NUM_ZONES)
-    z_var = sum((s - mean_z) ** 2 for s in zone_scores) / float(NUM_ZONES)
-
-    top4 = sorted(zone_scores, reverse=True)[:4]
-    top4_mean = sum(top4) / float(len(top4))
-    localized_clump = _clamp01((top4_mean - mean_z) * 1.4) * top4_mean
-
-    # Identify anomalous zones (0..15) with elevated chaos
-    hotspot_cutoff = max(0.35, mean_z + 0.10) if mean_z < 0.55 else 0.50
-    hotspots = [
-        {"zone": idx, "score": round(sc, 4)}
-        for idx, sc in sorted(enumerate(zone_scores), key=lambda item: item[1], reverse=True)
-        if sc >= hotspot_cutoff
-    ][:4]
-
-    return {
-        "entropy_bits": g_ent,
-        "edge_variation": g_edge,
-        "zone_scores": zone_scores,
-        "mean_zone_score": mean_z,
-        "zone_variance": z_var,
-        "localized_clump": localized_clump,
-        "global_chaos": g_chaos,
-        "hotspots": hotspots,
-        "signature": _uniform_sample(raw_bytes, SIGNATURE_BYTES),
-    }
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -607,7 +891,7 @@ class PrintVisionEngine:
         vlm_url: str = "",
         vlm_model: str = "moondream",
         enable_vlm: bool = False,
-        vlm_timeout_sec: float = 12.0,
+        vlm_timeout_sec: float = 45.0,
         score_threshold: float = 0.65,
         allow_public_urls: bool = False,
         allow_loopback_urls: bool = False,
@@ -646,7 +930,12 @@ class PrintVisionEngine:
         self._started_at = float(self._clock())
         self._lock = threading.RLock()
 
-        # Bounded per-printer rolling temporal baselines (LRU OrderedDict, max 64 printers)
+        self._watch = PictureWatch()
+        self._vlm_plain = False  # the model server does not know how to be bound to an answer format
+        self._vlm_failures = 0
+        self._vlm_rest_until = 0.0
+
+        # Counters for each printer (the one not seen for the longest time leaves first, max 64)
         self._baselines: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self.history: collections.deque[dict[str, Any]] = collections.deque(maxlen=HISTORY_MAXLEN)
         self.frames_analyzed = 0
@@ -702,17 +991,11 @@ class PrintVisionEngine:
                     except ValueError:
                         continue
                     self._baselines[norm_pid] = {
-                        "ema_entropy": float(b.get("ema_entropy", 0.0)),
-                        "ema_edge": float(b.get("ema_edge", 0.0)),
-                        "ema_zone_score": float(b.get("ema_zone_score", 0.0)),
                         "sample_count": max(0, int(b.get("sample_count", 0))),
-                        "calm_count": max(0, int(b.get("calm_count", 0))),
                         "failure_count": max(0, int(b.get("failure_count", 0))),
                         "last_score": float(b.get("last_score", 0.0)),
                         "last_label": str(b.get("last_label", "ok"))[:32],
                         "last_seen": float(b.get("last_seen", 0.0)),
-                        "last_signature": None,
-                        "calm_signature": None,
                     }
         except (OSError, ValueError, TypeError):
             pass
@@ -776,7 +1059,7 @@ class PrintVisionEngine:
         if self.is_vlm_configured():
             _, proto = self._vlm_protocol()
             return "vlm-ollama" if proto == "ollama" else "vlm-openai"
-        return "stdlib-vision-cv"
+        return "stdlib-picture-watch"
 
     # ------------------------------------------------------------------
     # SSRF-Guarded HTTP Transport
@@ -961,7 +1244,9 @@ class PrintVisionEngine:
             flat = np.ravel(out[0])
             if flat.size == 0:
                 raise ValueError("ONNX returned empty output tensor")
-            if flat.size >= 2:
+            if flat.size > 2:
+                raise ValueError(f"the model returns {flat.size} numbers; only classifiers with 1 or 2 are understood")
+            if flat.size == 2:
                 v0, v1 = float(flat[0]), float(flat[1])
                 if not (math.isfinite(v0) and math.isfinite(v1)):
                     raise ValueError("ONNX returned non-finite logits")
@@ -973,8 +1258,8 @@ class PrintVisionEngine:
                     raw_score = e1 / (e0 + e1)
             else:
                 raw_score = float(flat[0])
-                if not math.isfinite(raw_score):
-                    raise ValueError("ONNX returned non-finite score")
+                if not 0.0 <= raw_score <= 1.0:
+                    raise ValueError(f"the model returns {raw_score:.3g}, not a chance between 0 and 1")
             score = round(_clamp01(raw_score), 4)
             is_fail = score >= threshold
             margin = abs(score - threshold) / max(threshold, 1.0 - threshold)
@@ -983,7 +1268,7 @@ class PrintVisionEngine:
             return {
                 "score": score,
                 "is_failure": is_fail,
-                "label": "spaghetti" if is_fail else "ok",
+                "label": "failure" if is_fail else "ok",  # one or two numbers do not say which kind
                 "confidence": conf,
                 "backend": "onnxruntime",
             }
@@ -999,69 +1284,71 @@ class PrintVisionEngine:
         self,
         raw_bytes: bytes,
         *,
-        printer_id: str,
         threshold: float,
         metadata: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         if not self.is_vlm_configured():
             return None, ""
+        with self._lock:
+            if time.monotonic() < self._vlm_rest_until:
+                return None, "vlm_resting_after_failures"
+        verdict, reason = self._ask_vlm(raw_bytes, threshold=threshold, metadata=metadata or {})
+        with self._lock:
+            # An answer that makes no sense may be better for the next picture; a server that is off costs a long wait.
+            gone = reason.startswith("vlm_transport_error")
+            self._vlm_failures = self._vlm_failures + 1 if gone else 0
+            shortest, longest = VLM_REST_SEC
+            rest = min(longest, shortest * 2 ** min(10, self._vlm_failures - 1)) if gone else 0.0
+            self._vlm_rest_until = time.monotonic() + rest
+        return verdict, reason
 
-        endpoint, proto = self._vlm_protocol()
-        img_b64 = base64.b64encode(raw_bytes).decode("ascii")
-        mime = _detect_image_mime(raw_bytes)
-
-        meta = metadata or {}
-        ctx_parts = [f"printer_id={printer_id}"]
-        for key in ("printer_state", "material", "brand", "model"):
-            val = str(meta.get(key) or "").strip()[:48]
-            if val:
-                ctx_parts.append(f"{key}={val}")
-        ctx_str = ", ".join(ctx_parts)
-
-        sys_prompt = (
-            "You are a 3D print-farm failure inspection vision model. "
-            "Inspect the camera snapshot for spaghetti filament, print bed detachment, layer shift, or nozzle blobs. "
-            'Respond ONLY with a valid JSON object: {"score": 0.0, "is_failure": false, "label": "ok", "reason": "short summary"}. '
-            "score must be a number in [0.0, 1.0]."
+    def _vlm_request(self, proto: str, raw_bytes: bytes, metadata: dict[str, Any], *, bind: bool) -> dict[str, Any]:
+        about = ", ".join(
+            f"{name} {str(metadata.get(key) or '').strip()[:48]}"
+            for name, key in (("printer", "brand"), ("model", "model"), ("material", "material"))
+            if str(metadata.get(key) or "").strip()
         )
-        user_prompt = f"Analyze this 3D printer snapshot ({ctx_str}). Return strict JSON only."
-
+        img_b64 = base64.b64encode(raw_bytes).decode("ascii")
         if proto == "ollama":
-            payload: dict[str, Any] = {
+            return {
                 "model": self.vlm_model,
-                "prompt": f"{sys_prompt}\n{user_prompt}",
+                "prompt": f"{VISION_QUESTION}\n{about}",
                 "images": [img_b64],
                 "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.1, "num_predict": 180},
+                "format": VISION_ANSWER if bind else "json",
+                "options": {"temperature": 0.0, "num_predict": 180},
             }
-            backend_name = "vlm-ollama"
-        else:
-            payload = {
-                "model": self.vlm_model,
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": user_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{img_b64}"}},
-                        ],
-                    },
-                ],
-                "max_tokens": 180,
-                "temperature": 0.1,
+        content: list[dict[str, Any]] = [{"type": "text", "text": about or "The picture:"}]
+        content.append({"type": "image_url", "image_url": {"url": f"data:{_detect_image_mime(raw_bytes)};base64,{img_b64}"}})
+        request: dict[str, Any] = {
+            "model": self.vlm_model,
+            "messages": [{"role": "system", "content": VISION_QUESTION}, {"role": "user", "content": content}],
+            "max_tokens": 180,
+            "temperature": 0.0,
+        }
+        if bind:
+            request["response_format"] = {
+                "type": "json_schema", "json_schema": {"name": "verdict", "strict": True, "schema": VISION_ANSWER},
             }
-            backend_name = "vlm-openai"
+        return request
 
-        ok, code, raw_resp, err = self._http_call(
-            endpoint,
-            method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "PhoneCluster-VisionNode/1.0"},
-            body=json.dumps(payload).encode("utf-8"),
-            timeout=self.vlm_timeout_sec,
-            max_bytes=MAX_VLM_RESP_BYTES,
-        )
+    def _ask_vlm(
+        self, raw_bytes: bytes, *, threshold: float, metadata: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str]:
+        endpoint, proto = self._vlm_protocol()
+        backend_name = "vlm-ollama" if proto == "ollama" else "vlm-openai"
+        for bind in (False,) if self._vlm_plain else (True, False):
+            ok, code, raw_resp, err = self._http_call(
+                endpoint,
+                method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "PhoneCluster-VisionNode/1.0"},
+                body=json.dumps(self._vlm_request(proto, raw_bytes, metadata, bind=bind)).encode("utf-8"),
+                timeout=self.vlm_timeout_sec,
+                max_bytes=MAX_VLM_RESP_BYTES,
+            )
+            if not bind or code not in (400, 422):
+                break
+            self._vlm_plain = True  # an older server: it gets the question without the answer format
         if not ok:
             reason = err or f"VLM HTTP {code}"
             return None, f"vlm_transport_error: {reason[:160]}"
@@ -1106,18 +1393,15 @@ class PrintVisionEngine:
         raw_score = inner_obj.get("score")
         if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
             return None, "vlm_missing_numeric_score"
-        fv = float(raw_score)
-        if not math.isfinite(fv):
-            return None, "vlm_non_finite_score"
+        if not 0 <= raw_score <= 1:
+            return None, "vlm_score_out_of_range"
+        score = round(float(raw_score), 4)
+        is_fail, label = inner_obj.get("is_failure"), inner_obj.get("label")
+        if not isinstance(is_fail, bool) or label not in VISION_LABELS:
+            return None, "vlm_incomplete_answer"
+        if is_fail != (raw_score >= threshold) or is_fail == (label == "ok"):
+            return None, "vlm_contradicts_itself"
 
-        score = round(_clamp01(fv), 4)
-        raw_fail = inner_obj.get("is_failure")
-        if isinstance(raw_fail, bool):
-            is_fail = raw_fail
-        else:
-            is_fail = score >= threshold
-
-        label = _sanitize_label(inner_obj.get("label"), is_failure=is_fail)
         reason_txt = redact_url(str(inner_obj.get("reason") or "").strip())[:240]
 
         raw_conf = inner_obj.get("confidence")
@@ -1136,133 +1420,16 @@ class PrintVisionEngine:
             "backend": backend_name,
         }, ""
 
-    # ------------------------------------------------------------------
-    # Backend 3: Pure-Python Stdlib Multi-Zone CV & Temporal Baseline
-    # ------------------------------------------------------------------
-
-    def _compute_stdlib_cv(
-        self,
-        features: dict[str, Any],
-        prev_baseline: dict[str, Any] | None,
-        *,
-        threshold: float,
-    ) -> dict[str, Any]:
-        ent = float(features["entropy_bits"])
-        edge = float(features["edge_variation"])
-        mean_z = float(features["mean_zone_score"])
-        loc_clump = float(features["localized_clump"])
-        g_chaos = float(features["global_chaos"])
-        cur_sig: bytes = features["signature"]
-
-        prev_sig = prev_baseline.get("last_signature") if prev_baseline else None
-        calm_sig = prev_baseline.get("calm_signature") if prev_baseline else None
-        calm_count = int(prev_baseline.get("calm_count", 0)) if prev_baseline else 0
-
-        fdiff = _signature_diff(cur_sig, prev_sig)
-        diff_norm = _clamp01(fdiff / 0.35)
-
-        baseline_drift = 0.0
-        if prev_baseline is not None and calm_count >= 1:
-            ema_ent = float(prev_baseline.get("ema_entropy", ent))
-            ema_edge = float(prev_baseline.get("ema_edge", edge))
-            ent_up = _clamp01(max(0.0, ent - ema_ent) / 3.5)
-            edge_up = _clamp01(max(0.0, edge - ema_edge) / 0.22)
-            chaos_drift = _clamp01(0.50 * ent_up + 0.50 * edge_up)
-            scene_drift = _clamp01(_signature_diff(cur_sig, calm_sig) / 0.45) if calm_sig else 0.0
-            baseline_drift = _clamp01(max(chaos_drift, 0.70 * scene_drift))
-
-        spatial_score = max(0.55 * g_chaos + 0.45 * mean_z, 0.80 * loc_clump)
-
-        if calm_count >= 1:
-            blended = 0.62 * spatial_score + 0.23 * baseline_drift + 0.15 * diff_norm
-            shift_score = (0.75 * diff_norm * baseline_drift + 0.18) if (fdiff >= 0.30 and baseline_drift >= 0.45) else 0.0
-            raw_score = max(blended, 0.85 * spatial_score, shift_score)
-        else:
-            raw_score = spatial_score
-
-        score = round(_clamp01(raw_score), 4)
-        is_fail = score >= threshold
-
-        if not is_fail:
-            label = "ok"
-        elif g_chaos >= 0.55 or mean_z >= 0.55 or loc_clump >= 0.65:
-            label = "spaghetti"
-        elif fdiff >= 0.30 and baseline_drift >= 0.45:
-            label = "detachment_shift"
-        else:
-            label = "anomaly"
-
-        margin = abs(score - threshold) / max(threshold, 1.0 - threshold)
-        maturity_bonus = min(1.0, calm_count / 5.0) * 0.12
-        confidence = round(min(0.99, max(0.50, 0.50 + 0.42 * margin + maturity_bonus)), 4)
-
-        return {
-            "score": score,
-            "is_failure": is_fail,
-            "label": label,
-            "confidence": confidence,
-            "frame_diff": round(fdiff, 4),
-            "baseline_drift": round(baseline_drift, 4),
-            "backend": "stdlib-vision-cv",
-        }
-
-    def _update_baseline_locked(
-        self,
-        printer_id: str,
-        features: dict[str, Any],
-        *,
-        score: float,
-        is_failure: bool,
-        label: str,
-        now_ts: float,
-    ) -> None:
-        if printer_id in self._baselines:
-            entry = self._baselines[printer_id]
-            self._baselines.move_to_end(printer_id)
-        else:
-            while len(self._baselines) >= MAX_PRINTERS:
-                self._baselines.popitem(last=False)
-            entry = {
-                "ema_entropy": 0.0,
-                "ema_edge": 0.0,
-                "ema_zone_score": 0.0,
-                "sample_count": 0,
-                "calm_count": 0,
-                "failure_count": 0,
-                "last_score": 0.0,
-                "last_label": "ok",
-                "last_seen": 0.0,
-                "last_signature": None,
-                "calm_signature": None,
-            }
-            self._baselines[printer_id] = entry
-
-        ent = float(features["entropy_bits"])
-        edge = float(features["edge_variation"])
-        mean_z = float(features["mean_zone_score"])
-        sig: bytes = features["signature"]
-
+    def _count_printer_locked(self, printer_id: str, record: dict[str, Any], now_ts: float) -> None:
+        entry = self._baselines.pop(printer_id, None) or {"sample_count": 0, "failure_count": 0}
+        self._baselines[printer_id] = entry
+        while len(self._baselines) > MAX_PRINTERS:
+            self._baselines.popitem(last=False)
         entry["sample_count"] = int(entry["sample_count"]) + 1
-        entry["last_signature"] = sig
-        entry["last_score"] = score
-        entry["last_label"] = label
+        entry["failure_count"] = int(entry["failure_count"]) + (1 if record["is_failure"] else 0)
+        entry["last_score"] = record["score"]
+        entry["last_label"] = record["label"]
         entry["last_seen"] = now_ts
-
-        if is_failure:
-            entry["failure_count"] = int(entry["failure_count"]) + 1
-        else:
-            calm_n = int(entry["calm_count"])
-            if calm_n == 0:
-                entry["ema_entropy"] = ent
-                entry["ema_edge"] = edge
-                entry["ema_zone_score"] = mean_z
-            else:
-                alpha = 0.25
-                entry["ema_entropy"] = (1.0 - alpha) * float(entry["ema_entropy"]) + alpha * ent
-                entry["ema_edge"] = (1.0 - alpha) * float(entry["ema_edge"]) + alpha * edge
-                entry["ema_zone_score"] = (1.0 - alpha) * float(entry["ema_zone_score"]) + alpha * mean_z
-            entry["calm_count"] = calm_n + 1
-            entry["calm_signature"] = sig
 
     # ------------------------------------------------------------------
     # Public Inference & Baseline Control API
@@ -1294,37 +1461,13 @@ class PrintVisionEngine:
         t0 = time.monotonic()
         now_ts = float(self._clock())
 
-        if not raw_bytes:
-            latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            return {
-                "ok": True,
-                "printer_id": pid,
-                "score": 0.0,
-                "is_failure": False,
-                "label": "ok",
-                "confidence": 0.0,
-                "hotspots": [],
-                "latency_ms": latency_ms,
-                "backend": "stdlib-vision-cv",
-                "worker_host": self.worker_host,
-                "entropy_bits": 0.0,
-                "edge_variation": 0.0,
-                "zone_variance": 0.0,
-                "frame_diff": 0.0,
-                "baseline_drift": 0.0,
-                "bytes": 0,
-                "ts": int(now_ts),
-            }
-
-        # Always compute fast spatial & temporal metrics (used both for Tier 3 and telemetry)
-        features = _extract_zone_features(raw_bytes)
-        with self._lock:
-            prev_bl = dict(self._baselines[pid]) if pid in self._baselines else None
-        cv_res = self._compute_stdlib_cv(features, prev_bl, threshold=thr)
+        # Before any model: this is cheap, and a model that is asked about a black picture makes something up.
+        own = self._watch.look(pid, raw_bytes, print_id=str((metadata or {}).get("print_id") or "")[:64], threshold=thr)
+        dark = own["label"] == "dark"
 
         # Tier 1: ONNX Runtime
         onnx_fb: list[str] = []
-        chosen: dict[str, Any] | None = self._try_onnx_infer(raw_bytes, thr, fallback_out=onnx_fb)
+        chosen: dict[str, Any] | None = own if dark else self._try_onnx_infer(raw_bytes, thr, fallback_out=onnx_fb)
         onnx_fallback_reason = onnx_fb[0] if onnx_fb else ""
         vlm_fallback_reason = ""
 
@@ -1332,7 +1475,6 @@ class PrintVisionEngine:
         if chosen is None and self.is_vlm_configured():
             vlm_res, fb_reason = self._try_vlm_infer(
                 raw_bytes,
-                printer_id=pid,
                 threshold=thr,
                 metadata=metadata,
             )
@@ -1341,9 +1483,9 @@ class PrintVisionEngine:
             else:
                 vlm_fallback_reason = fb_reason
 
-        # Tier 3: Pure-Python Stdlib Multi-Zone CV fallback
+        # Tier 3: the comparison with the pictures before
         if chosen is None:
-            chosen = cv_res
+            chosen = own
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
         record: dict[str, Any] = {
@@ -1353,15 +1495,9 @@ class PrintVisionEngine:
             "is_failure": bool(chosen["is_failure"]),
             "label": str(chosen["label"]),
             "confidence": float(chosen["confidence"]),
-            "hotspots": list(features["hotspots"]),
             "latency_ms": latency_ms,
             "backend": str(chosen["backend"]),
             "worker_host": self.worker_host,
-            "entropy_bits": round(float(features["entropy_bits"]), 3),
-            "edge_variation": round(float(features["edge_variation"]), 4),
-            "zone_variance": round(float(features["zone_variance"]), 5),
-            "frame_diff": float(cv_res["frame_diff"]),
-            "baseline_drift": float(cv_res["baseline_drift"]),
             "bytes": len(raw_bytes),
             "ts": int(now_ts),
         }
@@ -1377,14 +1513,7 @@ class PrintVisionEngine:
         hist_entry["source"] = safe_src
 
         with self._lock:
-            self._update_baseline_locked(
-                pid,
-                features,
-                score=record["score"],
-                is_failure=record["is_failure"],
-                label=record["label"],
-                now_ts=now_ts,
-            )
+            self._count_printer_locked(pid, record, now_ts)
             self.frames_analyzed += 1
             if record["is_failure"]:
                 self.failures_flagged += 1
@@ -1446,10 +1575,12 @@ class PrintVisionEngine:
             if not raw_pid or raw_pid == "all":
                 cleared = len(self._baselines)
                 self._baselines.clear()
+                self._watch = PictureWatch()
                 target = "all"
             else:
                 pid = normalize_printer_id(raw_pid)
                 cleared = 1 if self._baselines.pop(pid, None) is not None else 0
+                self._watch.forget(pid)
                 target = pid
             remaining = len(self._baselines)
             self._save_state_locked()
@@ -1470,11 +1601,7 @@ class PrintVisionEngine:
         for pid, b in self._baselines.items():
             out[pid] = {
                 "sample_count": int(b["sample_count"]),
-                "calm_count": int(b["calm_count"]),
                 "failure_count": int(b["failure_count"]),
-                "ema_entropy": round(float(b["ema_entropy"]), 3),
-                "ema_edge": round(float(b["ema_edge"]), 4),
-                "ema_zone_score": round(float(b["ema_zone_score"]), 4),
                 "last_score": round(float(b["last_score"]), 4),
                 "last_label": str(b["last_label"]),
                 "last_seen": int(b["last_seen"]),
@@ -1559,14 +1686,12 @@ class PrintVisionEngine:
             f"<td><code>{html.escape(pid)}</code></td>"
             f"<td>{int(b['sample_count'])}</td>"
             f"<td>{int(b['failure_count'])}</td>"
-            f"<td>{float(b['ema_entropy']):.3f}</td>"
-            f"<td>{float(b['ema_edge']):.4f}</td>"
             f"<td>{float(b['last_score']):.4f}</td>"
-            f"<td><span class='badge {'fail' if b['last_label'] != 'ok' else 'ok'}'>{html.escape(str(b['last_label']))}</span></td>"
+            f"<td><span class='badge {'ok' if b['last_label'] in _NO_FAILURE else 'fail'}'>{html.escape(str(b['last_label']))}</span></td>"
             f"</tr>"
             for pid, b in sorted(st["baselines"].items())
         )
-        empty_printers = "<tr><td colspan='7'>No printer baselines recorded yet.</td></tr>"
+        empty_printers = "<tr><td colspan='5'>No printer pictures yet.</td></tr>"
 
         hist_rows = "".join(
             f"<tr>"
@@ -1576,7 +1701,7 @@ class PrintVisionEngine:
             f"<td><span class='badge {'fail' if h['is_failure'] else 'ok'}'>{html.escape(str(h['label']))}</span></td>"
             f"<td>{html.escape(str(h['backend']))}</td>"
             f"<td>{float(h['latency_ms']):.2f} ms</td>"
-            f"<td>{html.escape(', '.join('z' + str(z['zone']) for z in (h.get('hotspots') or [])) or '-')}</td>"
+            f"<td>{html.escape(str(h.get('reason') or '-'))}</td>"
             f"</tr>"
             for h in st["history"][:25]
         )
@@ -1621,13 +1746,12 @@ class PrintVisionEngine:
             f"<div class='card'><div class='k'>Uptime</div><div class='v'>{float(st['uptime_sec']):.1f} s</div></div>"
             "</div>"
             f"{err_block}"
-            "<h2>Per-Printer Temporal Baselines</h2>"
-            "<table><thead><tr><th>Printer</th><th>Samples</th><th>Failures</th><th>EMA Entropy</th>"
-            "<th>EMA Edge</th><th>Last Score</th><th>Last Label</th></tr></thead>"
+            "<h2>Printers</h2>"
+            "<table><thead><tr><th>Printer</th><th>Pictures</th><th>Failures</th><th>Last Score</th><th>Last Label</th></tr></thead>"
             f"<tbody>{printer_rows or empty_printers}</tbody></table>"
             "<h2>Recent Inferences</h2>"
             "<table><thead><tr><th>Time</th><th>Printer</th><th>Score</th><th>Label</th>"
-            "<th>Backend</th><th>Latency</th><th>Hotspots</th></tr></thead>"
+            "<th>Backend</th><th>Latency</th><th>What was seen</th></tr></thead>"
             f"<tbody>{hist_rows or empty_hist}</tbody></table>"
             "<div class='api'><h2>REST API Reference</h2>"
             "<p><code>GET /api/health</code> &mdash; Lightweight worker health &amp; active backend check</p>"
@@ -1748,7 +1872,7 @@ def make_handler(engine: PrintVisionEngine, api_token: str | None = None) -> typ
                     thr = obj.get("threshold")
                     meta = {
                         k: obj.get(k)
-                        for k in ("printer_state", "material", "brand", "model")
+                        for k in ("printer_state", "material", "brand", "model", "print_id")
                         if obj.get(k) is not None
                     }
                     if obj.get("image_b64"):
@@ -1779,11 +1903,14 @@ def make_handler(engine: PrintVisionEngine, api_token: str | None = None) -> typ
                     pid = self.headers.get("X-Printer-Id") or "default"
                     thr_hdr = self.headers.get("X-Score-Threshold")
                     thr_val: float | None = float(thr_hdr) if thr_hdr and thr_hdr.strip() else None
-                    meta = {}
-                    if self.headers.get("X-Printer-State"):
-                        meta["printer_state"] = self.headers.get("X-Printer-State")
-                    if self.headers.get("X-Printer-Material"):
-                        meta["material"] = self.headers.get("X-Printer-Material")
+                    meta = {
+                        key: self.headers.get(header)
+                        for key, header in (
+                            ("printer_state", "X-Printer-State"), ("material", "X-Printer-Material"), ("brand", "X-Printer-Brand"),
+                            ("model", "X-Printer-Model"), ("print_id", "X-Print-Id"),
+                        )
+                        if self.headers.get(header)
+                    }
                     res = engine.infer_bytes(
                         raw,
                         printer_id=pid,
@@ -1837,7 +1964,7 @@ def main() -> None:
         vlm_url=os.environ.get("VLM_URL", ""),
         vlm_model=os.environ.get("VLM_MODEL", "moondream"),
         enable_vlm=_env_bool("ENABLE_VLM", False),
-        vlm_timeout_sec=_env_float("VLM_TIMEOUT_SEC", 12.0),
+        vlm_timeout_sec=_env_float("VLM_TIMEOUT_SEC", 45.0),
         score_threshold=_env_float("SCORE_THRESHOLD", 0.65),
         allow_public_urls=_env_bool("ALLOW_PUBLIC_URLS", False),
         allow_loopback_urls=_env_bool("ALLOW_LOOPBACK_URLS", False),

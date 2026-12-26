@@ -358,7 +358,7 @@ private fun CatalogView(
         OutlinedTextField(
             value = search,
             onValueChange = onSearchChange,
-            placeholder = { Text("Search ${profiles.size.takeIf { it > 0 } ?: 1069} profiles...") },
+            placeholder = { Text("Search ${profiles.size.takeIf { it > 0 } ?: 1070} profiles...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (search.isNotEmpty()) {

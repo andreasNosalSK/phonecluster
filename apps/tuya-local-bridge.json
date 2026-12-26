@@ -35,7 +35,7 @@
       "env": { "PORT": "8196", "DATA_DIR": "/data" }
     },
     "tier2_debian": {
-      "apt": ["python3", "python3-venv", "mosquitto-clients"],
+      "apt": ["python3", "python3-venv"],
       "pip": ["tinytuya"],
       "install_script": "scripts/apps/tuya_local_bridge.py",
       "workdir": "/srv/phonecluster/tuya-local-bridge",

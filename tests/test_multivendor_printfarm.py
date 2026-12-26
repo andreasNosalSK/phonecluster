@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from fake_verdicts import failure_is
 from phonecluster.apps import AppCatalog, analyze_profile_security, validate_profile
 from phonecluster.appsecrets import BUNDLED_APP_TOKEN_LABELS, SECRET_REF_RE
 from phonecluster.state_vault import collect_code_only_files, is_code_only_relpath
@@ -208,24 +209,17 @@ class TestPrintFarmAINode(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_script("printfarm_ai_node_test", EDGE_DIR / "printfarm_ai_node.py")
 
-    def test_zero_innerhtml_and_calm_vs_spaghetti_scoring(self) -> None:
+    def test_zero_innerhtml_and_bytes_that_are_no_picture(self) -> None:
         src = (EDGE_DIR / "printfarm_ai_node.py").read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", src)
         with tempfile.TemporaryDirectory() as td:
             eng = self.mod.PrintVisionEngine(data_dir=Path(td))
-            calm = bytes([120, 121, 120, 121] * 2048)
-            r_calm = eng.infer_bytes(calm, printer_id="snapmaker-u1")
-            self.assertFalse(r_calm["is_failure"])
-            self.assertEqual(r_calm["label"], "ok")
-            self.assertLess(r_calm["score"], 0.35)
-            self.assertEqual(r_calm["backend"], "stdlib-vision-cv")
-
             rng = random.Random(7)
-            chaos = bytes(rng.randrange(0, 256) for _ in range(8192))
-            r_fail = eng.infer_bytes(chaos, printer_id="snapmaker-u1")
-            self.assertTrue(r_fail["is_failure"])
-            self.assertGreaterEqual(r_fail["score"], 0.65)
-            self.assertTrue(len(r_fail["hotspots"]) > 0)
+            noise = bytes(rng.randrange(0, 256) for _ in range(8192))
+            for no_picture in (bytes([120, 121, 120, 121] * 2048), noise):
+                seen = eng.infer_bytes(no_picture, printer_id="snapmaker-u1")
+                self.assertEqual((seen["is_failure"], seen["label"], seen["score"]), (False, "not_checked", 0.0))
+                self.assertEqual(seen["backend"], "stdlib-picture-watch")
 
             reset = eng.reset_baseline("snapmaker-u1")
             self.assertTrue(reset["ok"])
@@ -606,7 +600,9 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
 
                 # 3. Distributed AI inference: send 2 chaotic frames -> offloaded to Phone #2 -> triggers native pause on streak 2!
                 rng = random.Random(99)
-                chaos_b64 = base64.b64encode(bytes(rng.randrange(0, 256) for _ in range(8192))).decode("ascii")
+                chaos = bytes(rng.randrange(0, 256) for _ in range(8192))
+                chaos_b64 = base64.b64encode(chaos).decode("ascii")
+                ai_engine._watch.look = failure_is(chaos)
                 for expected_streak in (1, 2):
                     c_ai, b_ai, _ = _http_req(
                         f"http://127.0.0.1:{hub_port}/api/printers/snapmaker-u1/ai-check",
@@ -622,6 +618,7 @@ class TestMultiVendorPrintFarmHub(unittest.TestCase):
                 self.assertEqual(len(paused_calls), 1)
                 self.assertGreaterEqual(ai_engine.health()["frames_analyzed"], 2)
             finally:
+                hub.stop_background_threads()
                 hub_srv.shutdown()
                 hub_srv.server_close()
                 ai_srv.shutdown()
@@ -691,8 +688,11 @@ class TestAuditHardeningRegressions(unittest.TestCase):
                 return 200, json.dumps([{"id": 5, "filament": {"material": "PLA"}}])
             if "/server/files/upload" in url:
                 return 201, '{"item":{"path":"box.gcode"}}'
+            if "/printer/objects/query" in url:
+                return 200, json.dumps({"result": {"status": {"print_stats": {"state": u1_state[0], "filename": "box.gcode"}}}})
             return 200, '{"ok":true}'
 
+        u1_state = ["standby"]
         fetch_calls: list[tuple[str, dict[str, str]]] = []
 
         def fake_bytes(method: str, url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, bytes, str]:
@@ -739,13 +739,19 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             self.assertEqual(len(analyze_calls), 1)
             self.assertEqual(analyze_calls[0][2].get("Authorization"), "Bearer ai-watcher-tok")
 
-            # Upload with filament metadata notifies Spoolman PUT /api/v1/spool/5/use & lists spools
+            # A finished print notifies Spoolman PUT /api/v1/spool/5/use (not its start: it may be cancelled) & lists spools
             up = hub.handle_upload("u1", "box.gcode", b"; filament used [g] = 25.0\nG28\n", start_print=True)
             self.assertTrue(up["ok"])
+            u1_state[0] = "printing"
+            hub.poll_printer("u1")
+            self.assertFalse(any("/api/v1/spool/5/use" in c[1] for c in calls))
+            u1_state[0] = "complete"
+            hub.poll_printer("u1")
             self.assertTrue(any("/api/v1/spool/5/use" in c[1] and c[0] == "PUT" for c in calls))
             ok_sp, spools = hub.list_spoolman_spools()
             self.assertTrue(ok_sp)
             self.assertEqual(spools["spools"][0]["id"], 5)
+            hub.stop_background_threads()
 
     def test_orcaslicer_honest_502_path_normalization_and_negative_chunked_blocked(self) -> None:
         import socket
@@ -848,6 +854,7 @@ class TestPrintFarmChoices(unittest.TestCase):
     ROLES = {
         "unified-printfarm-stack": "START HERE",
         "printfarm-starter-stack": "ONE PHONE",
+        "printlab-complete-stack": "ALL IN ONE",
         "klipper-fleet-stack": "ALTERNATIVE",
         "bambu-local-farm-stack": "ALTERNATIVE",
         "fdm-monster": "ALTERNATIVE",
@@ -871,6 +878,20 @@ class TestPrintFarmChoices(unittest.TestCase):
             with self.subTest(addon):
                 overlap = {s["app"] for s in cat.get_profile(addon)["services"]} & farm_apps
                 self.assertEqual(overlap, set(), "deploying an add-on must not redeploy (or move) a farm app")
+
+    def test_the_hub_reaches_its_partners_after_they_moved_to_another_phone(self) -> None:
+        """The automatic search knows only the phones on which the apps ran when the hub was deployed."""
+        needs = {"SPOOLMAN_URL": "spoolman", "GO2RTC_URL": "go2rtc-camera-hub", "AIR_QUALITY_HUB_URL": "air-quality-ai-guardian"}
+        cat = AppCatalog()
+        for path in sorted((Path(__file__).resolve().parent.parent / "apps").glob("*.json")):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if raw["type"] != "stack":
+                continue
+            services = {s["app"]: s.get("env") or {} for s in cat.get_profile(raw["name"])["services"]}
+            for key, app in needs.items():
+                if "printfarm-hub" in services and app in services:
+                    with self.subTest(stack=raw["name"], app=app):
+                        self.assertEqual(services["printfarm-hub"].get(key), f"http://{{{{service:{app}}}}}")
 
     def test_catalog_lists_roles_first(self) -> None:
         from phonecluster.dashboard import DASHBOARD_HTML

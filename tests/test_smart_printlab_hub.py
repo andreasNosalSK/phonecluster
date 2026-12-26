@@ -19,6 +19,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from fake_verdicts import failure_is
 from phonecluster.apps import VALID_APP_CATEGORIES, VALID_APP_MODES, validate_profile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -224,8 +225,9 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 self.assertEqual(dispatches_before, dispatches_after)
                 self.assertGreater(hub.suppressed_command_count, 0)
 
-                # Drop below 0.30 release (9 / 35 = 0.257 >= 0.15) -> steps down to 20%
-                st20 = hub.ingest({"ts": clk.advance(10), "pm2_5": 9.0})
+                # Drop below 0.30 release (9 / 35 = 0.257 >= 0.15) -> steps down to 20% once that has lasted 5 minutes
+                self.assertEqual(hub.ingest({"ts": clk.advance(10), "pm2_5": 9.0})["target_pct"], 40)
+                st20 = hub.ingest({"ts": clk.advance(290), "pm2_5": 9.0})
                 self.assertEqual(st20["target_pct"], 20)
 
                 # Clean air with active PLA printer -> active_printers >= 1 keeps 20% floor!
@@ -270,7 +272,9 @@ class TestAirQualityHubFusionAndControl(unittest.TestCase):
                 clk.advance(20 * 60 + 5)
                 st_exp = hub.ingest({"ts": clk.now, "hcho_ppb": 5.0, "pm2_5": 2.0})
                 self.assertFalse(st_exp["override"]["active"])
-                self.assertEqual(st_exp["target_pct"], 0)
+                self.assertEqual(st_exp["target_pct"], 40)  # the room is aired for an hour after ABS
+                clk.advance(3600)
+                self.assertEqual(hub.ingest({"ts": clk.now, "hcho_ppb": 5.0, "pm2_5": 2.0})["target_pct"], 0)
             finally:
                 hub.close()
 
@@ -545,6 +549,7 @@ class TestPrintFarmFleetAndBridges(unittest.TestCase):
             # 4) Deterministic fail-safe: even though llama-server times out, Moonraker auto-pause STILL runs!
             rng = random.Random(42)
             chaos = bytes(rng.randrange(0, 256) for _ in range(4096))
+            fleet._watch.look = failure_is(chaos)
             fleet.evaluate_frame(chaos)
             rec2 = fleet.evaluate_frame(chaos)
             self.assertTrue(rec2["pause_triggered"])

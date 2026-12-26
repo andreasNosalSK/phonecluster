@@ -36,7 +36,10 @@
     },
     {
       "app": "printfarm-hub",
-      "env": {},
+      "env": {
+        "SPOOLMAN_URL": "http://{{service:spoolman}}",
+        "GO2RTC_URL": "http://{{service:go2rtc-camera-hub}}"
+      },
       "node": null,
       "tier": null
     }

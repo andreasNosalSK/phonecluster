@@ -41,7 +41,7 @@
       "env": { "PORT": "8182", "TCP_PORT": "8183", "DATA_DIR": "/data" }
     },
     "tier2_debian": {
-      "apt": ["python3", "mosquitto-clients"],
+      "apt": ["python3"],
       "install_script": "scripts/apps/air_quality_hub.py",
       "workdir": "/srv/phonecluster/air-quality-ai-guardian",
       "start_cmd": "python3 /srv/phonecluster/air-quality-ai-guardian/air_quality_hub.py"
