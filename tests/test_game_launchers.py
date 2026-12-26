@@ -1,4 +1,4 @@
-"""The Steam launchers let a game save before it stops."""
+"""The Steam launchers let a game save before it stops, and do not read all its files again at every start."""
 
 from __future__ import annotations
 
@@ -98,6 +98,29 @@ class TestSteamLaunchers(unittest.TestCase):
             self.script("bin/xvfb-run", "exit 7\n")
             res = subprocess.run(["sh", str(APPS_DIR / launcher)], env=self.env("1", exe), capture_output=True, timeout=30)
             self.assertEqual(res.returncode, 7, res.stderr)
+
+    def test_all_files_are_only_checked_when_an_install_may_be_incomplete(self) -> None:
+        self.script("data/server/start.sh", "exit 0\n")
+        self.script("data/server/game.exe", "exit 0\n")
+        self.script("bin/wine", "exit 0\n")
+        self.script("bin/xvfb-run", "exit 0\n")
+        log = self.tmp / "steamcmd.log"
+
+        def start(launcher: str, exe: str) -> list[bool]:
+            log.unlink(missing_ok=True)
+            subprocess.run(["sh", str(APPS_DIR / launcher)], env=self.env("1", exe), capture_output=True, timeout=30)
+            return ["validate" in line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+
+        for launcher, exe in (("steamcmd_server.sh", "start.sh"), ("steamcmd_wine_server.sh", "game.exe")):
+            with self.subTest(launcher=launcher):
+                self.assertEqual(start(launcher, exe), [True])
+                self.assertEqual(start(launcher, exe), [False])
+                (self.tmp / "offline").touch()
+                self.assertEqual(start(launcher, exe), [False, True, True])
+                (self.tmp / "offline").unlink()
+                self.assertEqual(start(launcher, exe), [True])  # the last update did not finish
+                self.assertEqual(start(launcher, exe), [False])
+                (self.data / "steam-app-1.complete").unlink()
 
 
 if __name__ == "__main__":

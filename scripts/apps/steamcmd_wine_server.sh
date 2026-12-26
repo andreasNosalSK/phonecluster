@@ -173,13 +173,22 @@ fi
 
 if [ "${UPDATE}" != "0" ] || [ ! -f "${DATA}/server/${BIN}" ]; then
   echo "phonecluster: installing or updating Windows Steam app ${APP_ID} via SteamCMD (anonymous login)."
+  # "validate" reads every file of the game again (many GB) and puts back files of the game that you edited. So
+  # only the first install, an update that did not finish and a retry use it. Delete this file to check again.
+  COMPLETE="${DATA}/steam-app-${APP_ID}.complete"
+  validate=validate
+  if [ -f "${COMPLETE}" ] && [ -e "${DATA}/server/${BIN}" ]; then validate=; fi
+  rm -f "${COMPLETE}"
   tries=0
   until "${DATA}/steamcmd/steamcmd.sh" +@sSteamCmdForcePlatformType windows +force_install_dir "${DATA}/server" \
-      +login anonymous +app_update "${APP_ID}" validate +quit; do
+      +login anonymous +app_update "${APP_ID}" ${validate} +quit; do
     tries=$((tries + 1))
     [ "${tries}" -lt 3 ] || fail "SteamCMD could not install Windows app ${APP_ID}."
+    validate=validate
     echo "phonecluster: SteamCMD failed; retrying (${tries}/2)."
   done
+  sync
+  : > "${COMPLETE}"
 fi
 
 [ -f "${DATA}/server/${BIN}" ] || fail "${BIN} is not in the install of app ${APP_ID}."
