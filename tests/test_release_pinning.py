@@ -554,6 +554,17 @@ class PythonUpdaterTests(_UpdateScenarios, unittest.TestCase):
     def update(self, checkout, ref=None, *, require_signed=False):
         return _run_python_updater(self.fx, checkout, ref, require_signed=require_signed)
 
+    def test_an_old_signed_release_under_a_newer_name_is_refused(self):
+        self.requireSshSigning()
+        fx = self.fx
+        key = fx.ssh_key("release-key")
+        fx.tag("v1.0.0", fx.commit("old release with a known hole"), sign_key=key)
+        fx.push()
+        phone = fx.clone(at="v1.0.0")
+        fx.trust(phone, key)
+        fx.git(fx.origin, "update-ref", "refs/tags/v9.9.9", "refs/tags/v1.0.0")  # needs no key
+        self.assertRefused(self.update(phone, "v9.9.9", require_signed=True), "v9.9.9 was signed as 'v1.0.0'")
+
     def test_dry_run_verifies_and_lists_commits_without_switching(self):
         fx = self.fx
         c1 = fx.commit("first")

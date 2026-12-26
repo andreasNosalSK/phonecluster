@@ -273,6 +273,13 @@ def _verify_signature(
     Raises :class:`UpdateError` for a signature that does not match the content or whose key was revoked.
     """
     commit_only = verify_commit_only or target.kind != "tag"
+    if not commit_only:
+        # The signature covers the name inside the tag, not the name it was fetched as: a server could offer a
+        # genuine but old release under a newer version number.
+        header = _git(repo, "cat-file", "tag", f"refs/tags/{target.name}").stdout.split("\n\n", 1)[0]
+        signed_name = next((line[4:] for line in header.splitlines() if line.startswith("tag ")), "")
+        if signed_name != target.name:
+            raise UpdateError(f"{target.name} was signed as '{clean(signed_name)[:120]}'; refusing a renamed release.")
     if commit_only:
         proc = _git(repo, "-c", "gpg.minTrustLevel=fully", "verify-commit", target.commit, check=False)
     else:
