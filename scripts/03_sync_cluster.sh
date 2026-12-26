@@ -475,11 +475,15 @@ if [ -s \"\$ARCHIVE.new\" ]; then
     if tar --help 2>&1 | grep -q -- '--warning'; then
         TAR_EXTRA='--warning=no-timestamp'
     fi
-    if [ -n \"\$TAR_EXTRA\" ]; then
-        tar \"\$TAR_EXTRA\" -xf \"\$ARCHIVE\" -C \"\$STAGE\" -T \"\$ARCHIVE.new\"
-    else
-        tar -xf \"\$ARCHIVE\" -C \"\$STAGE\" -T \"\$ARCHIVE.new\"
-    fi
+    # The names go on the command line, since not every BusyBox tar can read a list. Many changed files: unpack all.
+    (
+        set -f
+        IFS='
+'
+        set --
+        [ \"\$(wc -l < \"\$ARCHIVE.new\")\" -gt 300 ] || set -- \$(cat \"\$ARCHIVE.new\")
+        tar -xf \"\$ARCHIVE\" -C \"\$STAGE\" \$TAR_EXTRA \"\$@\"
+    )
     python3 -c '${ARCHIVE_MOVE}' \"\$STAGE\" \"\$RDIR\"
 fi
 cd \"\$RDIR\"
