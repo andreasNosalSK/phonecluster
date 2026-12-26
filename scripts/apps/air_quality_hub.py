@@ -75,6 +75,14 @@ HA_STATE_REPEAT_SEC = 300.0  # an unchanged state goes to MQTT again after this 
 HA_STATE_RETRY_SEC = 10.0
 SANITIZER_OFF_RETRY_SEC = 10.0
 REDACTED_VALUE = "***REDACTED***"
+FAN_DOWN_HOLD_SEC = 300.0  # the fan speeds up at once, and slows down when the higher speed was not needed for this long
+AIRING_HIGH_SEC = 3600.0  # after a print that gives off fumes the fan goes on: the room still holds them, and the part gives off more
+AIRING_LOW_SEC = 900.0  # after any other print
+SILENT_SENSOR_SEC = 3600.0  # a sensor that fell silent counts with its last values for this long
+FORGET_SENSOR_SEC = 86400.0
+PRINT_HUB_SILENT_SEC = 12 * 3600.0  # prints go on without the print hub, so its last report counts for this long
+LOST_PRINTER_SEC = 2 * 3600.0  # the same for a single printer that went offline while it printed
+MAX_REPORT_INTERVAL_SEC = 3600.0
 
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _ZONE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
@@ -184,7 +192,11 @@ _POLLUTANT_METRICS = frozenset(
 CELSIUS_RANGE = (-100.0, 300.0)
 MAX_METRIC_VALUE = 1e7
 
-HIGH_VOC_MATERIALS = frozenset({"ABS", "ASA", "RESIN", "NYLON", "PC", "POLYCARBONATE", "HIPS"})
+HIGH_VOC_MATERIALS = frozenset({
+    "ABS", "ASA", "RESIN", "NYLON", "PC", "POLYCARBONATE", "HIPS", "PA", "PAHT", "PPA", "PPS", "PPSU", "PSU", "PEEK", "PEKK",
+    "PEI", "ULTEM", "POM",
+})
+_NYLON_RE = re.compile(r"PA(?:6|11|12|46|66|612)+")
 VALID_OCCUPANCY = frozenset({"occupied", "empty", "unknown"})
 VALID_DEVICE_TYPES = frozenset({"pwm_fan", "slow_pwm_fan", "air_purifier", "air_sanitizer", "wled_hud"})
 VALID_TRANSPORTS = frozenset({"mqtt", "http_rest", "homeassistant", "tuya_bridge"})
@@ -621,6 +633,12 @@ def compute_severity_and_dominant(
     return round(sev, 3), round(hcho_ratio, 3), dom_label, {k: round(v[0], 3) for k, v in ratios.items()}
 
 
+def gives_off_fumes(material: str) -> bool:
+    """ABS, ASA, nylon and the like, also as "ABS-CF", "PA6-GF", "PC BLEND" or "GENERIC ASA"."""
+    words = re.split(r"[^A-Z0-9]+", str(material).upper())
+    return any(w in HIGH_VOC_MATERIALS or _NYLON_RE.fullmatch(w) for w in words)
+
+
 def stepped_hysteresis_target(
     prev_pct: int,
     severity: float,
@@ -631,8 +649,7 @@ def stepped_hysteresis_target(
 ) -> int:
     """Compute stepped extraction fan percentage (0/20/40/60/80/100) with hysteresis deadbands."""
     has_printers = int(active_printers) >= 1
-    mats = {str(m).strip().upper() for m in (active_materials or []) if str(m).strip()}
-    high_voc_active = has_printers and bool(mats & HIGH_VOC_MATERIALS)
+    high_voc_active = has_printers and any(gives_off_fumes(m) for m in active_materials or [])
     floor_pct = 40 if high_voc_active else (20 if has_printers else 0)
 
     # Step-up target
@@ -717,6 +734,7 @@ class AirQualityHub:
         self.config_path = self.data_dir / "config.json"
         self.devices_path = self.data_dir / "devices.json"
         self.sanitizer_state_path = self.data_dir / "sanitizer_state.json"
+        self.fleet_path = self.data_dir / "print_state.json"
         self.mqtt_host = _validate_mqtt_host(mqtt_host)
         self.mqtt_port = max(1, min(65535, int(mqtt_port)))
         self.mqtt_username = str(mqtt_username or "").strip()
@@ -757,6 +775,8 @@ class AirQualityHub:
         self._next_ha_state_at = 0.0
         self._ha_state_lock = threading.Lock()
         self._current_target_pct: int = 0
+        # The automatic speed goes its own way below a manual one: (percent, when it was last needed, highest wish since)
+        self._auto: tuple[int, float, int] = (0, float("-inf"), 0)
         self._last_fan_duty: int = -1
         self._last_dispatched_sig: dict[str, str] = {}
         self._last_purifier_tick_ts: float = self._clock()
@@ -782,6 +802,14 @@ class AirQualityHub:
             "active_materials": [],
             "updated_at": 0.0,
         }
+        self._fleet_heard_at = self._clock()
+        self._fleet_repeat_sec = 0.0  # how often the print hub promised to report; 0 = only when something changes
+        self._fleet_restored = False
+        self._lost_prints: dict[str, Any] = {"count": 0, "materials": [], "until": 0.0}
+        self._printing_before: tuple[bool, bool] = (False, False)  # any print, a print with fumes
+        self._airing_until = {"high": 0.0, "low": 0.0}
+        self._saved_print_state = ""
+        self._load_print_state()
 
         # Sanitizer runtime & purge state per device_id (persisted + fail-safe OFF on startup)
         self._sanitizer_state: dict[str, dict[str, Any]] = {}
@@ -843,6 +871,86 @@ class AirQualityHub:
                 changed = True
         if changed:
             self._save_sanitizer_state_locked()
+
+    # ------------------------------------------------------------------
+    # What is printing, and the airing afterwards
+    # ------------------------------------------------------------------
+
+    def _load_print_state(self) -> None:
+        """A restart during a print must not switch the fan off until the print hub reports again."""
+        try:
+            raw = json.loads(self.fleet_path.read_text(encoding="utf-8"))
+            count = max(0, int(raw["printing_count"]))
+            materials = [str(m)[:24] for m in raw["active_materials"]][:32]
+            airing = str(raw["airing"])
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            _keep_damaged(self.fleet_path, exc)
+            return
+        self.fleet_state.update(printing_count=count, online_count=count, active_materials=materials)
+        self._fleet_restored = True
+        now = self._clock()
+        if airing == "high":  # its saved end would come from a clock that may be wrong: the full time is right with any clock
+            self._airing_until["high"] = now + AIRING_HIGH_SEC
+        elif airing == "low":
+            self._airing_until["low"] = now + AIRING_LOW_SEC
+        self._printing_before = (count > 0, count > 0 and any(gives_off_fumes(m) for m in materials))
+
+    def _prints_locked(self, now: float) -> tuple[int, list[str]]:
+        """How many prints to expect in the room, and their materials. A lost connection is not a finished print."""
+        count = int(self.fleet_state.get("printing_count", 0))
+        materials = list(self.fleet_state.get("active_materials") or [])
+        if (self._fleet_repeat_sec or self._fleet_restored) and now - self._fleet_heard_at > PRINT_HUB_SILENT_SEC:
+            count, materials = 0, []
+        if self._lost_prints["count"] and now < self._lost_prints["until"]:
+            count += self._lost_prints["count"]
+            materials += self._lost_prints["materials"]
+        return count, materials
+
+    def _print_hub_silent_locked(self, now: float) -> bool:
+        return self._fleet_repeat_sec > 0 and now - self._fleet_heard_at > 3 * self._fleet_repeat_sec
+
+    def _advance_prints_locked(self, now: float) -> None:
+        """Start the airing when a print ends, and keep on disk what a restart must know: a few writes per print."""
+        count, materials = self._prints_locked(now)
+        printing = (count > 0, count > 0 and any(gives_off_fumes(m) for m in materials))
+        if self._printing_before[1] and not printing[1]:
+            self._airing_until["high"] = now + AIRING_HIGH_SEC
+        elif self._printing_before[0] and not printing[0]:
+            self._airing_until["low"] = now + AIRING_LOW_SEC
+        self._printing_before = printing
+        airing = next((k for k in ("high", "low") if now < self._airing_until[k]), "")
+        state = {"printing_count": count, "active_materials": sorted(set(materials)), "airing": airing}
+        text = json.dumps(state)
+        if text != self._saved_print_state and (count or airing or self._saved_print_state or self.fleet_path.exists()):
+            self._saved_print_state = text
+            try:
+                _atomic_write_json(self.fleet_path, state)
+            except OSError:
+                pass  # a full disk costs this memory, not the control
+
+    def _least_fan_locked(self, now: float, *, blind: bool, warm_enclosure: bool) -> int:
+        """The speed that the prints ask for, whatever the sensors say. `blind`: a sensor of this room fell silent."""
+        count, materials = self._prints_locked(now)
+        least = 0
+        if count:
+            fumes = any(gives_off_fumes(m) for m in materials)
+            least = 40 if blind or (fumes and not warm_enclosure) else 20
+        if now < self._airing_until["high"]:
+            least = max(least, 40)
+        elif now < self._airing_until["low"]:
+            least = max(least, 20)
+        return least
+
+    def _auto_level_locked(self, now: float, severity: float, hcho_ratio: float, least: int) -> tuple[int, float, int]:
+        """The next `self._auto`: up at once, down when the higher speed was not needed for FAN_DOWN_HOLD_SEC."""
+        level, needed_at, wish = self._auto
+        want = max(least, stepped_hysteresis_target(level, severity, hcho_ratio))
+        if want >= level:
+            return want, now, 0
+        wish = max(wish, want)
+        return (wish, now, 0) if now - needed_at >= FAN_DOWN_HOLD_SEC else (level, needed_at, wish)
 
     # ------------------------------------------------------------------
     # Persistence: SQLite / RAM-only, config.json, devices.json (0600)
@@ -1114,6 +1222,18 @@ class AirQualityHub:
             if not isinstance(raw_mats, list):
                 raise ValueError("active_materials must be a list of strings")
             mats = sorted({str(m).strip().upper()[:24] for m in raw_mats if str(m).strip()})
+            repeat = float(payload.get("repeat_sec") or 0)
+            if not math.isfinite(repeat) or not 0 <= repeat <= MAX_REPORT_INTERVAL_SEC:
+                raise ValueError(f"repeat_sec must be between 0 and {MAX_REPORT_INTERVAL_SEC:.0f}")
+            before = self.fleet_state
+            gone = min(before["printing_count"] - printing, before["online_count"] - online)
+            if gone > 0:  # went offline while printing: it may well go on
+                self._lost_prints = {
+                    "count": gone, "materials": [m for m in before["active_materials"] if m not in mats], "until": now + LOST_PRINTER_SEC,
+                }
+            elif online > before["online_count"] or printing > before["printing_count"]:
+                self._lost_prints = {"count": 0, "materials": [], "until": 0.0}
+            self._fleet_heard_at, self._fleet_repeat_sec, self._fleet_restored = now, repeat, False
             self.fleet_state = {
                 "online_count": online,
                 "printing_count": printing,
@@ -1815,6 +1935,9 @@ class AirQualityHub:
         elif "hcho_ppb" in parsed_metrics and "hcho_ugm3" not in parsed_metrics:
             parsed_metrics["hcho_ugm3"] = round(parsed_metrics["hcho_ppb"] * 1.228, 2)
 
+        interval = _opt_float(payload.get("interval_sec"), "interval_sec") or 0.0  # a dust sensor measures every 5 minutes
+        interval = max(0.0, min(MAX_REPORT_INTERVAL_SEC, interval))
+
         occ_raw = payload.get("occupancy")
         occ_clean = str(occ_raw).strip().lower() if occ_raw is not None else ""
 
@@ -1836,6 +1959,7 @@ class AirQualityHub:
             z["received_at"] = now_clock
             z["warming_sensors"] = sorted(warming_set)
             z["warming_up"] = bool(warming_all)
+            z["interval_sec"] = interval
             for mk, mv in parsed_metrics.items():
                 z["metrics"][mk] = mv
                 z["metric_received_at"][mk] = now_clock
@@ -1875,14 +1999,35 @@ class AirQualityHub:
         self._notify_subscribers(snap)
         return snap
 
+    def _stale_after(self, zone: dict[str, Any]) -> float:
+        """A sensor that reports every 5 minutes is not silent after 5 minutes and a second."""
+        return max(float(self.thresholds.get("stale_timeout_sec", 300.0)), 2.5 * float(zone.get("interval_sec") or 0.0))
+
+    def _silent_sensors_locked(self, now: float) -> list[dict[str, Any]]:
+        """Sensors that reported the air before and do not now, with their last ratings (1.0 = at the limit)."""
+        out = []
+        printing = self._prints_locked(now)[0] > 0
+        for src, z in sorted(self._zones.items()):
+            limit = self._stale_after(z)
+            ages = {k: now - float(z["metric_received_at"].get(k, 0.0)) for k in z["metrics"]}
+            old = {k: v for k, v in z["metrics"].items() if ages[k] > limit}
+            derived = compute_derived_metrics(old)
+            old.pop("co2_ppm", None)  # tells about the people in the room, not about the print
+            severity, hcho, dominant, ratios = compute_severity_and_dominant(old, derived, self.thresholds)
+            if ratios:
+                age = min(ages[k] for k in old)
+                out.append({"source": src, "age_sec": round(age, 1), "severity": severity, "hcho_ratio": hcho, "dominant": dominant,
+                            "counts": printing or age <= limit + SILENT_SENSOR_SEC})  # a print gives off fumes as long as it runs
+        return out
+
     def _fuse_zones_locked(self, now_clock: float) -> tuple[dict[str, float], dict[str, Any], list[str]]:
         """Fuse fresh metrics across all registered sensor zones; flag stale zones as unavailable."""
-        stale_sec = float(self.thresholds.get("stale_timeout_sec", 300.0))
         fused: dict[str, float] = {}
         zones_view: dict[str, Any] = {}
         stale_sources: list[str] = []
 
         for src, z in sorted(self._zones.items()):
+            stale_sec = self._stale_after(z)
             age = max(0.0, now_clock - float(z.get("received_at", 0.0)))
             is_stale = age > stale_sec
             if is_stale:
@@ -2007,20 +2152,35 @@ class AirQualityHub:
         if severity >= 1.0 or hcho_ratio >= 1.0:
             safe_to_enter = False
 
-        # Stepped hysteresis auto-target
-        auto_pct = stepped_hysteresis_target(
-            self._current_target_pct,
-            severity,
-            hcho_ratio,
-            active_printers=int(self.fleet_state.get("printing_count", 0)),
-            active_materials=list(self.fleet_state.get("active_materials") or []),
+        # A sensor that fell silent says nothing about the air now, so its last values go on steering the fan for a while.
+        silent = self._silent_sensors_locked(now_clock)
+        counting = [s for s in silent if s["counts"]]
+        worst = max([severity, *(s["severity"] for s in counting)])
+        worst_hcho = max([hcho_ratio, *(s["hcho_ratio"] for s in counting)])
+        if any(s["severity"] >= 1.0 or s["hcho_ratio"] >= 1.0 for s in silent):
+            safe_to_enter = False  # over the limit when last heard of
+
+        if dispatch:
+            self._advance_prints_locked(now_clock)
+        # Air drawn through a heated chamber cools the part. Where the chamber and the gas in the room are both measured,
+        # little air is enough to begin with: the measured gas raises the speed when that is not so.
+        warm_enclosure = "enclosure_temp_c" in fused and not silent and any(
+            k in ratios for k in ("tvoc_ppb", "voc_index", "voc_aqi", "hcho_ppb", "chemical_fume_ppm")
         )
+        auto = self._auto_level_locked(
+            now_clock, worst, worst_hcho,
+            self._least_fan_locked(now_clock, blind=bool(silent), warm_enclosure=warm_enclosure),
+        )
+        auto_pct = auto[0]
+        if dispatch:
+            self._auto = auto
 
         # Manual override yield + hazard emergency override
         override_active = self._manual_override_pct is not None and now_clock < self._manual_override_until
         emergency_override = False
         if override_active:
-            if severity >= 1.00 or hcho_ratio >= 1.00 or any_purge:
+            # Once taken over, the fan stays at 100% as long as the automatic speed does: no jumping around the limit
+            if worst >= 1.00 or worst_hcho >= 1.00 or any_purge or (self._emergency_override_active and auto_pct >= 100):
                 emergency_override = True
                 target_pct = 100
             else:
@@ -2035,6 +2195,9 @@ class AirQualityHub:
         if dispatch:
             self._emergency_override_active = emergency_override
             self._current_target_pct = target_pct
+            for src in [k for k, z in self._zones.items() if now_clock - z["received_at"] > max(FORGET_SENSOR_SEC, self._stale_after(z))]:
+                del self._zones[src]
+                self._pcb_soak_start_by_zone.pop(src, None)
             # Accumulate air_purifier filter_hours_used when running
             elapsed_h = max(0.0, (now_clock - self._last_purifier_tick_ts) / 3600.0)
             self._last_purifier_tick_ts = now_clock
@@ -2055,6 +2218,9 @@ class AirQualityHub:
             for z in zones_view.values()
         )
 
+        printing_now = self._prints_locked(now_clock)[0]
+        airing_left = 0.0 if printing_now else max(0.0, max(self._airing_until.values()) - now_clock)
+
         # Build human-readable advisory
         not_off = [
             k for k, st in self._sanitizer_state.items()
@@ -2069,10 +2235,15 @@ class AirQualityHub:
         elif override_active:
             rem = max(0.0, (self._manual_override_until - now_clock) / 60.0)
             advisory = f"Manual override active ({target_pct}%, {rem:.1f} min remaining; source={self._manual_override_source})."
+        elif counting and worst > severity and target_pct >= 40:
+            names = ", ".join(s["source"] for s in counting)
+            advisory = f"Sensor {names} fell silent; the fan stays at {target_pct}% as its last values asked for."
         elif target_pct >= 100:
             advisory = f"HIGH POLLUTANTS ({dominant}) — Exhaust at 100%; ventilate print lab."
         elif target_pct >= 60:
             advisory = f"Elevated fumes/particulates ({dominant}) — Exhaust stepped to {target_pct}%."
+        elif target_pct >= 20 and airing_left > 0:
+            advisory = f"Airing after a print ({target_pct}%, {airing_left / 60.0:.0f} min left)."
         elif target_pct >= 20:
             advisory = f"Active ventilation ({target_pct}%, dominant: {dominant})."
         elif not fused:
@@ -2099,6 +2270,9 @@ class AirQualityHub:
             "derived": derived,
             "zones": zones_view,
             "stale_sources": stale_sources,
+            "silent_sensors": silent,
+            "airing_after_print_sec": round(airing_left),
+            "print_hub_silent": self._print_hub_silent_locked(now_clock),
             "filament_moisture_alert": moisture_alert,
             "pcb_heat_soak_warning": self._pcb_heat_soak_warning,
             "occupancy": self.occupancy,
