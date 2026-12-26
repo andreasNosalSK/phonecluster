@@ -361,11 +361,21 @@ class BuiltinTests(CronCase):
         key = self.root / "standby.key"
         master_standby.init_standby_key(key)
         self.ctrl.config.standby = {"enabled": True, "standby_host": "127.0.0.1", "keyfile_path": str(key)}
+        home = self.root / "home"
+        files = {"ca/ca-key.pem": home / ".local/share/phonecluster/tls/ingress-ca/ca-key.pem",
+                 "config/secrets.vault": home / ".phonecluster/secrets.vault"}
+        for path in files.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(path.name.encode())
         done = subprocess.CompletedProcess([], 0, b"", b"")
-        with mock.patch.object(master_standby.subprocess, "run", return_value=done) as ssh:
+        with mock.patch.object(master_standby.subprocess, "run", return_value=done) as ssh, \
+                mock.patch.dict(os.environ, {"HOME": str(home), "PHONECLUSTER_INGRESS_CA_DIR": ""}):
             res = self.run_now("standby_sync")
         self.assertTrue(res["ok"], res)
-        self.assertTrue(ssh.call_args.kwargs["input"].startswith(b"PCENC1"))
+        sent = ssh.call_args.kwargs["input"]
+        self.assertTrue(sent.startswith(b"PCENC1"))
+        _manifest, got = master_standby.verify_standby_bundle_bytes(sent, key_bytes=master_standby.load_standby_key(key))
+        self.assertEqual({name: got.get(name) for name in files}, {name: p.name.encode() for name, p in files.items()})
 
     def test_a_long_manual_start_answers_early_and_is_not_started_twice(self) -> None:
         release = threading.Event()

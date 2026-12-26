@@ -1273,8 +1273,9 @@ class ClusterCronScheduler:
         return {"ok": True, "detail": f"{fixed} of {rep['total_images']} catalog images have a fixed version"}
 
     def _builtin_standby_sync(self, job: CronJob, _snapshots: list[Any]) -> dict[str, Any]:
-        """`pc master standby sync`: send the encrypted Master settings to the standby Master."""
+        """`pc master standby sync`: send the encrypted Master settings, certificates and secrets to the standby Master."""
         from .master_standby import StandbyConfig, load_standby_key, sync_to_standby
+        from .tls_ca import resolve_ca_dir
 
         if self.controller is None:
             raise RuntimeError("standby_sync needs the running Master")
@@ -1283,7 +1284,8 @@ class ClusterCronScheduler:
             return {"ok": False, "error": "no standby Master is set up: \"standby\" in cluster.json needs "
                                           "enabled, standby_host and keyfile_path"}
         res = sync_to_standby(self.controller, cfg, config_dir=self._config_dir,
-                              key_bytes=load_standby_key(Path(cfg.keyfile_path)), timeout_sec=job.timeout_sec)
+                              key_bytes=load_standby_key(Path(cfg.keyfile_path)), timeout_sec=job.timeout_sec,
+                              ca_dir=resolve_ca_dir(None), state_dir=Path.home() / ".phonecluster")
         return {"ok": bool(res["ok"]), "detail": f"{cfg.standby_host}: {res['detail']}"}
 
     # -- status -----------------------------------------------------------
