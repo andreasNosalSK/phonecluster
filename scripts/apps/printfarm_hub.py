@@ -154,6 +154,8 @@ _SENSITIVE_KEY_TOKENS = (
     "cookie",
     "credential",
 )
+AIR_HUB_REPEAT_SEC = 300.0  # the air hub learns the fleet state again after its own restart, and notices when this hub is gone
+AIR_HUB_RETRY_SEC = 30.0
 _AIR_HUB_SERVICE_KEYS = (
     "air-quality-ai-guardian",
     "air-quality-telemetry-hub",
@@ -4013,6 +4015,7 @@ class PrintFarmHub:
             "active_materials": [],
         }
         self._last_hub_push_result = ""
+        self._next_air_push = 0.0
         self._last_batch_alert: dict[str, Any] | None = None
         self._last_ai_briefing: dict[str, Any] | None = None
         self.pause_triggered_count = 0
@@ -4371,7 +4374,7 @@ class PrintFarmHub:
             return "not-configured"
         with self._hub_push_lock:
             with self._lock:
-                latest_summary = dict(self._last_fleet_summary)
+                latest_summary = {**self._last_fleet_summary, "repeat_sec": AIR_HUB_REPEAT_SEC}
             hdrs = {"Content-Type": "application/json"}
             if self.air_quality_hub_token:
                 hdrs["Authorization"] = f"Bearer {self.air_quality_hub_token}"
@@ -4454,8 +4457,11 @@ class PrintFarmHub:
             changed = cur != prev
             batch_finished = int(prev.get("printing_count", 0)) > 0 and int(cur.get("printing_count", 0)) == 0
             self._last_fleet_summary = cur
-        if changed:
-            self._push_fleet_to_air_hub()
+            tell_air = changed or time.monotonic() >= self._next_air_push
+            if tell_air:
+                self._next_air_push = time.monotonic() + AIR_HUB_REPEAT_SEC
+        if tell_air and self._push_fleet_to_air_hub().startswith("err"):
+            self._next_air_push = time.monotonic() + AIR_HUB_RETRY_SEC  # it may be starting: a lost message left the fan off
         if batch_finished:
             batch_alert = self._check_batch_finished_air_safety()
             if self.ai_supervisor_url:
