@@ -1877,7 +1877,7 @@ class AppManager:
         clean_limits = validate_limits(limits)
         if clean_limits and profile["type"] == "app":
             profile = apply_limits(profile, clean_limits)
-        if _upgrade is not None:  # see app_upgrades.py: the same app on the same phone, with another image
+        if _upgrade is not None:  # another image than the catalog's: an upgrade, or an app that moves with its data
             if profile["type"] != "app" or not target_node:
                 raise ValueError("Only an app that runs on a known phone can be upgraded")
             docker = {**profile["adapters"]["tier3_docker"], "image": _upgrade["image"]}
@@ -2672,10 +2672,19 @@ class AppManager:
             else validate_ports_spec(service.get("ports", rec.get("ports", profile["ports"])))
         )
         env = {**(rec.get("env") or {}), **clean_env}
+        same_version: dict[str, Any] = {}
+        image = str((profile["adapters"].get("tier3_docker") or {}).get("image") or "") if adapter == "tier3_docker" else ""
+        running = str(service.get("image") or rec.get("image") or "")
+        if profile["move_requires_restore"] and running and src_adapter == adapter == "tier3_docker":
+            # The data comes along, and the catalog's version by now may not be able to read it.
+            # Only `pc apps upgrade` changes the version of an app that keeps data.
+            image = running
+            same_version["_upgrade"] = {"image": running, "request": None, "keep_routes": False}
         pending = {
             "to_node": dest, "adapter": adapter, "deployment_id": uuid.uuid4().hex,
             "source_adapter": src_adapter, "source_deployment_id": service.get("deployment_id"),
             "ports": ports, "env": {**sanitize_env_for_export(env), **_generated_refs(env)},
+            **({"image": image} if image else {}),
         }
         # Record the operation before contacting the destination. A lost reply can be recovered
         # by this exact ID, even if a different copy of the app already lives there.
@@ -2687,7 +2696,7 @@ class AppManager:
             deployed = self.deploy(
                 name, target_node=dest, target_tier=target_tier, env_overrides=env, limits=rec.get("limits"),
                 ports_override=ports, expose=False, create_only=True, _move_id=pending["deployment_id"],
-                _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save,
+                _relay_ingress=bool(rec.get("expose", True)), save_config_fn=save, **same_version,
             )
         except (ValueError, KeyError) as exc:
             raise ValueError(f"{exc}. Check {dest} and cancel with pc apps move {name} --cancel before retrying") from exc
@@ -2743,6 +2752,7 @@ class AppManager:
                                  "revision": uuid.uuid4().hex, "deployment_id": pending["deployment_id"],
                                  "env": pending["env"], "ports": ports, "expose": current.get("expose", True),
                                  **{k: current[k] for k in ("limits", "secret_refs") if current.get(k)},
+                                 **({"image": pending["image"]} if pending.get("image") else {}),
                                  "updated_at": int(time.time()),
                                  "previous_copy": {"node_id": src, "deployment_id": pending["source_deployment_id"]}}
             remove_cmd = f"pc apps remove {name} --node {src}"
