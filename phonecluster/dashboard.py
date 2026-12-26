@@ -5134,7 +5134,8 @@ function scrubSensitiveDom(scrubFleet) {
     showLockedFleet(401);
     openNodeDetails.clear();
     // The lists of phones to choose from. What you had picked for commands stays picked, so that nothing runs elsewhere later.
-    for (const id of ['term-target', 'map-target', 'app-deploy-node', 'ing-target-node', 'apps-deployed-node-filter']) {
+    for (const id of ['term-target', 'map-target', 'app-deploy-node', 'ing-target-node', 'apps-deployed-node-filter',
+                      'ops-selftest-node', 'ops-bench-node']) {
       const sel = document.getElementById(id), keep = id === 'term-target' || id === 'map-target';
       for (const opt of [...sel.options]) {
         if (/^(|auto|all|best|tier:\d)$/.test(opt.value)) continue;

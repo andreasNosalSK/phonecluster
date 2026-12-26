@@ -1104,7 +1104,8 @@ class DashboardControls(unittest.TestCase):
         self.nodes[0].update(notes="phone-a in the attic", online=True)
         self.get_json["/api/auth/status"] = {"login_required": True}
         self.page.evaluate("loadLoginStatus()")
-        self.page.evaluate("refreshLive({fresh: true})")
+        self.page.evaluate("refreshLive({fresh: true}).then(_opsPopulateNodePickers)")
+        self.assertTrue(self.page.evaluate("document.getElementById('ops-bench-node').options.length > 1"))
         named = "() => document.body.outerHTML.includes('phone-a') || JSON.stringify(lastLive || '').includes('phone-a')"
         self.assertTrue(self.page.evaluate(named))
         self.page.route("**/api/live*", lambda route: route.abort())  # the Master cannot be asked any more
