@@ -192,7 +192,7 @@ class FakeMoonraker(FakePrinter):
             for item in parts.query.split("&"):
                 name, _, fields = urllib.parse.unquote(item).partition("=")
                 known = self.objects.get(name, {})
-                status[name] = {k: v for k, v in known.items() if not fields or k in fields.split(",")}
+                status[name] = {k: known.get(k) for k in fields.split(",")} if fields else known  # null for what is not there
             return 200, {}, {"result": {"eventtime": 1.5, "status": status}}
         if parts.path == "/server/files/metadata":
             if self.metadata is None:
@@ -415,3 +415,343 @@ def hub_with(fake: Any, module: Any = None, **printer: Any) -> Any:
     hub = (module or hub_mod).PrintFarmHub(allow_loopback_urls=True)
     hub.upsert_printer({"id": "p1", "driver": fake.driver, "host": "127.0.0.1", "port": fake.port, **printer})
     return hub
+
+
+class DriverTest(unittest.TestCase):
+    def start(self, kind: Any, **printer: Any) -> Any:
+        self.fake = kind()
+        self.addCleanup(self.fake.close)
+        self.hub = hub_with(self.fake, **printer)
+        self.addCleanup(self.hub.delete_printer, "p1")
+        return self.fake
+
+    def poll(self) -> dict[str, Any]:
+        result = self.hub.poll_printer("p1")
+        self.assertTrue(result["ok"], result)
+        return dict(result["telemetry"])
+
+
+class TestKeptConnections(DriverTest):
+    def test_polls_share_one_connection(self) -> None:
+        for kind, requests in ((FakeMoonraker, 5), (FakeOctoPrint, 10), (FakeSnapmaker, 5)):
+            with self.subTest(driver=kind.driver):
+                fake = self.start(kind)
+                fake.metadata = None  # Moonraker is asked for it once
+                for _ in range(5):
+                    self.poll()
+                paths = [path for path in fake.paths() if "metadata" not in path]
+                self.assertEqual((fake.connections, len(paths)), (1, requests))
+
+    def test_a_printer_that_closed_the_idle_connection_is_reached_in_the_same_poll(self) -> None:
+        fake = self.start(FakeMoonraker)
+        self.poll()
+        fake.hang_up()
+        self.assertEqual(self.poll()["state"], "printing")
+        self.assertEqual(fake.connections, 2)
+
+    def test_a_poll_is_repeated_once_at_most(self) -> None:
+        fake = self.start(FakeSnapmaker)
+        self.poll()
+        fake.requests.clear()
+        with mock.patch.object(fake, "answer", return_value=None):
+            self.assertFalse(self.hub.poll_printer("p1")["ok"])
+        self.assertEqual(len(fake.requests), 2)
+        self.assertEqual(self.hub.get_printer("p1")["state"], "offline")
+
+    def test_a_command_is_never_sent_twice(self) -> None:
+        cases = ((FakeMoonraker, "cancel", "/printer/print/cancel"), (FakeOctoPrint, "pause", "/api/job"),
+                 (FakeSnapmaker, "pause", "/api/v1/pause"), (FakeDuet, "pause", "/rr_gcode?gcode=M25"))
+        for kind, action, path in cases:
+            with self.subTest(driver=kind.driver):
+                fake = self.start(kind)
+                self.poll()  # leaves a connection open
+                fake.requests.clear()
+                with mock.patch.object(fake, "answer", return_value=None):
+                    self.assertFalse(self.hub.command_printer("p1", action)["ok"])
+                self.assertEqual(fake.paths(), [path])
+
+    def test_an_upload_is_never_sent_twice(self) -> None:
+        fake = self.start(FakeMoonraker)
+        self.poll()
+        fake.requests.clear()
+        with mock.patch.object(fake, "answer", return_value=None):
+            self.assertFalse(self.hub.handle_upload("p1", "a.gcode", b"G28\n", start_print=True)["ok"])
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_closed_when_the_printer_is_removed_or_gets_another_address_or_driver(self) -> None:
+        fake = self.start(FakeMoonraker)
+        self.poll()
+        self.assertEqual(len(fake.open), 1)
+        other = FakeMoonraker()
+        self.addCleanup(other.close)
+        self.hub.upsert_printer({"id": "p1", "port": other.port})
+        self.poll()
+        self.assertTrue(wait_until(lambda: not fake.open))
+        self.hub.upsert_printer({"id": "p1", "driver": "snapmaker_v1"})
+        self.assertTrue(wait_until(lambda: not other.open))
+        self.hub.upsert_printer({"id": "p1", "driver": "moonraker"})
+        self.poll()
+        self.assertEqual(len(other.open), 1)
+        self.hub.delete_printer("p1")
+        self.assertTrue(wait_until(lambda: not other.open))
+
+    def test_closed_when_the_printer_is_removed_during_a_poll(self) -> None:
+        fake = self.start(FakeSnapmaker)
+        asked, go_on = threading.Event(), threading.Event()
+        self.addCleanup(go_on.set)
+        answer = fake.answer
+
+        def slowly(*args: Any) -> Any:
+            asked.set()
+            go_on.wait(10)
+            return answer(*args)
+
+        with mock.patch.object(fake, "answer", slowly):
+            poll = threading.Thread(target=self.hub.poll_printer, args=("p1",))
+            poll.start()
+            self.assertTrue(asked.wait(10))
+            self.hub.delete_printer("p1")
+            go_on.set()
+            poll.join(10)
+        self.assertTrue(wait_until(lambda: not fake.open))
+        self.assertEqual(self.hub._kept_connections._idle, {})
+        self.assertEqual(self.hub._kept_connections._users, {})
+
+    def test_redirects_stay_blocked(self) -> None:
+        fake = self.start(FakeSnapmaker)
+        with mock.patch.object(fake, "answer", return_value=(302, {"Location": f"http://127.0.0.1:{fake.port}/secret"}, b"")):
+            result = self.hub.poll_printer("p1")
+        self.assertIn("redirect blocked", result["error"])
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_each_new_connection_is_checked(self) -> None:
+        fake = self.start(FakeSnapmaker)
+        self.hub.allow_loopback_urls = False
+        self.assertIn("SSRF blocked", self.hub.poll_printer("p1")["error"])
+        self.assertEqual(fake.connections, 0)
+
+        # A name that leads to the printer when it is checked, and to this computer a moment later.
+        with self.hub._lock:
+            self.hub.printers["p1"]["host"] = "printer.lan"
+        good, bad = (("192.168.1.50", fake.port),), (("127.0.0.1", fake.port),)
+        answers = [[(socket.AF_INET, socket.SOCK_STREAM, 6, "", addr) for addr in addrs] for addrs in (good, bad)]
+        with mock.patch.object(hub_mod.socket, "getaddrinfo", side_effect=lambda *_a, **_k: answers.pop(0)):
+            result = self.hub.poll_printer("p1")
+        self.assertIn("SSRF blocked loopback", result["error"])
+        self.assertEqual(fake.requests, [])
+
+    def test_a_huge_answer_is_cut_and_its_connection_not_used_again(self) -> None:
+        fake = self.start(FakeSnapmaker)
+        with mock.patch.object(fake, "answer", return_value=(200, {}, b" " * (2 * MB))):
+            ok, _code, text = self.hub._http_call(f"http://127.0.0.1:{fake.port}/x", keep="p1")
+        self.assertEqual((ok, len(text)), (True, hub_mod.MAX_RESP_BYTES))
+        self.assertTrue(wait_until(lambda: not fake.open))
+
+
+class TestPrusaLinkLogin(DriverTest):
+    def test_one_login_and_one_request_per_poll(self) -> None:
+        fake = self.start(FakePrusaLink, api_key=FakePrusaLink.password)
+        for _ in range(5):
+            telemetry = self.poll()
+        self.assertEqual((telemetry["filename"], telemetry["progress_pct"], telemetry["remaining_sec"]), ("part.bgcode", 33.0, 1200))
+        self.assertEqual(fake.logins, 1)
+        self.assertEqual(fake.paths(), ["/api/v1/status"] * 2 + ["/api/v1/job"] + ["/api/v1/status"] * 4)
+
+    def test_a_login_that_is_no_longer_known_is_renewed(self) -> None:
+        fake = self.start(FakePrusaLink, api_key=FakePrusaLink.password)
+        self.poll()
+        fake.nonces.clear()
+        self.poll()
+        self.assertEqual(fake.logins, 2)
+
+    def test_the_next_job_gets_its_own_name(self) -> None:
+        fake = self.start(FakePrusaLink, api_key=FakePrusaLink.password)
+        self.poll()
+        fake.job = {**fake.job, "id": 8}
+        fake.requests.clear()
+        self.poll()
+        self.assertIn("/api/v1/job", fake.paths())
+
+    def test_a_wrong_password_is_not_shown(self) -> None:
+        fake = self.start(FakePrusaLink, api_key="wrong-password")
+        result = self.hub.poll_printer("p1")
+        self.assertFalse(result["ok"])
+        self.assertNotIn("wrong-password", json.dumps(result))
+        self.assertEqual(len(fake.requests), 2)
+
+
+class TestDuet(DriverTest):
+    def test_the_file_is_asked_for_once_per_print(self) -> None:
+        fake = self.start(FakeDuet)
+        for _ in range(3):
+            telemetry = self.poll()
+        self.assertEqual((telemetry["filename"], telemetry["progress_pct"], telemetry["remaining_sec"], telemetry["elapsed_sec"]),
+                         ("0:/gcodes/part.gcode", 25.0, 1500, 600))
+        self.assertEqual(len(fake.requests), 4)
+        fake.seq, fake.file = 4, {"fileName": "0:/gcodes/next.gcode", "size": 500_000}
+        self.assertEqual((self.poll()["filename"], self.poll()["progress_pct"]), ("0:/gcodes/next.gcode", 50.0))
+
+    def test_a_session_that_ended_is_not_tried_first(self) -> None:
+        fake = self.start(FakeDuet, api_key="duet-secret")
+        fake.password = "duet-secret"
+        fake.status = "idle"
+        self.poll()
+        self.poll()
+        self.assertEqual(len(fake.requests), 3, "one login for both polls")
+        clock = time.monotonic()
+        with mock.patch.object(hub_mod.time, "monotonic", side_effect=lambda: clock + 8.0):
+            self.poll()
+        self.assertEqual([path.split("?")[0] for path in fake.paths()[3:]], ["/rr_connect", "/rr_model"])
+
+    def test_an_upload_the_printer_could_not_store_is_not_started(self) -> None:
+        fake = self.start(FakeDuet)
+        fake.upload_err = 1
+        result = self.hub.handle_upload("p1", "a.gcode", b"G28\n", start_print=True)
+        self.assertEqual((result["ok"], result["print_started"]), (False, False))
+        self.assertEqual(len(fake.requests), 1)
+
+
+class TestStates(DriverTest):
+    """What each printer says, and what the hub makes of it: (state, the printer's own word)."""
+
+    def check(self, set_state: Callable[[Any], None], expected: tuple[str, str]) -> dict[str, Any]:
+        set_state(self.fake)
+        telemetry = self.poll()
+        self.assertEqual((telemetry["state"], telemetry["raw_state"]), expected)
+        if expected[0] not in {"printing", "paused", "complete"}:
+            self.assertIsNone(telemetry["remaining_sec"])
+        return telemetry
+
+    def test_moonraker(self) -> None:
+        self.start(FakeMoonraker)
+        for word, state in (("printing", "printing"), ("paused", "paused"), ("complete", "complete"), ("cancelled", "idle"),
+                            ("error", "failed"), ("standby", "idle")):
+            self.check(lambda f: f.objects["print_stats"].update(state=word), (state, word))
+        self.check(lambda f: f.objects["webhooks"].update(state="shutdown"), ("failed", "shutdown"))
+
+    def test_octoprint(self) -> None:
+        self.start(FakeOctoPrint)
+        for word, state in (("Printing", "printing"), ("Starting", "printing"), ("Resuming", "printing"), ("Finishing", "printing"),
+                            ("Cancelling", "printing"), ("Pausing", "paused"), ("Paused", "paused"), ("Error: heater", "failed"),
+                            ("Offline (Error: no line)", "failed")):
+            self.check(lambda f: setattr(f, "state", word), (state, word.lower()))
+        self.fake.state = "Operational"
+        self.check(lambda f: setattr(f, "progress", {"completion": 100.0, "printTime": 1200, "printTimeLeft": 0}), ("complete", "operational"))
+        self.check(lambda f: setattr(f, "progress", {"completion": None, "printTime": None, "printTimeLeft": None}), ("idle", "operational"))
+
+    def test_prusalink(self) -> None:
+        self.start(FakePrusaLink, api_key=FakePrusaLink.password)
+        for word, state in (("PRINTING", "printing"), ("BUSY", "printing"), ("PAUSED", "paused"), ("ATTENTION", "paused")):
+            self.check(lambda f: setattr(f, "state", word), (state, word.lower()))
+        self.fake.job = None
+        done = self.check(lambda f: setattr(f, "state", "FINISHED"), ("complete", "finished"))
+        self.assertEqual((done["filename"], done["progress_pct"]), ("part.bgcode", 100.0))
+        for word, state in (("STOPPED", "idle"), ("BUSY", "idle"), ("READY", "idle"), ("ERROR", "failed")):
+            self.check(lambda f: setattr(f, "state", word), (state, word.lower()))
+
+    def test_duet(self) -> None:
+        self.start(FakeDuet)
+        for word, state in (("processing", "printing"), ("changingTool", "printing"), ("busy", "printing"), ("resuming", "printing"),
+                            ("pausing", "paused"), ("paused", "paused"), ("halted", "failed")):
+            self.check(lambda f: setattr(f, "status", word), (state, word.lower()))
+        self.fake.job = {"duration": None, "filePosition": None}
+        for word in ("busy", "changingTool", "idle"):
+            self.check(lambda f: setattr(f, "status", word), ("idle", word.lower()))
+
+    def test_elegoo(self) -> None:
+        self.start(FakeElegoo)
+        for number, expected in ((13, ("printing", "printing")), (16, ("printing", "preheating")), (15, ("printing", "leveling")),
+                                 (10, ("printing", "file checking")), (6, ("paused", "paused")), (14, ("failed", "error")),
+                                 (9, ("complete", "complete")), (8, ("idle", "stopped"))):
+            self.check(lambda f: f.print_info.update(Status=number), expected)
+        self.fake.current = [0]
+        self.check(lambda f: f.print_info.update(Status=0), ("idle", "idle"))
+
+    def test_elegoo_counts_seconds_for_filament_and_milliseconds_for_resin(self) -> None:
+        fake = self.start(FakeElegoo)
+        self.assertEqual((self.poll()["elapsed_sec"], self.poll()["remaining_sec"]), (600, 3000))
+        fake.temps = {}
+        fake.print_info.update(CurrentTicks=600_000, TotalTicks=3_600_000)
+        self.assertEqual((self.poll()["elapsed_sec"], self.poll()["remaining_sec"]), (600, 3000))
+
+    def test_flashforge(self) -> None:
+        self.start(FakeFlashForge)
+        for word, state in (("BUILDING_FROM_SD", "printing"), ("PAUSED", "paused"), ("BUILDING_COMPLETED", "complete"), ("READY", "idle")):
+            telemetry = self.check(lambda f: setattr(f, "status", word), (state, word.lower()))
+        self.assertEqual((telemetry["layer"], telemetry["total_layers"]), (8, 20))
+
+    def test_snapmaker(self) -> None:
+        self.start(FakeSnapmaker)
+        for word, state in (("RUNNING", "printing"), ("PAUSED", "paused"), ("IDLE", "idle")):
+            telemetry = self.check(lambda f: f.status.update(status=word), (state, word.lower()))
+            self.assertEqual((telemetry["elapsed_sec"], telemetry["progress_pct"]), (600, 60.0))
+
+    def test_bambu(self) -> None:
+        for word, state in (("RUNNING", "printing"), ("PREPARE", "printing"), ("PAUSE", "paused"), ("FINISH", "complete"), ("FAILED", "failed")):
+            telemetry = hub_mod.bambu_parse_report({"print": {"gcode_state": word, "mc_remaining_time": 5, "print_error": 0}})
+            self.assertEqual((telemetry["state"], telemetry["raw_state"]), (state, word.lower()))
+            self.assertEqual(telemetry["remaining_sec"], {"printing": 300, "paused": 300, "complete": 0}.get(state))
+
+    def test_a_stopped_bambu_print_is_not_a_failed_one(self) -> None:
+        session = hub_mod._BambuSession(("h", 1, "S", "c", True), 60)
+
+        def news(**values: Any) -> tuple[str, str]:
+            session._take({"type": "PUBLISH", "topic": "device/S/report", "payload": json.dumps({"print": values}).encode()})
+            telemetry = hub_mod.bambu_parse_report({"print": session._state}, cancelled=session._cancelled)
+            return telemetry["state"], telemetry["raw_state"]
+
+        news(gcode_state="RUNNING", print_error=0)
+        news(print_error=hub_mod.BAMBU_CANCELLED)
+        self.assertEqual(news(print_error=0), ("printing", "running"))
+        self.assertEqual(news(gcode_state="FAILED"), ("idle", "cancelled"))
+        self.assertEqual(news(mc_percent=3), ("idle", "cancelled"))
+        news(gcode_state="PREPARE")
+        self.assertEqual(news(gcode_state="FAILED", print_error=117473286), ("failed", "failed"))
+
+
+class TestMoonrakerTime(DriverTest):
+    def at(self, elapsed: float, shown: float, position: int) -> tuple[float, int | None]:
+        size = self.fake.objects["virtual_sdcard"]["file_size"]
+        share = position / size
+        self.fake.objects["print_stats"]["print_duration"] = elapsed
+        self.fake.objects["virtual_sdcard"].update(progress=share, file_position=position)
+        self.fake.objects["display_status"]["progress"] = share if shown < 0 else shown
+        telemetry = self.poll()
+        return telemetry["progress_pct"], telemetry["remaining_sec"]
+
+    def test_the_file_is_asked_about_once(self) -> None:
+        fake = self.start(FakeMoonraker)
+        for _ in range(3):
+            self.poll()
+        self.assertEqual(sum("metadata" in path for path in fake.paths()), 1)
+        fake.objects["print_stats"]["filename"] = "sub dir/b&c.gcode"
+        self.poll()
+        self.assertEqual(fake.paths()[-1], "/server/files/metadata?filename=sub%20dir/b%26c.gcode")
+
+    def test_the_slicers_own_progress_counts_time(self) -> None:
+        self.start(FakeMoonraker)
+        self.assertEqual(self.at(1800, 0.5, 900_000), (50.0, 1800))
+        self.assertEqual(self.at(3600, 0.5, 900_000), (50.0, 2700), "half as fast as planned: planned 1800, at this pace 3600")
+        self.assertEqual(self.at(0, 0.0, 120_000), (0.0, 3600), "heating")
+
+    def test_file_bytes_are_weighed_against_the_slicers_estimate(self) -> None:
+        self.start(FakeMoonraker)
+        self.assertEqual(self.at(0, -1, 110_000), (0.0, 3600))
+        progress, left = self.at(1800, -1, 800_000)  # 70 % of the bytes after half of the planned time
+        self.assertTrue(50 < progress < 70, progress)
+        self.assertTrue(771 < left < 1800, left)
+        self.assertEqual(self.at(3500, -1, 1_100_000), (100.0, 0))
+
+    def test_without_an_estimate_nothing_is_guessed_at_the_start(self) -> None:
+        fake = self.start(FakeMoonraker)
+        fake.metadata = None
+        self.assertEqual(self.at(600, -1, 48_000), (4.0, None))
+        self.assertEqual(self.at(600, -1, 300_000), (25.0, 1800))
+
+    def test_only_tools_that_exist_are_listed(self) -> None:
+        self.start(FakeMoonraker)
+        self.assertEqual([tool["id"] for tool in self.poll()["toolheads"]], ["T0"])
+
+
+if __name__ == "__main__":
+    unittest.main()

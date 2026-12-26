@@ -78,6 +78,7 @@ PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
+BAMBU_CANCELLED = 0x0300400C  # print_error after someone stopped the print
 FRAME_DIFF_BYTES = 8192
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
 REDACTED_VALUE = "***REDACTED***"
@@ -1832,13 +1833,14 @@ def bambu_build_mqtt_command(
     raise ValueError(f"Unsupported Bambu Lab action '{act}'")
 
 
-def bambu_parse_report(report: dict[str, Any]) -> dict[str, Any]:
+def bambu_parse_report(report: dict[str, Any], *, cancelled: bool = False) -> dict[str, Any]:
     """Normalize a Bambu Lab MQTTS `device/<serial>/report` JSON packet into hub telemetry."""
     pr = report.get("print") if isinstance(report.get("print"), dict) else report
     raw_state = str(pr.get("gcode_state") or "IDLE").strip().upper()
     state_map = {
         "RUNNING": "printing",
         "PREPARE": "printing",
+        "SLICING": "printing",
         "PAUSE": "paused",
         "FINISH": "complete",
         "FAILED": "failed",
@@ -1846,6 +1848,8 @@ def bambu_parse_report(report: dict[str, Any]) -> dict[str, Any]:
         "OFFLINE": "offline",
     }
     state = state_map.get(raw_state, "idle")
+    if raw_state == "FAILED" and (cancelled or _safe_int(pr.get("print_error")) == BAMBU_CANCELLED):
+        state, raw_state = "idle", "CANCELLED"  # a person stopped it: the printer calls that a failure too
     nozzle = _safe_float(pr.get("nozzle_temper"))
     nozzle_t = _safe_float(pr.get("nozzle_target_temper"))
     bed = _safe_float(pr.get("bed_temper"))
@@ -1888,7 +1892,9 @@ def bambu_parse_report(report: dict[str, Any]) -> dict[str, Any]:
                     )
 
     rem_min = _safe_float(pr.get("mc_remaining_time"))
-    return {
+    began = _safe_int(pr.get("gcode_start_time"), 0) or 0  # by the clock, so with the pauses; not every model sends it
+    took = int(time.time()) - began if began > 0 and state in {"printing", "paused"} else None
+    telemetry = {
         "online": True,
         "state": state,
         "nozzle_temp": nozzle,
@@ -1901,11 +1907,11 @@ def bambu_parse_report(report: dict[str, Any]) -> dict[str, Any]:
         "filename": str(pr.get("subtask_name") or pr.get("gcode_file") or "")[:180],
         "layer": _safe_int(pr.get("layer_num")),
         "total_layers": _safe_int(pr.get("total_layer_num")),
-        "time_remaining_sec": int(rem_min * 60) if rem_min is not None and rem_min >= 0 else None,
         "ams_slots": ams_slots,
         "updated_at": int(time.time()),
         "error": "",
     }
+    return _add_progress(telemetry, raw_state, took if took is not None and 0 <= took < 30 * 86400 else None, rem_min * 60 if rem_min is not None else None)
 
 
 class _ImplicitFTPTLS(ftplib.FTP_TLS):
@@ -2066,6 +2072,7 @@ class _BambuSession:
         self._conn: _BambuMqtt | None = None
         self._state: dict[str, Any] = {}
         self._next_pushall = 0.0
+        self._cancelled = False
         self._forgotten = False
 
     def poll(self, timeout: float) -> dict[str, Any]:
@@ -2075,11 +2082,11 @@ class _BambuSession:
                 if self._conn is not None:
                     try:
                         self._read_news(time.monotonic() + timeout)
-                        return bambu_parse_report({"print": self._state})
+                        return bambu_parse_report({"print": self._state}, cancelled=self._cancelled)
                     except (OSError, ValueError):
                         self._disconnect()  # the printer was restarted, for example: try a new connection
                 self._connect(timeout)
-                return bambu_parse_report({"print": self._state})
+                return bambu_parse_report({"print": self._state}, cancelled=self._cancelled)
             except BaseException:
                 self._disconnect()
                 raise
@@ -2148,7 +2155,13 @@ class _BambuSession:
         except ValueError:
             return
         if isinstance(report, dict) and isinstance(report.get("print"), dict):
+            active = {"PREPARE", "SLICING", "RUNNING", "PAUSE"}
+            was_active = self._state.get("gcode_state") in active
             _merge_bambu_report(self._state, report["print"])
+            if not was_active and self._state.get("gcode_state") in active:
+                self._cancelled = False  # a new print
+            if _safe_int(report["print"].get("print_error")) == BAMBU_CANCELLED:
+                self._cancelled = True  # the error is soon cleared, but the state stays FAILED until the next print
 
 
 # ---------------------------------------------------------------------------
@@ -2381,6 +2394,38 @@ def ws_send_recv(
             pass
 
 
+# PrintInfo.Status: 0 to 10 are in the SDCP 3.0 document, the others are what the Centauri Carbon sends on top.
+_SDCP_PRINT_STATUS: dict[int, tuple[str, str]] = {
+    0: ("idle", "idle"),
+    1: ("homing", "printing"),
+    2: ("dropping", "printing"),
+    3: ("exposing", "printing"),
+    4: ("lifting", "printing"),
+    5: ("pausing", "paused"),
+    6: ("paused", "paused"),
+    7: ("stopping", "printing"),
+    8: ("stopped", "idle"),  # by a person
+    9: ("complete", "complete"),
+    10: ("file checking", "printing"),
+    11: ("printer checking", "printing"),
+    12: ("resuming", "printing"),
+    13: ("printing", "printing"),
+    14: ("error", "failed"),
+    15: ("leveling", "printing"),
+    16: ("preheating", "printing"),
+    17: ("resonance testing", "printing"),
+    18: ("print started", "printing"),
+    19: ("leveling completed", "printing"),
+    20: ("preheating completed", "printing"),
+    21: ("homing completed", "printing"),
+    22: ("resonance testing completed", "printing"),
+    23: ("feeding filament", "printing"),
+    24: ("unloading filament", "printing"),
+    25: ("filament unload abnormal", "paused"),
+    26: ("filament unload paused", "paused"),
+}
+
+
 def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
     """Parse an Elegoo SDCP v3 status response into normalized hub telemetry."""
     status = msg.get("Status") if isinstance(msg.get("Status"), dict) else {}
@@ -2396,17 +2441,9 @@ def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
     cur_code = cur_list[0] if isinstance(cur_list, list) and cur_list else _safe_int(cur_list, 0)
     p_status = _safe_int(pinfo.get("Status"), 0)
 
-    # SDCP v3 PrintInfo.Status: 13=printing, 6=paused, 9=complete, 0=idle; CurrentStatus: 1=printing
-    if p_status in {6, 5}:
-        state = "paused"
-    elif p_status in {13, 1, 2, 3, 4} or cur_code == 1:
-        state = "printing"
-    elif p_status == 9:
-        state = "complete"
-    elif p_status in {7, 8, 10}:
-        state = "failed"
-    else:
-        state = "idle"
+    word, state = _SDCP_PRINT_STATUS.get(p_status or 0, (str(p_status), "idle"))
+    if state == "idle" and cur_code == 1 and p_status != 8:
+        word, state = "printing", "printing"
 
     nozzle = _safe_float(status.get("TempOfNozzle"))
     nozzle_t = _safe_float(status.get("TempTargetNozzle"))
@@ -2421,9 +2458,11 @@ def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
 
     cur_ticks = _safe_float(pinfo.get("CurrentTicks"))
     tot_ticks = _safe_float(pinfo.get("TotalTicks"))
-    rem_sec = int(max(0.0, (tot_ticks - cur_ticks) / 1000.0)) if (cur_ticks is not None and tot_ticks is not None and tot_ticks >= cur_ticks) else None
+    ticks_per_sec = 1.0 if nozzle is not None else 1000.0  # filament printers count seconds, resin printers milliseconds
+    took = cur_ticks / ticks_per_sec if cur_ticks is not None else None
+    left = (tot_ticks - cur_ticks) / ticks_per_sec if cur_ticks is not None and tot_ticks and tot_ticks >= cur_ticks else None
 
-    return {
+    telemetry = {
         "online": True,
         "state": state,
         "nozzle_temp": nozzle,
@@ -2436,10 +2475,10 @@ def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
         "filename": str(pinfo.get("Filename") or "")[:180],
         "layer": cur_layer,
         "total_layers": tot_layer,
-        "time_remaining_sec": rem_sec,
         "updated_at": int(time.time()),
         "error": "",
     }
+    return _add_progress(telemetry, word, took, left)
 
 
 # ---------------------------------------------------------------------------
@@ -2471,7 +2510,9 @@ def flashforge_parse_status(text: str) -> tuple[str, str]:
     s = str(text or "")
     m_st = re.search(r"MachineStatus:\s*([A-Z0-9_]+)", s, flags=re.IGNORECASE)
     raw_st = m_st.group(1).upper() if m_st else "READY"
-    if "BUILDING" in raw_st or "PRINTING" in raw_st:
+    if "COMPLETED" in raw_st:  # BUILDING_COMPLETED: stays until someone confirms it on the printer
+        state = "complete"
+    elif "BUILDING" in raw_st or "PRINTING" in raw_st:
         state = "printing"
     elif "PAUSED" in raw_st:
         state = "paused"
@@ -2537,6 +2578,48 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         return default
 
 
+def _fraction(val: Any) -> float | None:
+    """A share between 0 and 1, not rounded."""
+    try:
+        f = float(val) if not isinstance(val, bool) else math.nan
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return min(1.0, max(0.0, f)) if math.isfinite(f) else None
+
+
+def _seconds_left(elapsed: float, done: float, estimate: float | None, done_is_time: bool) -> float | None:
+    """How long a print still takes. None if that would be a guess.
+
+    `done` is the finished share (0 to 1): of the time if `done_is_time`, else of the file's bytes, which small
+    details use up faster than long lines. At first the slicer's estimate counts more, later the printer's own pace.
+    """
+    own_pace = elapsed * (1.0 - done) / done if done >= 0.05 and elapsed >= 60 else None
+    if not estimate or estimate <= 0:
+        return own_pace
+    planned = estimate * (1.0 - done) if done_is_time else max(0.0, estimate - elapsed)
+    return planned if own_pace is None else (1.0 - done) * planned + done * own_pace
+
+
+def _add_progress(telemetry: dict[str, Any], raw_state: Any, elapsed: Any, remaining: Any) -> dict[str, Any]:
+    """Add the printer's own word for its state, and the seconds the print took and still takes."""
+    state = telemetry["state"]
+    took = _safe_int(elapsed)
+    left = _safe_int(remaining)
+    took = took if took is not None and took >= 0 else None
+    left = left if left is not None and left >= 0 else None
+    if state == "complete":
+        left = 0
+        telemetry["progress_pct"] = 100.0
+    elif state not in {"printing", "paused"}:
+        left = None
+    elif left is None and took is not None:
+        left = _safe_int(_seconds_left(took, (telemetry.get("progress_pct") or 0.0) / 100.0, None, False))
+    telemetry["raw_state"] = str(raw_state or "").strip().lower()[:40]
+    telemetry["elapsed_sec"] = telemetry["print_duration_sec"] = took
+    telemetry["remaining_sec"] = telemetry["time_remaining_sec"] = left
+    return telemetry
+
+
 def _printer_base_url(printer: dict[str, Any], default_port: int) -> str:
     explicit = str(printer.get("url") or "").strip().rstrip("/")
     if explicit:
@@ -2571,6 +2654,49 @@ def _printer_secrets(printer: dict[str, Any]) -> tuple[str, ...]:
     return tuple(out)
 
 
+class _KeptConnections:
+    """At most one open HTTP connection per printer, so that polls do not connect (and do TLS) anew each time.
+
+    A connection is taken out while it is used. It comes back only if no one asked to forget the printer meanwhile.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[str, tuple[tuple[Any, ...], http.client.HTTPConnection]] = {}
+        self._users: dict[str, object] = {}
+
+    def take(self, printer_id: str, target: tuple[Any, ...]) -> tuple[object, http.client.HTTPConnection | None]:
+        """A ticket for `give_back`, and the open connection to `target` if there is one."""
+        ticket = object()
+        with self._lock:
+            self._users[printer_id] = ticket
+            kept = self._idle.pop(printer_id, None)
+        if kept is None:
+            return ticket, None
+        if kept[0] == target:
+            return ticket, kept[1]
+        kept[1].close()  # the printer has another address now
+        return ticket, None
+
+    def give_back(self, printer_id: str, ticket: object, target: tuple[Any, ...], conn: http.client.HTTPConnection | None) -> None:
+        """`conn` is None if the connection cannot be used again."""
+        with self._lock:
+            wanted = self._users.get(printer_id) is ticket
+            if wanted:
+                del self._users[printer_id]
+                if conn is not None:
+                    self._idle[printer_id] = (target, conn)
+        if conn is not None and not wanted:
+            conn.close()
+
+    def forget(self, printer_id: str) -> None:
+        with self._lock:
+            self._users.pop(printer_id, None)
+            kept = self._idle.pop(printer_id, None)
+        if kept is not None:
+            kept[1].close()
+
+
 # ---------------------------------------------------------------------------
 # 8 Multi-Vendor Printer Drivers
 # ---------------------------------------------------------------------------
@@ -2585,6 +2711,7 @@ class BaseDriver:
 
     def forget(self, printer_id: str) -> None:
         """Drop what is kept for a printer that was removed or changed."""
+        self.hub._kept_connections.forget(printer_id)
 
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
@@ -2609,6 +2736,40 @@ class MoonrakerDriver(BaseDriver):
     name = "moonraker"
     default_port = 7125
 
+    def __init__(self, hub: PrintFarmHub) -> None:
+        super().__init__(hub)
+        # What the slicer wrote into the file that is printed: (file, ask again at, estimated seconds, first and last G-code byte)
+        self._files: dict[str, tuple[tuple[Any, ...], float, float | None, int, int]] = {}
+
+    def forget(self, printer_id: str) -> None:
+        super().forget(printer_id)
+        self._files.pop(printer_id, None)
+
+    def _file_details(self, printer: dict[str, Any], filename: str, size: int) -> tuple[float | None, int, int]:
+        """Asked once per print: Moonraker has read the file's comments already."""
+        pid = str(printer["id"])
+        base = _printer_base_url(printer, self.default_port)
+        key = (base, filename, size)
+        known = self._files.get(pid)
+        if known is None or known[0] != key or time.monotonic() >= known[1]:
+            ok, code, txt = self.hub._http_call(
+                f"{base}/server/files/metadata?filename={urllib.parse.quote(filename)}",
+                headers=self._headers(printer),
+                timeout=5.0,
+                keep=pid,
+            )
+            try:
+                parsed = json.loads(txt) if ok else {}
+            except ValueError:
+                parsed = {}
+            res = parsed.get("result") if isinstance(parsed, dict) else None
+            res = res if isinstance(res, dict) else {}
+            again = math.inf if res else time.monotonic() + 300.0  # Moonraker may still be reading a new file
+            known = (key, again, _safe_float(res.get("estimated_time")),
+                     _safe_int(res.get("gcode_start_byte"), 0) or 0, _safe_int(res.get("gcode_end_byte"), 0) or 0)
+            self._files[pid] = known
+        return known[2:]
+
     def _headers(self, printer: dict[str, Any], content_type: str = "") -> dict[str, str]:
         hdrs: dict[str, str] = {}
         if content_type:
@@ -2621,15 +2782,17 @@ class MoonrakerDriver(BaseDriver):
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
         query = (
-            "print_stats&heater_bed&extruder&extruder1&extruder2&extruder3"
-            "&heater_generic%20chamber&temperature_sensor%20chamber"
-            "&display_status&virtual_sdcard&webhooks"
+            "print_stats=state,filename,print_duration,filament_used,info&heater_bed=temperature,target"
+            "&extruder=temperature,target&extruder1=temperature,target&extruder2=temperature,target&extruder3=temperature,target"
+            "&heater_generic%20chamber=temperature,target&temperature_sensor%20chamber=temperature"
+            "&display_status=progress&virtual_sdcard=progress,file_position,file_size&webhooks=state"
         )
         ok, code, txt = self.hub._http_call(
             f"{base}/printer/objects/query?{query}",
             method="GET",
             headers=self._headers(printer),
             timeout=5.0,
+            keep=str(printer["id"]),
         )
         if not ok:
             raise OSError(f"Moonraker poll failed (HTTP {code}): {txt[:140]}")
@@ -2646,7 +2809,7 @@ class MoonrakerDriver(BaseDriver):
         toolheads: list[dict[str, Any]] = []
         for idx, ek in enumerate(("extruder", "extruder1", "extruder2", "extruder3")):
             ex = st.get(ek)
-            if isinstance(ex, dict) and ("temperature" in ex or "target" in ex):
+            if isinstance(ex, dict) and (ex.get("temperature") is not None or ex.get("target") is not None):
                 toolheads.append(
                     {
                         "id": f"T{idx}",
@@ -2663,25 +2826,32 @@ class MoonrakerDriver(BaseDriver):
         raw_state = str(ps.get("state") or "standby").strip().lower()
         wh_state = str(wh.get("state") or "ready").strip().lower()
         if wh_state in {"shutdown", "error"}:
-            state = "failed"
-        elif raw_state == "printing":
-            state = "printing"
-        elif raw_state == "paused":
-            state = "paused"
-        elif raw_state == "complete":
-            state = "complete"
-        elif raw_state == "error":
-            state = "failed"
+            state, raw_state = "failed", wh_state
         else:
-            state = "idle"
+            state = {"printing": "printing", "paused": "paused", "complete": "complete", "error": "failed"}.get(raw_state, "idle")
 
-        prog = _safe_float(ds.get("progress"))
-        if prog is None:
-            prog = _safe_float(vsd.get("progress"), 0.0)
-        progress_pct = round(min(100.0, max(0.0, (prog or 0.0) * 100.0)), 1)
+        # display_status holds the slicer's M73 progress, which is a share of the time, or else a copy of virtual_sdcard's
+        # share of the file's bytes.
+        filename = str(ps.get("filename") or "")
+        elapsed = _safe_float(ps.get("print_duration"), 0.0) or 0.0
+        shown = _fraction(ds.get("progress"))
+        done = _fraction(vsd.get("progress"))
+        done_is_time = shown is not None and shown != done
+        if shown is not None and done_is_time:
+            done = shown
+        left: float | None = None
+        if state in {"printing", "paused"} and filename:
+            estimate, first, last = self._file_details(printer, filename, _safe_int(vsd.get("file_size"), 0) or 0)
+            position = _safe_float(vsd.get("file_position"))
+            if not done_is_time and position is not None and last > first:
+                done = _fraction((position - first) / (last - first))  # without the pictures and settings around the G-code
+            left = _seconds_left(elapsed, done or 0.0, estimate, done_is_time)
+            if estimate and left is not None and not done_is_time and elapsed + left > 0:
+                done = elapsed / (elapsed + left)
+        progress_pct = round((done or 0.0) * 100.0, 1)
         info = ps.get("info") if isinstance(ps.get("info"), dict) else {}
 
-        return {
+        telemetry = {
             "online": True,
             "state": state,
             "nozzle_temp": primary["temp"],
@@ -2692,14 +2862,14 @@ class MoonrakerDriver(BaseDriver):
             "chamber_target": chamber_target,
             "toolheads": toolheads,
             "progress_pct": progress_pct,
-            "filename": str(ps.get("filename") or "")[:180],
+            "filename": filename[:180],
             "layer": _safe_int(info.get("current_layer")),
             "total_layers": _safe_int(info.get("total_layer")),
-            "print_duration_sec": _safe_int(ps.get("print_duration")),
             "filament_used_mm": _safe_float(ps.get("filament_used")),
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, raw_state, ps.get("print_duration"), left)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
@@ -2802,8 +2972,12 @@ class OctoPrintDriver(BaseDriver):
 
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
-        ok_p, code_p, txt_p = self.hub._http_call(f"{base}/api/printer", method="GET", headers=self._headers(printer), timeout=5.0)
-        ok_j, code_j, txt_j = self.hub._http_call(f"{base}/api/job", method="GET", headers=self._headers(printer), timeout=5.0)
+        ok_p, code_p, txt_p = self.hub._http_call(
+            f"{base}/api/printer", method="GET", headers=self._headers(printer), timeout=5.0, keep=str(printer["id"])
+        )
+        ok_j, code_j, txt_j = self.hub._http_call(
+            f"{base}/api/job", method="GET", headers=self._headers(printer), timeout=5.0, keep=str(printer["id"])
+        )
         if not ok_p and not ok_j:
             raise OSError(f"OctoPrint poll failed (HTTP {code_p}/{code_j})")
 
@@ -2826,18 +3000,23 @@ class OctoPrintDriver(BaseDriver):
         chamber = temps.get("chamber") if isinstance(temps.get("chamber"), dict) else {}
 
         raw_st = str((j_obj.get("state") or (p_obj.get("state") or {}).get("text") or "Operational")).strip().lower()
-        if "printing" in raw_st:
-            state = "printing"
+        prog = j_obj.get("progress") if isinstance(j_obj.get("progress"), dict) else {}
+        completion = _safe_float(prog.get("completion"), 0.0) or 0.0
+        if "error" in raw_st:
+            state = "failed"
+        elif "offline" in raw_st or "connecti" in raw_st or "detecting" in raw_st:  # OctoPrint runs, but has no printer
+            state = "offline"
         elif "paus" in raw_st:
             state = "paused"
-        elif "error" in raw_st or "offline" in raw_st:
-            state = "failed" if "error" in raw_st else "offline"
+        elif any(word in raw_st for word in ("printing", "starting", "resuming", "finishing", "cancelling")):
+            state = "printing"
+        elif completion >= 100.0:  # stays until the next file is chosen; a cancelled print has no completion at all
+            state = "complete"
         else:
             state = "idle"
 
-        prog = j_obj.get("progress") if isinstance(j_obj.get("progress"), dict) else {}
         jfile = (j_obj.get("job") or {}).get("file") if isinstance(j_obj.get("job"), dict) else {}
-        return {
+        telemetry = {
             "online": state != "offline",
             "state": state,
             "nozzle_temp": primary["temp"],
@@ -2846,13 +3025,12 @@ class OctoPrintDriver(BaseDriver):
             "bed_target": _safe_float(bed.get("target")),
             "chamber_temp": _safe_float(chamber.get("actual")),
             "toolheads": toolheads,
-            "progress_pct": _safe_float(prog.get("completion"), 0.0),
+            "progress_pct": completion,
             "filename": str((jfile or {}).get("name") or "")[:180],
-            "print_duration_sec": _safe_int(prog.get("printTime")),
-            "time_remaining_sec": _safe_int(prog.get("printTimeLeft")),
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, raw_st, prog.get("printTime"), prog.get("printTimeLeft"))
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
@@ -2968,6 +3146,14 @@ class PrusaLinkDriver(BaseDriver):
     name = "prusalink"
     default_port = 80
 
+    def __init__(self, hub: PrintFarmHub) -> None:
+        super().__init__(hub)
+        self._job_names: dict[str, tuple[tuple[Any, ...], str]] = {}  # the file name of each printer's current or last job
+
+    def forget(self, printer_id: str) -> None:
+        super().forget(printer_id)
+        self._job_names.pop(printer_id, None)
+
     def _headers(self, printer: dict[str, Any], extra: dict[str, str] | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {}
         key = str(printer.get("api_key") or "").strip()
@@ -3010,6 +3196,7 @@ class PrusaLinkDriver(BaseDriver):
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
         d_user, d_pass = self._digest_creds(printer)
+        pid = str(printer["id"])
         ok_s, code_s, txt_s = self.hub._http_call(
             f"{base}/api/v1/status",
             method="GET",
@@ -3017,6 +3204,7 @@ class PrusaLinkDriver(BaseDriver):
             timeout=5.0,
             digest_user=d_user,
             digest_pass=d_pass,
+            keep=pid,
         )
         if not ok_s:
             raise OSError(f"PrusaLink status failed (HTTP {code_s}): {txt_s[:140]}")
@@ -3024,32 +3212,48 @@ class PrusaLinkDriver(BaseDriver):
         pr = st_obj.get("printer") if isinstance(st_obj.get("printer"), dict) else {}
         job_inline = st_obj.get("job") if isinstance(st_obj.get("job"), dict) else {}
 
-        ok_j, _code_j, txt_j = self.hub._http_call(
-            f"{base}/api/v1/job",
-            method="GET",
-            headers=self._headers(printer),
-            timeout=5.0,
-            digest_user=d_user,
-            digest_pass=d_pass,
-        )
-        job_obj = json.loads(txt_j) if ok_j and txt_j.strip() else job_inline
-
         raw_st = str(pr.get("state") or "IDLE").strip().upper()
+        # BUSY with a job is a part of the print (heating, a filament change), without one it is a menu or a self-test.
+        has_job = bool(job_inline)
         st_map = {
             "PRINTING": "printing",
             "PAUSED": "paused",
             "FINISHED": "complete",
+            "STOPPED": "idle",
             "ERROR": "failed",
             "ATTENTION": "paused",
             "IDLE": "idle",
             "READY": "idle",
-            "BUSY": "printing",
+            "BUSY": "printing" if has_job else "idle",
         }
         state = st_map.get(raw_st, "idle")
-        jfile = job_obj.get("file") if isinstance(job_obj.get("file"), dict) else {}
+
+        # The status has the job's progress. Only its file name takes another request: one per job.
+        job_obj = job_inline
+        job_key = (base, _safe_int(job_inline.get("id")))
+        last_key, filename = self._job_names.get(pid, (None, ""))
+        if (has_job and (job_key[1] is None or job_key != last_key)) or (not has_job and state in {"printing", "paused"}):
+            ok_j, _code_j, txt_j = self.hub._http_call(
+                f"{base}/api/v1/job",
+                method="GET",
+                headers=self._headers(printer),
+                timeout=5.0,
+                digest_user=d_user,
+                digest_pass=d_pass,
+                keep=pid,
+            )
+            filename = ""
+            job_now = json.loads(txt_j) if ok_j and txt_j.strip() else {}
+            if isinstance(job_now, dict) and job_now:
+                job_obj = {**job_inline, **job_now}
+                jfile = job_obj.get("file") if isinstance(job_obj.get("file"), dict) else {}
+                filename = str(jfile.get("display_name") or jfile.get("name") or "")[:180]
+                self._job_names[pid] = ((base, _safe_int(job_obj.get("id"))), filename)
+        elif not has_job and state not in {"complete", "idle"}:
+            filename = ""
         nozzle = _safe_float(pr.get("temp_nozzle"))
         nozzle_t = _safe_float(pr.get("target_nozzle"))
-        return {
+        telemetry = {
             "online": True,
             "state": state,
             "nozzle_temp": nozzle,
@@ -3059,13 +3263,12 @@ class PrusaLinkDriver(BaseDriver):
             "chamber_temp": _safe_float(pr.get("temp_chamber")),
             "toolheads": [{"id": "T0", "temp": nozzle, "target": nozzle_t}] if nozzle is not None else [],
             "progress_pct": _safe_float(job_obj.get("progress"), 0.0),
-            "filename": str(jfile.get("display_name") or jfile.get("name") or "")[:180],
-            "print_duration_sec": _safe_int(job_obj.get("time_printing")),
-            "time_remaining_sec": _safe_int(job_obj.get("time_remaining")),
+            "filename": filename,
             "job_id": _safe_int(job_obj.get("id")),
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, raw_st, job_obj.get("time_printing"), job_obj.get("time_remaining"))
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
@@ -3168,6 +3371,7 @@ class BambuLanDriver(BaseDriver):
         self._sessions_lock = threading.Lock()
 
     def forget(self, printer_id: str) -> None:
+        super().forget(printer_id)
         with self._sessions_lock:
             session = self._sessions.pop(printer_id, None)
         if session is not None:
@@ -3420,12 +3624,12 @@ class SnapmakerV1Driver(BaseDriver):
         base = _printer_base_url(printer, self.default_port)
         tok = self._token(printer)
         q = f"?token={urllib.parse.quote(tok)}" if tok else ""
-        ok, code, txt = self.hub._http_call(f"{base}/api/v1/status{q}", method="GET", timeout=5.0)
+        ok, code, txt = self.hub._http_call(f"{base}/api/v1/status{q}", method="GET", timeout=5.0, keep=str(printer["id"]))
         if not ok:
             raise OSError(f"Snapmaker v1 status failed (HTTP {code}): {txt[:140]}")
         obj = json.loads(txt) if txt.strip() else {}
         raw_st = str(obj.get("status") or "IDLE").strip().upper()
-        st_map = {"RUNNING": "printing", "PAUSED": "paused", "IDLE": "idle", "STOPPED": "idle"}
+        st_map = {"RUNNING": "printing", "PAUSED": "paused", "PAUSING": "paused", "STOPPING": "printing", "IDLE": "idle", "STOPPED": "idle"}
         nozzle = _safe_float(obj.get("nozzleTemperature"))
         nozzle_t = _safe_float(obj.get("nozzleTargetTemperature"))
         toolheads: list[dict[str, Any]] = []
@@ -3440,9 +3644,9 @@ class SnapmakerV1Driver(BaseDriver):
                 }
             )
         prog = _safe_float(obj.get("progress"), 0.0) or 0.0
-        if prog <= 1.0 and raw_st in {"RUNNING", "PAUSED"}:
+        if prog <= 1.0:
             prog = round(prog * 100.0, 1)
-        return {
+        telemetry = {
             "online": True,
             "state": st_map.get(raw_st, "idle"),
             "nozzle_temp": nozzle,
@@ -3453,11 +3657,10 @@ class SnapmakerV1Driver(BaseDriver):
             "toolheads": toolheads,
             "progress_pct": round(min(100.0, max(0.0, prog)), 1),
             "filename": str(obj.get("fileName") or "")[:180],
-            "print_duration_sec": _safe_int(obj.get("elapsedTime")),
-            "time_remaining_sec": _safe_int(obj.get("remainingTime")),
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, raw_st, obj.get("elapsedTime"), obj.get("remainingTime"))
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
@@ -3543,7 +3746,9 @@ class FlashForgeDriver(BaseDriver):
         temps = flashforge_parse_temps(combined_temps)
         prog = flashforge_parse_progress(combined_prog)
         state, fname = flashforge_parse_status(combined_stat)
-        return {
+        word = re.search(r"MachineStatus:\s*([A-Z0-9_]+)", str(combined_stat or ""), flags=re.IGNORECASE)
+        layers = re.search(r"Layer:\s*(\d+)\s*/\s*(\d+)", str(combined_prog or ""), flags=re.IGNORECASE)
+        telemetry = {
             "online": True,
             "state": state,
             "nozzle_temp": temps["nozzle_temp"],
@@ -3556,9 +3761,12 @@ class FlashForgeDriver(BaseDriver):
             else [],
             "progress_pct": prog,
             "filename": fname,
+            "layer": int(layers.group(1)) if layers else None,
+            "total_layers": int(layers.group(2)) if layers else None,
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, word.group(1) if word else "", None, None)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         act = str(action or "").strip().lower()
@@ -3659,7 +3867,13 @@ class DuetRrfDriver(BaseDriver):
     def __init__(self, hub: PrintFarmHub) -> None:
         super().__init__(hub)
         self._sess_lock = threading.Lock()
-        self._sessions: dict[tuple[str, str], str] = {}
+        # (address, password hash) -> session key, seconds it lasts unused, last use
+        self._sessions: dict[tuple[str, str], tuple[str, float, float]] = {}
+        self._files: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}  # the file each printer prints
+
+    def forget(self, printer_id: str) -> None:
+        super().forget(printer_id)
+        self._files.pop(printer_id, None)
 
     def _ensure_session(self, printer: dict[str, Any], *, force_refresh: bool = False) -> dict[str, str]:
         pwd = str(printer.get("api_key") or printer.get("access_code") or "").strip()
@@ -3670,8 +3884,10 @@ class DuetRrfDriver(BaseDriver):
         if not force_refresh:
             with self._sess_lock:
                 cached = self._sessions.get(cache_key)
-                if cached:
-                    return {"X-Session-Key": cached}
+                # A session ends when it was not used for some seconds, 8 by default: as long as the time between two polls.
+                if cached and time.monotonic() - cached[2] < cached[1]:
+                    self._sessions[cache_key] = (cached[0], cached[1], time.monotonic())
+                    return {"X-Session-Key": cached[0]}
         q_pwd = urllib.parse.quote(pwd, safe="")
         ok, code, txt = self.hub._http_call(
             f"{base}/rr_connect?password={q_pwd}&sessionKey=yes",
@@ -3681,6 +3897,7 @@ class DuetRrfDriver(BaseDriver):
         if not ok:
             raise OSError(f"Duet RRF session auth failed (HTTP {code}): {scrub_text(txt, _printer_secrets(printer))[:120]}")
         sess_key = ""
+        lasts = 8.0
         if txt.strip():
             try:
                 robj = json.loads(txt)
@@ -3690,11 +3907,14 @@ class DuetRrfDriver(BaseDriver):
                         raise OSError(f"Duet RRF login rejected (err={err_code})")
                     if robj.get("sessionKey") is not None:
                         sess_key = str(robj["sessionKey"]).strip()
+                    lasts = (_safe_float(robj.get("sessionTimeout")) or 8000.0) / 1000.0
             except ValueError:
                 pass
         if sess_key:
             with self._sess_lock:
-                self._sessions[cache_key] = sess_key
+                if len(self._sessions) >= MAX_PRINTERS:
+                    self._sessions.clear()
+                self._sessions[cache_key] = (sess_key, max(1.0, lasts - 0.5), time.monotonic())
             return {"X-Session-Key": sess_key}
         return {}
 
@@ -3705,21 +3925,45 @@ class DuetRrfDriver(BaseDriver):
         *,
         method: str = "GET",
         headers: dict[str, str] | None = None,
-        body: bytes = b"",
+        body: Any = b"",
         timeout: float = 6.0,
+        keep: str = "",
     ) -> tuple[bool, int, str]:
         sess_hdrs = self._ensure_session(printer)
         req_hdrs = {**(headers or {}), **sess_hdrs}
-        ok, code, txt = self.hub._http_call(url, method=method, headers=req_hdrs, body=body, timeout=timeout)
+        ok, code, txt = self.hub._http_call(url, method=method, headers=req_hdrs, body=body, timeout=timeout, keep=keep)
         if code in (401, 403) and (printer.get("api_key") or printer.get("access_code")):
             sess_hdrs = self._ensure_session(printer, force_refresh=True)
             req_hdrs = {**(headers or {}), **sess_hdrs}
-            ok, code, txt = self.hub._http_call(url, method=method, headers=req_hdrs, body=body, timeout=timeout)
+            ok, code, txt = self.hub._http_call(url, method=method, headers=req_hdrs, body=body, timeout=timeout, keep=keep)
         return ok, code, txt
+
+    def _file_details(self, printer: dict[str, Any], job: dict[str, Any], seqs: Any) -> dict[str, Any]:
+        """Name and size of the file being printed. The answer to a poll has only what changes all the time, and a
+        number ("seqs") that is another one when the rest of the job has changed."""
+        if isinstance(job.get("file"), dict) and job["file"].get("fileName"):
+            return dict(job["file"])
+        pid = str(printer["id"])
+        base = _printer_base_url(printer, self.default_port)
+        key = (base, seqs.get("job") if isinstance(seqs, dict) else None)
+        known = self._files.get(pid)
+        if known is None or known[0] != key:
+            ok, _code, txt = self._rrf_http(printer, f"{base}/rr_model?key=job&flags=d5vn", timeout=5.0, keep=pid)
+            try:
+                parsed = json.loads(txt) if ok else {}
+            except ValueError:
+                parsed = {}
+            result = parsed.get("result") if isinstance(parsed, dict) else None
+            details = result.get("file") if isinstance(result, dict) else None
+            if not isinstance(details, dict):
+                return {}
+            known = (key, details)
+            self._files[pid] = known
+        return known[1]
 
     def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
-        ok, code, txt = self._rrf_http(printer, f"{base}/rr_model?flags=d99fn", method="GET", timeout=5.0)
+        ok, code, txt = self._rrf_http(printer, f"{base}/rr_model?flags=d99fn", method="GET", timeout=5.0, keep=str(printer["id"]))
         if not ok:
             raise OSError(f"Duet RRF poll failed (HTTP {code}): {txt[:140]}")
         obj = json.loads(txt) if txt.strip() else {}
@@ -3735,16 +3979,32 @@ class DuetRrfDriver(BaseDriver):
 
         st_obj = res.get("state") if isinstance(res.get("state"), dict) else {}
         raw_st = str(st_obj.get("status") or "idle").strip().lower()
-        st_map = {"processing": "printing", "paused": "paused", "pausing": "paused", "idle": "idle", "halted": "failed"}
         job = res.get("job") if isinstance(res.get("job"), dict) else {}
-        jfile = job.get("file") if isinstance(job.get("file"), dict) else {}
+        st_map = {
+            "processing": "printing",
+            "resuming": "printing",
+            "cancelling": "printing",
+            "pausing": "paused",
+            "paused": "paused",
+            "held": "paused",
+            "halted": "failed",
+        }
+        if job.get("duration") is not None:  # also said outside of a print: a tool change, a macro, a move by hand
+            st_map.update(changingtool="printing", busy="printing")
+        state = st_map.get(raw_st, "idle")
+        if state in {"printing", "paused"}:
+            jfile = self._file_details(printer, job, res.get("seqs"))
+        else:
+            jfile = {}
+            self._files.pop(str(printer["id"]), None)
         fsize = _safe_float(jfile.get("size"), 0.0) or 0.0
         fpos = _safe_float(job.get("filePosition"), 0.0) or 0.0
         prog = round(min(100.0, (fpos / fsize) * 100.0), 1) if fsize > 0 else 0.0
         tleft = job.get("timesLeft") if isinstance(job.get("timesLeft"), dict) else {}
-        return {
+        left = next((tleft[k] for k in ("slicer", "file", "filament") if tleft.get(k) is not None), None)
+        telemetry = {
             "online": True,
-            "state": st_map.get(raw_st, "idle"),
+            "state": state,
             "nozzle_temp": primary["temp"],
             "nozzle_target": primary["target"],
             "bed_temp": _safe_float(bed_h.get("current")),
@@ -3754,11 +4014,10 @@ class DuetRrfDriver(BaseDriver):
             "progress_pct": prog,
             "filename": str(jfile.get("fileName") or "")[:180],
             "layer": _safe_int(job.get("layer")),
-            "print_duration_sec": _safe_int(job.get("duration")),
-            "time_remaining_sec": _safe_int(tleft.get("file") or tleft.get("filament")),
             "updated_at": int(time.time()),
             "error": "",
         }
+        return _add_progress(telemetry, raw_st, job.get("duration"), left)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         base = _printer_base_url(printer, self.default_port)
@@ -3817,6 +4076,12 @@ class DuetRrfDriver(BaseDriver):
             body=data,
             timeout=30.0,
         )
+        try:
+            answer = json.loads(txt) if ok else None
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict) and answer.get("err") not in (None, 0):  # no card or no room: said with HTTP 200
+            ok = False
         started = False
         if ok and start_print:
             cmd = urllib.parse.quote(f'M32 "0:/gcodes/{safe_fn}"')
@@ -3993,6 +4258,9 @@ class PrintFarmHub:
         self._sdcp_ws_override = sdcp_ws_fn
         self._tcp_line_override = tcp_line_fn
 
+        self._kept_connections = _KeptConnections()
+        self._digest_lock = threading.Lock()
+        self._digest_logins: collections.OrderedDict[tuple[str, ...], list[Any]] = collections.OrderedDict()
         self.drivers: dict[str, BaseDriver] = {name: cls(self) for name, cls in DRIVER_CLASSES.items()}
 
         self._lock = threading.RLock()
@@ -4114,20 +4382,29 @@ class PrintFarmHub:
         *,
         method: str = "GET",
         headers: dict[str, str] | None = None,
-        body: bytes = b"",
+        body: Any = b"",
         timeout: float = 6.0,
         max_bytes: int = MAX_RESP_BYTES,
         digest_user: str = "",
         digest_pass: str = "",
+        keep: str = "",
     ) -> tuple[bool, int, str]:
-        ok_u, err_u = is_url_safe(
-            url,
-            allow_public=self.allow_public_urls,
-            allow_loopback=self.allow_loopback_urls,
-        )
-        if not ok_u:
-            return False, 0, f"SSRF blocked: {err_u}"
-        clean_url, basic_hdr = split_basic_auth(url)
+        """One request. `keep` is the printer whose connection stays open for its next poll: only for a GET that changes
+        nothing on the printer, because it is sent a second time when the kept connection turns out to be closed."""
+        if method != "GET" or self._http_client_override is not None:
+            keep = ""
+        if not keep:  # else checked for each new connection
+            ok_u, err_u = is_url_safe(
+                url,
+                allow_public=self.allow_public_urls,
+                allow_loopback=self.allow_loopback_urls,
+            )
+            if not ok_u:
+                return False, 0, f"SSRF blocked: {err_u}"
+        try:
+            clean_url, basic_hdr = split_basic_auth(url)
+        except ValueError:
+            return False, 0, "SSRF blocked: invalid URL syntax"
         hdrs = dict(headers or {})
         if basic_hdr and "Authorization" not in hdrs:
             hdrs["Authorization"] = basic_hdr
@@ -4139,59 +4416,112 @@ class PrintFarmHub:
             except Exception as exc:
                 return False, 0, scrub_text(str(exc), extra_sec)[:200]
 
-        def _do_open(req_hdrs: dict[str, str]) -> tuple[bool, int, str]:
+        def _do_open(req_hdrs: dict[str, str]) -> tuple[int, list[str], bytes]:
+            if keep:
+                return self._kept_get(keep, clean_url, req_hdrs, timeout, max_bytes)
             req = urllib.request.Request(
                 clean_url,
                 data=body if method not in {"GET", "HEAD"} else None,
                 headers=req_hdrs,
                 method=method,
             )
-            with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
-                raw = resp.read(max_bytes)
-                return (200 <= int(resp.status) < 300), int(resp.status), raw.decode("utf-8", errors="replace")
+            try:
+                with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
+                    return int(resp.status), [], resp.read(max_bytes)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    try:
+                        err_body = exc.read(2048)
+                    except (http.client.HTTPException, OSError, ValueError):
+                        err_body = str(exc).encode("utf-8")
+                    return int(exc.code), (exc.headers.get_all("WWW-Authenticate") if exc.headers else None) or [], err_body
 
         try:
-            return _do_open(hdrs)
-        except urllib.error.HTTPError as exc:
-            www_auths = exc.headers.get_all("WWW-Authenticate") if exc.headers else []
-            digest_chal = next((h for h in (www_auths or []) if "digest " in h.lower()), "")
-            if int(exc.code) == 401 and digest_chal and digest_user and digest_pass:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-                try:
-                    parsed = urllib.parse.urlsplit(clean_url)
-                    uri = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-                    auth_hdr = build_digest_auth_header(method, uri, digest_user, digest_pass, digest_chal, nc=1)
-                    hdrs2 = dict(hdrs)
-                    hdrs2["Authorization"] = auth_hdr
-                    return _do_open(hdrs2)
-                except urllib.error.HTTPError as exc2:
-                    try:
-                        err_body2 = exc2.read(2048).decode("utf-8", errors="replace")
-                    except Exception:
-                        err_body2 = str(exc2)
-                    finally:
-                        try:
-                            exc2.close()
-                        except Exception:
-                            pass
-                    return False, int(exc2.code), scrub_text(err_body2, extra_sec)[:200]
-                except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc2:
-                    return False, 0, scrub_text(str(exc2), extra_sec)[:200]
-            try:
-                err_body = exc.read(2048).decode("utf-8", errors="replace")
-            except Exception:
-                err_body = str(exc)
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            return False, int(exc.code), scrub_text(err_body, extra_sec)[:200]
+            may_login = bool(digest_user and digest_pass and "Authorization" not in hdrs)
+            login = self._digest_header(method, clean_url, digest_user, digest_pass) if may_login else ""
+            code, www_auths, raw = _do_open({**hdrs, "Authorization": login} if login else hdrs)
+            challenge = next((h for h in www_auths if "digest " in h.lower()), "")
+            if code == 401 and challenge and digest_user and digest_pass:  # refused, so nothing was done yet
+                login = self._digest_header(method, clean_url, digest_user, digest_pass, challenge)
+                code, www_auths, raw = _do_open({**hdrs, "Authorization": login})
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             return False, 0, scrub_text(str(exc), extra_sec)[:200]
+        txt = raw.decode("utf-8", errors="replace")
+        if 200 <= code < 300:
+            return True, code, txt
+        return False, code, scrub_text(txt[:2048], extra_sec)[:200]
+
+    def _digest_header(self, method: str, url: str, user: str, password: str, challenge: str = "") -> str:
+        """The digest login for a request. Without a new `challenge` the server's last one is used again, counted up;
+        "" if there is none yet."""
+        parsed = urllib.parse.urlsplit(url)
+        who = (parsed.scheme, parsed.netloc, user, hashlib.sha256(password.encode("utf-8")).hexdigest())
+        with self._digest_lock:
+            if challenge:
+                self._digest_logins[who] = [challenge, 0]
+                while len(self._digest_logins) > MAX_PRINTERS:
+                    self._digest_logins.popitem(last=False)
+            known = self._digest_logins.get(who)
+            if known is None:
+                return ""
+            known[1] += 1
+            last_challenge, count = known
+        uri = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        return build_digest_auth_header(method, uri, user, password, last_challenge, nc=count)
+
+    def _kept_get(self, printer_id: str, url: str, headers: dict[str, str], timeout: float, max_bytes: int) -> tuple[int, list[str], bytes]:
+        """GET over the printer's open connection, or over a new one that stays open if the printer allows it."""
+        parts = urllib.parse.urlsplit(url)
+        target = (parts.scheme.lower(), parts.netloc, self.allow_public_urls, self.allow_loopback_urls)
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        ticket, conn = self._kept_connections.take(printer_id, target)
+        reused = conn is not None
+        usable = False
+        try:
+            while True:
+                try:
+                    if conn is None:
+                        conn = self._open_checked(url, timeout)
+                    conn.sock.settimeout(timeout)
+                    conn.request("GET", path, headers={"User-Agent": "PhoneCluster-PrintFarmHub/1.0", "Connection": "keep-alive", **headers})
+                    resp = conn.getresponse()
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        raise OSError(f"HTTP redirect blocked by SSRF guard ({resp.status})")
+                    raw = resp.read(max_bytes)
+                    usable = resp.isclosed() and not resp.will_close  # isclosed: the whole answer was read
+                    return int(resp.status), resp.headers.get_all("WWW-Authenticate") or [], raw
+                except (http.client.HTTPException, OSError):
+                    if not reused:
+                        raise
+                    # Printers close a connection that was idle for too long, or were restarted: once more on a new one.
+                    reused = False
+                    if conn is not None:
+                        conn.close()
+                    conn = None
+        finally:
+            if conn is not None and not usable:
+                conn.close()
+            self._kept_connections.give_back(printer_id, ticket, target, conn if usable else None)
+
+    def _open_checked(self, url: str, timeout: float) -> http.client.HTTPConnection:
+        ok_u, err_u = is_url_safe(url, allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)
+        if not ok_u:
+            raise ValueError(f"SSRF blocked: {err_u}")
+        parts = urllib.parse.urlsplit(url)
+        kind = http.client.HTTPSConnection if parts.scheme.lower() == "https" else http.client.HTTPConnection
+        conn = kind(str(parts.hostname), parts.port or kind.default_port, timeout=timeout)
+        conn.auto_open = 0  # it must never connect by itself, without these checks
+        try:
+            conn.connect()
+            # The name may have led elsewhere by now: this is the address that everything on this connection goes to.
+            peer = conn.sock.getpeername()
+            ok_h, err_h = is_host_safe(peer[0], peer[1], allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)
+            if not ok_h:
+                raise ValueError(f"SSRF blocked: {err_h}")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def _http_fetch_bytes(
         self,
