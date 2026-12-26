@@ -51,6 +51,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -848,11 +849,11 @@ def _parse_duration_to_seconds(text: str) -> int | None:
     s = str(text or "").strip()
     if not s:
         return None
-    if s.isdigit():
-        return int(s)
+    if re.fullmatch(r"[0-9]{1,12}(\.[0-9]*)?", s):
+        return int(float(s))
     total = 0
     matched = False
-    for num, unit in re.findall(r"(\d+)\s*([dhms])", s.lower()):
+    for num, unit in re.findall(r"([0-9]{1,9})\s*([dhms])", s.lower()):
         matched = True
         n = int(num)
         if unit == "d":
@@ -887,169 +888,283 @@ def _parse_first_float(raw: str) -> float | None:
     return v if math.isfinite(v) else None
 
 
-def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
-    """Extract slicer metadata from `.gcode`, `.gco`, `.bgcode`, or `.3mf`/`.gcode.3mf` archives."""
-    meta: dict[str, Any] = {
-        "slicer": "",
-        "filament_type": "",
-        "filament_grams": None,
-        "estimated_time_sec": None,
-        "nozzle_temp": None,
-        "bed_temp": None,
-        "layer_height": None,
-        "printer_model": "",
-    }
-    if not raw_bytes:
-        return meta
+# What the slicers write, best source first. All keys in lower case.
+_TIME_KEYS = ("estimated printing time", "estimated_printing_time", "total estimated time", "print_time", "time", "print.time")
+_GRAMS_KEYS = ("total filament used [g]", "total filament weight [g]", "filament used [g]")
+_NOZZLE_TEMP_KEYS = ("nozzle_temperature", "temperature", "nozzle_temperature_initial_layer", "first_layer_temperature")
+_BED_TEMP_KEYS = ("bed_temperature", "first_layer_bed_temperature", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp")
+_BED_TYPE_KEYS = {  # OrcaSlicer and Bambu Studio list a temperature for each plate, and which plate is used
+    "cool plate": "cool_plate_temp",
+    "engineering plate": "eng_plate_temp",
+    "high temp plate": "hot_plate_temp",
+    "textured pei plate": "textured_plate_temp",
+    "textured cool plate": "textured_cool_plate_temp",
+    "supertack plate": "supertack_plate_temp",
+}
+_MODEL_KEYS = ("printer_model", "target_machine.name", "printer_settings_id")
+_META_KEYS = frozenset(
+    {"filament_type", "filament type", "layer_height", "layer height", "nozzle_diameter", "curr_bed_type", "producer"}
+    | {*_TIME_KEYS, *_GRAMS_KEYS, *_NOZZLE_TEMP_KEYS, *_BED_TEMP_KEYS, *_BED_TYPE_KEYS.values(), *_MODEL_KEYS}
+)
+_BAMBU_MODEL_IDS = {
+    "BL-P001": "Bambu Lab X1 Carbon",
+    "BL-P002": "Bambu Lab X1",
+    "C13": "Bambu Lab X1E",
+    "C11": "Bambu Lab P1P",
+    "C12": "Bambu Lab P1S",
+    "N1": "Bambu Lab A1 mini",
+    "N2S": "Bambu Lab A1",
+    "O1D": "Bambu Lab H2D",
+}
+_GCODE_EDGE_BYTES = 256 * 1024  # the slicers' notes are at the start and the end of a file
+_MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_THUMBNAIL_BYTES = 512 * 1024
+_THUMBNAIL_RE = re.compile(rb"; ?thumbnail(?:_(?:PNG|JPG))? begin (\d{1,5})[x ](\d{1,5}) \d{1,8}[^\n]{0,20}\n")
 
-    text_chunks: list[str] = []
-    low_name = str(filename or "").lower()
 
-    if low_name.endswith(".3mf") or raw_bytes[:4] == b"PK\x03\x04":
-        try:
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                names = zf.namelist()
-                # Inspect slice_info.config (OrcaSlicer / Bambu Studio)
-                for cfg_name in ("Metadata/slice_info.config", "Metadata/project_settings.config"):
-                    if cfg_name in names:
-                        info = zf.getinfo(cfg_name)
-                        if info.file_size <= 2 * 1024 * 1024:
-                            cfg_txt = zf.read(cfg_name).decode("utf-8", errors="ignore")
-                            text_chunks.append(cfg_txt)
-                            # XML attributes in slice_info.config
-                            m_w = re.search(r'key="weight"\s+value="([^"]+)"', cfg_txt)
-                            if m_w and meta["filament_grams"] is None:
-                                meta["filament_grams"] = _parse_float_sum(m_w.group(1))
-                            m_p = re.search(r'key="prediction"\s+value="([^"]+)"', cfg_txt)
-                            if m_p and meta["estimated_time_sec"] is None:
-                                meta["estimated_time_sec"] = _parse_duration_to_seconds(m_p.group(1))
-                            m_pm = re.search(r'key="printer_model_id"\s+value="([^"]+)"', cfg_txt)
-                            if m_pm and not meta["printer_model"]:
-                                meta["printer_model"] = m_pm.group(1).strip()[:80]
-                            m_ft = re.search(r'<filament\b[^>]*\btype="([^"]+)"', cfg_txt)
-                            if m_ft and not meta["filament_type"]:
-                                meta["filament_type"] = m_ft.group(1).strip().upper()[:32]
-                            m_fg = re.search(r'<filament\b[^>]*\bused_g="([^"]+)"', cfg_txt)
-                            if m_fg and meta["filament_grams"] is None:
-                                meta["filament_grams"] = _parse_float_sum(m_fg.group(1))
-                # Inspect embedded plate gcode head & tail (ZIP-bomb safe)
-                gcode_members = [n for n in names if n.lower().endswith(".gcode")]
-                gcode_members.sort()
-                if gcode_members:
-                    info = zf.getinfo(gcode_members[0])
-                    if info.file_size <= 128 * 1024 * 1024:
-                        with zf.open(gcode_members[0], "r") as fh:
-                            head = fh.read(65536)
-                            text_chunks.append(head.decode("utf-8", errors="ignore"))
-                            # Read tail safely by streaming in bounded buffer
-                            tail_buf = bytearray()
-                            read_total = len(head)
-                            while read_total < 16 * 1024 * 1024:
-                                block = fh.read(65536)
-                                if not block:
-                                    break
-                                read_total += len(block)
-                                tail_buf.extend(block)
-                                if len(tail_buf) > 131072:
-                                    del tail_buf[:-65536]
-                            if tail_buf:
-                                text_chunks.append(bytes(tail_buf[-65536:]).decode("utf-8", errors="ignore"))
-        except Exception:  # damaged, encrypted or an unknown compression: the details are optional, the answer is not
-            pass
-
-    if not text_chunks:
-        head = raw_bytes[:65536].decode("utf-8", errors="ignore")
-        tail = raw_bytes[-65536:].decode("utf-8", errors="ignore") if len(raw_bytes) > 65536 else ""
-        text_chunks.append(head)
-        if tail:
-            text_chunks.append(tail)
-
-    combined = "\n".join(text_chunks)
-    for raw_line in combined.splitlines():
+def _read_notes(text: str, notes: dict[str, str], *, ini: bool = False) -> None:
+    """Collect the known "; key = value" comments of G-code, or the "key=value" lines of a .bgcode block. The first one counts."""
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        low = line.lower()
+        if line[0] != ";" and not ini:
+            if line[0] == "M" and line[:5] in {"M104 ", "M109 ", "M140 ", "M190 "}:
+                m_t = re.search(r"\bS(\d{1,4}(?:\.\d{1,4})?)", line)
+                if m_t:
+                    nozzle = line[:5] in {"M104 ", "M109 "}
+                    if (50.0 if nozzle else 25.0) <= float(m_t.group(1)):
+                        notes.setdefault("live nozzle" if nozzle else "live bed", m_t.group(1))
+            continue
+        line = line.lstrip("; ")
+        if "slicer" not in notes:
+            m_s = re.match(r"generated (?:by|with)\s+(.+)", line, flags=re.IGNORECASE) or re.match(r"(BambuStudio\b.*|OrcaSlicer\b.*)", line)
+            if m_s:
+                notes["slicer"] = m_s.group(1)
+                continue
+        m_bambu = re.search(r"total estimated time:\s*([^;]+)", line) if "total estimated time" in line else None
+        if m_bambu:  # "model printing time: 22m 17s; total estimated time: 28m 55s"
+            notes.setdefault("total estimated time", m_bambu.group(1))
+            continue
+        for sep in "=:":
+            key, found, value = line.partition(sep)
+            key = key.strip().lower()
+            if key.startswith("estimated printing time"):  # "(normal mode)", which is written before "(silent mode)"
+                key = "estimated printing time"
+            value = value.strip()[:2000]
+            if found and value and key in _META_KEYS:
+                notes.setdefault(key, value)
+                break
 
-        if not meta["slicer"] and ("generated by" in low or "bambustudio" in low or "orcaslicer" in low or "prusaslicer" in low):
-            m_gen = re.search(r"generated by\s+(.+)", line, flags=re.IGNORECASE)
-            if m_gen:
-                meta["slicer"] = m_gen.group(1).strip()[:80]
-            elif "orcaslicer" in low:
-                meta["slicer"] = "OrcaSlicer"
-            elif "bambustudio" in low:
-                meta["slicer"] = "BambuStudio"
-            elif "prusaslicer" in low:
-                meta["slicer"] = "PrusaSlicer"
 
-        # Key=Value comments (OrcaSlicer / PrusaSlicer / Bambu Studio / Snapmaker Orca / bgcode headers)
-        clean_line = line.lstrip(";").strip()
-        if "=" in clean_line:
-            k_raw, v_raw = clean_line.split("=", 1)
-            k = k_raw.strip().lower()
-            v = v_raw.strip().strip('"')
-            if k in {"filament_type", "filament type"} and not meta["filament_type"] and v:
-                meta["filament_type"] = v.split(";")[0].split(",")[0].strip().upper()[:32]
-            elif k in {
-                "total filament used [g]",
-                "filament used [g]",
-                "total filament weight [g]",
-            } and meta["filament_grams"] is None:
-                meta["filament_grams"] = _parse_float_sum(v)
-            elif (
-                "estimated printing time" in k
-                or k in {"estimated_printing_time", "total estimated time", "print_time"}
-            ) and meta["estimated_time_sec"] is None:
-                meta["estimated_time_sec"] = _parse_duration_to_seconds(v)
-            elif k in {
-                "nozzle_temperature",
-                "first_layer_temperature",
-                "temperature",
-                "nozzle_temperature_initial_layer",
-            } and meta["nozzle_temp"] is None:
-                fv = _parse_first_float(v)
-                if fv is not None and 20.0 <= fv <= 400.0:
-                    meta["nozzle_temp"] = round(fv, 1)
-            elif k in {
-                "bed_temperature",
-                "first_layer_bed_temperature",
-                "hot_plate_temp",
-                "textured_plate_temp",
-                "cool_plate_temp",
-            } and meta["bed_temp"] is None:
-                fv = _parse_first_float(v)
-                if fv is not None and 0.0 <= fv <= 160.0:
-                    meta["bed_temp"] = round(fv, 1)
-            elif k in {"layer_height", "layer height"} and meta["layer_height"] is None:
-                fv = _parse_first_float(v)
-                if fv is not None and 0.01 <= fv <= 2.0:
-                    meta["layer_height"] = round(fv, 3)
-            elif k in {"printer_model", "printer_settings_id"} and not meta["printer_model"] and v:
-                meta["printer_model"] = v[:80]
-        elif ":" in clean_line:
-            k_raw, v_raw = clean_line.split(":", 1)
-            k = k_raw.strip().lower()
-            v = v_raw.strip()
-            if k in {"time", "total estimated time"} and meta["estimated_time_sec"] is None:
-                meta["estimated_time_sec"] = _parse_duration_to_seconds(v)
-            elif k in {"filament used [g]", "total filament weight [g]"} and meta["filament_grams"] is None:
-                meta["filament_grams"] = _parse_float_sum(v)
+def _open_3mf(data: bytes) -> zipfile.ZipFile | None:
+    """The archive, unless its list of files alone would fill the memory: a project has some dozens."""
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if end < 0 or len(data) < end + 22 or struct.unpack_from("<I", data, end + 12)[0] > 1024 * 1024:
+        return None
+    return zipfile.ZipFile(io.BytesIO(data), "r")
 
-        # Fallback to live G-code temperature commands if comment metadata was absent
-        if meta["nozzle_temp"] is None and (line.startswith("M104 ") or line.startswith("M109 ")):
-            m_t = re.search(r"\bS(\d+(?:\.\d+)?)", line)
-            if m_t:
-                fv = float(m_t.group(1))
-                if 50.0 <= fv <= 400.0:
-                    meta["nozzle_temp"] = round(fv, 1)
-        if meta["bed_temp"] is None and (line.startswith("M140 ") or line.startswith("M190 ")):
-            m_b = re.search(r"\bS(\d+(?:\.\d+)?)", line)
-            if m_b:
-                fv = float(m_b.group(1))
-                if 25.0 <= fv <= 160.0:
-                    meta["bed_temp"] = round(fv, 1)
 
-    return meta
+def _bgcode_blocks(data: bytes) -> Iterator[tuple[int, int, bytes, memoryview]]:
+    """(type, compression, parameters, content) of the blocks before the G-code of a binary .bgcode file."""
+    if len(data) < 10 or data[:4] != b"GCDE":
+        return
+    checksum = 4 if struct.unpack_from("<H", data, 8)[0] == 1 else 0
+    view = memoryview(data)
+    pos = 10
+    for _ in range(64):
+        if pos + 12 > len(data):
+            return
+        kind, compression, size = struct.unpack_from("<HHI", data, pos)
+        pos += 8
+        if kind == 1 or kind > 5:
+            return
+        if compression:
+            size = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+        params = 6 if kind == 5 else 2
+        start = pos + params
+        if start + size > len(data):
+            return
+        yield kind, compression, bytes(view[pos:start]), view[start : start + size]
+        pos = start + size + checksum
+
+
+def _main_filament(notes: dict[str, str]) -> int:
+    """Which of several filaments the print needs most of, counted from 0. The slicers list the unused ones with 0 g."""
+    grams = [float(x) for x in re.findall(r"\d{1,9}(?:\.\d{1,9})?", notes.get("filament used [g]", ""))]
+    return grams.index(max(grams)) if grams else 0
+
+
+def _one_of(raw: str, index: int) -> str:
+    """The value for one filament out of "215,240" or "PLA;PETG"; a single value counts for all."""
+    values = [v.strip().strip('"') for v in re.split(r"[;,]", raw)]
+    return values[index] if index < len(values) else values[0]
+
+
+def _read_3mf_notes(data: bytes, notes: dict[str, str]) -> int | None:
+    """Collect what a sliced .3mf says about its first plate. Returns the number of the filament used most, if it is said."""
+    main: int | None = None
+    archive = _open_3mf(data)
+    if archive is None:
+        return None
+    with archive as zf:
+        names = set(zf.namelist())
+
+        def config(name: str) -> str:
+            if name not in names or zf.getinfo(name).file_size > _MAX_CONFIG_BYTES:
+                return ""
+            return zf.read(name).decode("utf-8", errors="ignore")
+
+        plate = config("Metadata/slice_info.config").split("</plate>", 1)[0]
+        for key, name in (("prediction", "estimated printing time"), ("weight", "total filament used [g]"), ("printer_model_id", "model id")):
+            m_v = re.search(rf'key="{key}"\s+value="([^"]+)"', plate)
+            if m_v:
+                notes.setdefault(name, m_v.group(1)[:200])
+        used: list[tuple[float, int, str]] = []
+        for tag in re.findall(r"<filament\b[^>]{0,2000}>", plate)[:64]:
+            attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+            used.append((_parse_first_float(attrs.get("used_g", "")) or 0.0, len(used), attrs.get("type", "")))
+            if attrs.get("id", "").isdecimal():
+                used[-1] = (used[-1][0], int(attrs["id"][:4]) - 1, used[-1][2])
+        if used:
+            grams, main, kind = max(used, key=lambda item: item[0])
+            if kind:
+                notes.setdefault("main filament", kind[:200])
+            if grams > 0:
+                notes.setdefault("filament used [g]", ", ".join(f"{item[0]:.2f}" for item in used))
+        try:
+            settings = json.loads(config("Metadata/project_settings.config") or "{}")
+        except (ValueError, RecursionError):
+            settings = {}
+        if isinstance(settings, dict):
+            for key in _META_KEYS.intersection(settings):
+                value = settings[key]
+                text = ";".join(str(v) for v in value[:64]) if isinstance(value, list) else str(value)
+                if text:
+                    notes.setdefault(key, text[:2000])
+
+        plates = sorted(n for n in names if n.lower().endswith(".gcode"))
+        if plates and zf.getinfo(plates[0]).file_size <= 128 * 1024 * 1024:
+            with zf.open(plates[0], "r") as fh:
+                _read_notes(fh.read(_GCODE_EDGE_BYTES).decode("utf-8", errors="ignore"), notes)
+                known = [any(k in notes for k in keys) for keys in (_TIME_KEYS, _GRAMS_KEYS, ("filament_type", "main filament"))]
+                if not all(known):  # else not worth unpacking all of it
+                    before = last = b""
+                    while True:
+                        block = fh.read(_GCODE_EDGE_BYTES)
+                        if not block:
+                            break
+                        before, last = last, block
+                    _read_notes((before + last)[-_GCODE_EDGE_BYTES:].decode("utf-8", errors="ignore"), notes)
+    return main
+
+
+def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
+    """Extract slicer metadata from `.gcode`, `.gco`, `.bgcode`, or `.3mf`/`.gcode.3mf` archives."""
+    notes: dict[str, str] = {}
+    main: int | None = None
+    if str(filename or "").lower().endswith(".3mf") or raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            main = _read_3mf_notes(raw_bytes, notes)
+        except Exception:  # damaged, encrypted or an unknown compression: the details are optional, the answer is not
+            pass
+    elif raw_bytes[:4] == b"GCDE":
+        for kind, compression, _params, content in _bgcode_blocks(raw_bytes):
+            if kind == 5 or compression > 1:
+                continue
+            try:
+                raw = zlib.decompressobj().decompress(content, _MAX_CONFIG_BYTES) if compression else bytes(content[:_MAX_CONFIG_BYTES])
+            except zlib.error:
+                continue
+            _read_notes(raw.decode("utf-8", errors="ignore"), notes, ini=True)
+    elif len(raw_bytes) <= 2 * _GCODE_EDGE_BYTES:
+        _read_notes(raw_bytes.decode("utf-8", errors="ignore"), notes)
+    else:
+        _read_notes(raw_bytes[:_GCODE_EDGE_BYTES].decode("utf-8", errors="ignore"), notes)
+        _read_notes(raw_bytes[-_GCODE_EDGE_BYTES:].decode("utf-8", errors="ignore"), notes)
+
+    if main is None:
+        main = _main_filament(notes)
+
+    def first(keys: tuple[str, ...]) -> str:
+        return next((notes[k] for k in keys if k in notes), "")
+
+    def number(keys: tuple[str, ...], low: float, high: float, digits: int) -> float | None:
+        for key in keys:
+            value = _parse_first_float(_one_of(notes[key], main or 0)) if key in notes else None
+            if value is not None and low <= value <= high:
+                return round(value, digits)
+        return None
+
+    slicer = first(("slicer", "producer"))
+    plate_key = _BED_TYPE_KEYS.get(notes.get("curr_bed_type", "").strip('"').lower())
+    model = first(_MODEL_KEYS).strip('"') or _BAMBU_MODEL_IDS.get(notes.get("model id", ""), notes.get("model id", ""))
+    seconds = _parse_duration_to_seconds(first(_TIME_KEYS))
+    return {
+        "slicer": slicer.strip()[:80],
+        "filament_type": (notes.get("main filament") or _one_of(first(("filament_type", "filament type")), main)).strip().upper()[:32],
+        "filament_grams": _parse_float_sum(first(_GRAMS_KEYS)),
+        "estimated_time_sec": seconds if seconds is not None and seconds < 366 * 86400 else None,
+        "nozzle_temp": number((*_NOZZLE_TEMP_KEYS, "live nozzle"), 20.0, 400.0, 1),
+        "bed_temp": number(((plate_key,) if plate_key else ()) + (*_BED_TEMP_KEYS, "live bed"), 0.0, 160.0, 1),
+        "layer_height": number(("layer_height", "layer height"), 0.01, 2.0, 3),
+        "nozzle_diameter": number(("nozzle_diameter",), 0.05, 5.0, 2),
+        "printer_model": model[:80],
+    }
+
+
+def _picture(data: bytes) -> tuple[bytes, str] | None:
+    """The picture with its type, if it is a PNG or JPEG of a sensible size. Looks at its first bytes only."""
+    if not 32 <= len(data) <= MAX_THUMBNAIL_BYTES:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        width, height = struct.unpack_from(">II", data, 16)
+        return (data, "image/png") if 0 < width <= 4096 and 0 < height <= 4096 else None
+    return (data, "image/jpeg") if data[:3] == b"\xff\xd8\xff" else None
+
+
+def extract_thumbnail(filename: str, data: bytes) -> tuple[bytes, str] | None:
+    """The slicer's preview picture out of a sliced file, and its type: PNG or JPEG of at most 512 KB."""
+    found: list[tuple[int, Callable[[], bytes]]] = []  # size in pixels, and how to get it
+    if str(filename or "").lower().endswith(".3mf") or data[:4] == b"PK\x03\x04":
+        try:
+            archive = _open_3mf(data)
+            if archive is None:
+                return None
+            with archive as zf:
+                names = set(zf.namelist())
+                plates = sorted(n[: -len(".gcode")] for n in names if n.startswith("Metadata/") and n.endswith(".gcode"))
+                for stem in [*plates[:1], "Metadata/plate_1"]:
+                    for name in (f"{stem}.png", f"{stem}_small.png"):
+                        if name in names and zf.getinfo(name).file_size <= MAX_THUMBNAIL_BYTES:
+                            picture = _picture(zf.read(name))
+                            if picture is not None:
+                                return picture
+        except Exception:  # damaged, encrypted or an unknown compression
+            pass
+        return None
+    if data[:4] == b"GCDE":
+        for kind, compression, params, content in _bgcode_blocks(data):
+            if kind == 5 and not compression and len(content) <= MAX_THUMBNAIL_BYTES:
+                style, width, height = struct.unpack("<HHH", params)
+                if style in {0, 1}:
+                    found.append((width * height, lambda content=content: bytes(content)))
+    else:
+        limit = min(len(data), 4 * 1024 * 1024)
+        for match in _THUMBNAIL_RE.finditer(data, 0, limit):
+            end = data.find(b"thumbnail", match.end(), min(limit, match.end() + 2 * MAX_THUMBNAIL_BYTES))
+            if end > 0 and len(found) < 16:
+                size = int(match.group(1)) * int(match.group(2))
+                found.append((size, lambda a=match.end(), b=end: base64.b64decode(data[a:b].translate(None, b"; \r\n"), validate=True)))
+    for _size, read in sorted(found, key=lambda item: -item[0]):
+        try:
+            picture = _picture(read())
+        except ValueError:
+            continue
+        if picture is not None:
+            return picture
+    return None
 
 
 # ---------------------------------------------------------------------------
