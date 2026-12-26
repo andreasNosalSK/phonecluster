@@ -15866,7 +15866,8 @@ function renderAppVolumes(data) {
       tdSize.appendChild(_usbhEl('div', 'mono', _opsFmtMb(v.mb ?? ((Number(v.bytes) || 0) / (1024 * 1024)))));
       const fc = Number(v.file_count);
       if (Number.isFinite(fc)) {
-        tdSize.appendChild(_usbhEl('div', 'ops-vol-sub', String(fc) + (fc === 1 ? ' file' : ' files')));
+        tdSize.appendChild(_usbhEl('div', 'ops-vol-sub', String(fc) + (fc === 1 ? ' file' : ' files')
+          + (Number(v.age_sec) >= 60 ? ', counted ' + _fmtAge(Number(v.age_sec)) : '')));
       }
       tr.appendChild(tdSize);
 
@@ -17305,6 +17306,12 @@ class _RequestReader(io.RawIOBase):
         return self._connection.recv_into(buffer)
 
 
+_POLLED_PATHS = frozenset({
+    "/api/live", "/api/attention", "/api/power", "/api/apps/deployed", "/api/apps/upgrades", "/api/storage/volumes",
+    "/api/selftest", "/api/bench", "/api/reliability",
+})
+
+
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
     timeout = 15.0
@@ -17330,8 +17337,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         LOG.info("dashboard %s - %s", self.address_string(), msg)
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
-        # Every open dashboard asks for this every few seconds. Written to the journal, that wears out an SD card.
-        polled = code in (HTTPStatus.OK, HTTPStatus.NOT_MODIFIED) and self.path.split("?", 1)[0] == "/api/live"
+        # Every open dashboard and companion app asks for these every few seconds. Written to the journal, that wears
+        # out an SD card. Anything but a plain answer to a GET is still logged.
+        polled = (code in (HTTPStatus.OK, HTTPStatus.NOT_MODIFIED) and self.command == "GET"
+                  and self.path.split("?", 1)[0] in _POLLED_PATHS)
         if polled and not LOG.isEnabledFor(logging.DEBUG):
             return
         super().log_request(code, size)

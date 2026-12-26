@@ -22,7 +22,7 @@ It uses only AndroidX, Jetpack Compose, Kotlin Coroutines, `java.net.HttpURLConn
   - **Backups & Failover**: backup schedules, archive counts, verification state, and recent failover events (`/api/reliability`).
   - **Recent Logs**: merged cluster log stream viewer (`/api/logs/recent`) with `All` / `WARN` / `ERROR` filters.
   - Gracefully handles HTTP `404` on optional newer endpoints so the app works across both older and newer PhoneCluster Masters.
-- **Settings Tab**: Night (dark slate + Ember `#E85D3F`), Daylight, and High-Contrast themes; auto-refresh interval (`3s`, `10s`, or `Manual`); and **Lock & Disconnect**.
+- **Settings Tab**: Night (dark slate + Ember `#E85D3F`), Daylight, and High-Contrast themes; auto-refresh interval (`3s`, `10s`, or `Manual`; it pauses while the app is not on the screen); and **Lock & Disconnect**.
 
 ---
 
