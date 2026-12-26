@@ -235,11 +235,15 @@ class LiveBroker:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with conn, conn.makefile("rb") as stream:
-                try:
-                    self._client(conn, stream)
-                except (OSError, IndexError):
-                    pass
+            threading.Thread(target=self._serve_one, args=(conn,), daemon=True).start()
+
+    def _serve_one(self, conn: Any) -> None:
+        with conn, conn.makefile("rb") as stream:
+            try:
+                self._client(conn, stream)
+            except (OSError, IndexError):
+                pass
+            if self.conn is conn:
                 self.conn = None
 
     def _client(self, conn: Any, stream: Any) -> None:
@@ -286,6 +290,8 @@ class LiveBroker:
             self.sock.shutdown(socket.SHUT_RDWR)
             self.sock.close()
             self.thread.join(5)
+        if self.conn is not None:
+            self.hang_up()
 
 
 class TestMqtt(_HubCase):
@@ -332,6 +338,23 @@ class TestMqtt(_HubCase):
         self.assertEqual(json.loads(self.broker.got("printfarm/fan/cmd")[0])["fan_duty_pct"], 40)
         self.assertEqual(said.call_count, 1)
         self.assertEqual(len(self.broker.logins), 2)
+
+    def test_a_sanitizer_command_counts_only_when_the_broker_answers_now(self) -> None:
+        hub = self._hub(mqtt_publish_fn=None, mqtt_port=self.broker.port, http_dispatch_fn=lambda *_a: (200, ""))
+        hub.start_mqtt_listener()
+        self.assertTrue(_wait_for(lambda: self.broker.conn))
+        hub.register_device({"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "mqtt", "topic": "lab/ozone"})
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        self.assertTrue(_wait_for(lambda: self.broker.got("lab/ozone")))
+        self.broker.sock.shutdown(socket.SHUT_RDWR)  # it takes no new connection; the lasting one looks alive
+        self.broker.sock.close()
+        snap = hub.set_occupancy("occupied")
+        self.assertIsNotNone(self.broker.conn)
+        self.assertTrue(snap["sanitizers"]["ozone"]["off_failed"])
+        snap = self._later(hub, 40 * MINUTE)
+        self.assertEqual((snap["safe_to_enter"], snap["entry"]["answer"], snap["target_pct"]), (False, "no", 100))
 
     def test_home_assistant_learns_that_the_hub_is_gone(self) -> None:
         hub = self._live()

@@ -489,6 +489,25 @@ def _mqtt_packet(kind: int, body: bytes) -> bytes:
             return bytes(head) + body
 
 
+def mqtt_publish_direct(host: str, port: int, username: str, password: str, topic: str, payload: bytes) -> None:
+    """One message over a connection of its own, which fails when the broker does not answer now."""
+    hello = _mqtt_text("MQTT") + bytes([4, 0xC2 if username and password else 0x02]) + (30).to_bytes(2, "big")
+    hello += _mqtt_text(f"pc-{os.getpid()}-{time.time_ns() % 10**9}")
+    if username and password:
+        hello += _mqtt_text(username) + _mqtt_text(password)
+    with socket.create_connection((host, port), timeout=4.0) as sock:
+        sock.sendall(_mqtt_packet(0x10, hello))
+        reply = b""
+        while len(reply) < 4:
+            chunk = sock.recv(4 - len(reply))
+            if not chunk:
+                raise OSError("the MQTT broker closed the connection")
+            reply += chunk
+        if reply[0] != 0x20 or reply[3] != 0:
+            raise OSError(f"the MQTT broker refused the login (code {reply[3]})")
+        sock.sendall(_mqtt_packet(0x30, _mqtt_text(topic) + payload) + b"\xe0\x00")
+
+
 class MqttLink:
     """One lasting MQTT 3.1.1 connection at QoS 0, for sending and receiving, without `mosquitto_sub`.
 
@@ -2005,7 +2024,15 @@ class AirQualityHub:
                     msg = _safe_render_template(tmpl, cmd_payload)
                 else:
                     msg = json.dumps(cmd_payload)
-                ok = self._mqtt_publish(topic, msg)
+                if dev.get("type") == "air_sanitizer" and self._mqtt_publish_override is None and self.mqtt_host:
+                    # The lasting connection notices a dead broker only after a while. An OFF must not count as sent until then.
+                    try:
+                        mqtt_publish_direct(self.mqtt_host, self.mqtt_port, self.mqtt_username, self.mqtt_password, topic, msg.encode("utf-8"))
+                        ok = True
+                    except (OSError, ValueError):
+                        ok = False
+                else:
+                    ok = self._mqtt_publish(topic, msg)
                 detail = f"mqtt:{topic}"
 
         elif transport == "http_rest":
