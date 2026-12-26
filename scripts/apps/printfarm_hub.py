@@ -5295,8 +5295,9 @@ class PrintFarmHub:
         job["remaining"] = _first_num(telem, "remaining_sec", "time_remaining_sec")
         job["seen_at"] = now
         live["seen_at"] = mono
-        if save or int(progress // 10) != live.get("step", 0):  # about ten writes for a whole print
-            live["step"] = int(progress // 10)
+        step, saved = int(progress // 10), live.get("step", 0)
+        if save or step > saved or step < saved - 3:  # about ten writes for a whole print, also if the progress jitters
+            live["step"] = step
             self._save_tracking_locked(queue=save and bool(job["job_id"]))
         return events
 

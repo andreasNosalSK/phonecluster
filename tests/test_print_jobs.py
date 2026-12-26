@@ -231,7 +231,8 @@ class TestLifeOfAPrint(HubCase):
 
         with mock.patch.object(hub_mod, "_atomic_write_json", count):
             for step in range(1000):
-                self.says("printing", step / 10)
+                # Klipper reports now the progress of the slicer, now that of the file: they differ.
+                self.says("printing", max(0.0, step / 10 - 4 * (step % 2)))
         self.assertLessEqual(len(writes), 10, writes)
 
     def test_a_late_answer_does_not_bring_an_ended_print_back(self) -> None:
