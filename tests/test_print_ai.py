@@ -345,5 +345,297 @@ class TestPictureWatch(unittest.TestCase):
         self.assertLess(sum(len(v) * v.itemsize for v in watch._seen["p9"].values() if hasattr(v, "itemsize")), 16_000)
 
 
+def _printing(hub: Any, name: str = "a", print_id: str = "print-1") -> None:
+    hub.printers[name]["telemetry"]["state"] = "printing"
+    hub.prints[name] = {"id": print_id}
+
+
+def _verdict(**fields: Any) -> dict[str, Any]:
+    return {
+        "score": 0.0, "is_failure": False, "label": "ok", "reason": "", "confidence": 0.9,
+        "worker_url": "http://ai", "backend": "vlm-ollama", "latency_ms": 5.0, **fields,
+    }
+
+
+class TestWhenToLook(unittest.TestCase):
+    def setUp(self) -> None:
+        self.pictures = 0
+        self.answer: Any = None
+        self.verdict = _verdict()
+        self.hub = _hub(http_bytes_fn=self._camera)
+        self.hub._infer_with_distributed_workers = lambda *_args: dict(self.verdict)
+        _printing(self.hub)
+
+    def _camera(self, *_args: Any) -> tuple[int, bytes, str]:
+        self.pictures += 1
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return 200, self.answer or b"\xff\xd8%d" % self.pictures, "image/jpeg"
+
+    def _look(self) -> float:
+        """One scheduled check; returns the seconds until the next one."""
+        self.hub._snapshot_cache.clear()
+        self.hub._scheduled_ai_check("a")
+        return round(self.hub._ai_checks["a"].due - time.monotonic())
+
+    def _told(self) -> list[str]:
+        return [a["kind"] for a in reversed(self.hub.alerts)]
+
+    def test_less_often_while_all_is_calm_and_at_once_after_a_suspicion(self) -> None:
+        waits = [self._look() for _ in range(40)]
+        self.assertEqual((waits[0], waits[15], max(waits), waits[-1]), (15, 30, 60, 60))
+        self.verdict = _verdict(score=0.4)
+        self.assertEqual(self._look(), 15)
+        self.hub.ai_check_interval_sec = 300.0  # chosen by the user: never more often, never much less often
+        self.verdict = _verdict()
+        self.assertEqual({self._look() for _ in range(30)}, {300})
+
+    def test_only_printing_printers_with_a_camera_are_looked_at(self) -> None:
+        self.assertEqual(self.hub._ai_checks_due(), ["a"])
+        self._look()
+        self.assertEqual(self.hub._ai_checks_due(), [])
+        self.hub._ai_checks.clear()
+        self.hub.printers["a"]["camera_url"] = ""
+        self.assertEqual(self.hub._ai_checks_due(), [])
+        self.hub.printers["a"]["camera_url"] = "http://127.0.0.1:9/a"
+        for state in ("idle", "paused", "complete", "offline"):
+            self.hub.printers["a"]["telemetry"]["state"] = state
+            self.assertEqual(self.hub._ai_checks_due(), [])
+
+    def test_the_picture_on_the_page_is_not_fetched_again(self) -> None:
+        self.hub.fetch_printer_snapshot("a")
+        self.hub._scheduled_ai_check("a")
+        self.assertEqual(self.pictures, 1)
+
+    def test_the_same_picture_is_judged_once_and_a_frozen_camera_told_once(self) -> None:
+        self.answer = b"\xff\xd8same"
+        self.verdict = _verdict(score=0.9, is_failure=True, label="spaghetti")
+        with mock.patch.object(self.hub, "_infer_with_distributed_workers", return_value=self.verdict) as judge:
+            for _ in range(6):
+                self._look()
+            self.assertEqual(judge.call_count, 1)
+        self.assertEqual(self.hub.printers["a"]["ai"]["failure_streak"], 1, "one picture is one detection")
+        self.assertEqual(self._told(), [], "not yet: some cameras are just slow")
+        self.hub._ai_checks["a"].same_since -= hub_mod.FROZEN_AFTER_SEC
+        self.assertEqual((self._look(), self._look()), (60, 60))
+        self.assertEqual((self._told(), self.hub.printers["a"]["ai"]["camera"]), (["camera_problem"], "frozen"))
+        self.answer = None
+        self._look()
+        self.assertEqual(self.hub.printers["a"]["ai"]["camera"], "ok")
+
+    def test_a_dark_camera_is_told_once_for_each_print(self) -> None:
+        self.verdict = _verdict(label="dark", reason="the camera picture is dark or shows nothing")
+        self._look(), self._look()
+        self.assertEqual(self._told(), [])
+        for _ in range(5):
+            self._look()
+        self.assertEqual(self._told(), ["camera_problem"])
+        self.assertIn("dark", self.hub.alerts[0]["message"])
+        _printing(self.hub, print_id="print-2")
+        for _ in range(5):
+            self._look()
+        self.assertEqual(self._told(), ["camera_problem"] * 2)
+
+    def test_a_camera_that_is_gone_is_asked_less_often(self) -> None:
+        self._look()
+        self.answer = OSError("timed out")
+        self.assertEqual([self._look() for _ in range(7)], [30, 60, 120, 240, 300, 300, 300])
+        self.assertEqual(self._told(), ["camera_problem"])
+        self.answer = None
+        self.assertEqual(self._look(), 15)
+
+    def test_a_printer_that_never_had_a_picture_gives_no_messages(self) -> None:
+        self.answer = OSError("refused")  # many presets only guess the address of a camera
+        for _ in range(6):
+            self._look()
+        self.assertEqual(self._told(), [])
+
+    def test_a_new_print_does_not_inherit_the_detections_of_the_last_one(self) -> None:
+        self.verdict = _verdict(score=0.9, is_failure=True, label="spaghetti")
+        self._look(), self._look()
+        _printing(self.hub, print_id="print-2")
+        self._look()
+        self.assertEqual((self.hub.printers["a"]["ai"]["failure_streak"], self._told()), (1, []))
+
+    def test_one_message_for_a_failure_that_comes_and_goes(self) -> None:
+        for _ in range(4):
+            self.verdict = _verdict(score=0.9, is_failure=True, label="spaghetti")
+            self._look(), self._look(), self._look()
+            self.verdict = _verdict()
+            self._look()
+        self.assertEqual(self._told(), ["print_failure_alert"])
+        self.hub._ai_checks["a"].alerted_at -= hub_mod.ALERT_AGAIN_SEC
+        self.verdict = _verdict(score=0.9, is_failure=True, label="spaghetti")
+        self._look(), self._look(), self._look()
+        self.assertEqual(self._told(), ["print_failure_alert"] * 2)
+
+    def test_pausing_needs_both_switches_and_the_message_says_what_was_seen(self) -> None:
+        for everywhere, here, paused in ((False, False, 0), (True, False, 0), (False, True, 0), (True, True, 1)):
+            with self.subTest(everywhere=everywhere, here=here):
+                self.setUp()
+                self.hub.auto_pause, self.hub.printers["a"]["auto_pause"] = everywhere, here
+                self.verdict = _verdict(
+                    score=0.9, is_failure=True, label="looks_different", reason="9% of the picture changed", backend="stdlib-picture-watch"
+                )
+                with mock.patch.object(self.hub, "command_printer", return_value={"ok": True}) as command:
+                    for _ in range(5):
+                        self._look()
+                self.assertEqual(command.call_count, paused)
+                self.assertEqual(self._told(), ["print_failure_pause" if paused else "print_failure_alert"])
+                message = self.hub.alerts[0]["message"]
+                self.assertIn("9% of the picture changed", message)
+                self.assertIn("cannot tell whether the print failed", message)
+
+    def test_no_hub_lock_is_held_while_a_picture_is_judged(self) -> None:
+        free: list[bool] = []
+
+        def judge(*_args: Any) -> dict[str, Any]:
+            def try_it() -> None:
+                free.append(self.hub._lock.acquire(timeout=5))
+                self.hub._lock.release()
+
+            other = threading.Thread(target=try_it)
+            other.start()
+            other.join(10)
+            return dict(self.verdict)
+
+        self.hub._infer_with_distributed_workers = judge
+        self._look()
+        self.assertEqual(free, [True])
+
+
+class TestAiPhones(unittest.TestCase):
+    PICTURE = Scene().picture()
+
+    def _farm(self, answer: Callable[..., Any], *phones: str, printers: str = "ab", kind: str = "printfarm-ai-node") -> Any:
+        hub = _hub(*printers, http_client_fn=answer)
+        for name in phones:
+            hub.register_ai_worker({"id": name, "url": f"http://127.0.0.1:9/{name}", "kind": kind})
+        return hub
+
+    def _judge(self, hub: Any, printer: str = "a") -> dict[str, Any]:
+        return hub.run_ai_check(printer, image_bytes=self.PICTURE)
+
+    def test_the_picture_is_sent_as_it_is(self) -> None:
+        asked: list[Any] = []
+        hub = self._farm(lambda *args: (asked.append(args), (200, '{"score": 0.1}'))[1], "one")
+        hub.printers["a"]["model"] = "Mk\u010d\r\nX-Evil: 1"
+        hub.prints["a"] = {"id": "print-7"}
+        self._judge(hub)
+        _method, url, headers, body, timeout = asked[0]
+        self.assertEqual((url, body), ("http://127.0.0.1:9/one/api/infer", self.PICTURE))
+        self.assertEqual((headers["X-Printer-Id"], headers["X-Print-Id"]), ("a", "print-7"))
+        self.assertEqual(headers["X-Printer-Model"], "Mk X-Evil: 1")
+        self.assertGreater(timeout, 60, "a vision model may take as long as the AI phone allows it")
+
+    def test_a_phone_that_fails_rests_longer_each_time(self) -> None:
+        calls: list[int] = []
+        hub = self._farm(lambda *_args: (calls.append(1), (500, "broken"))[1], "one")
+        rests = []
+        for _ in range(8):
+            self.assertEqual(self._judge(hub)["worker_url"], "local")
+            self._judge(hub)  # while it rests nobody asks it
+            link = hub._ai_links["one"]
+            rests.append(round(link.rest_until - time.monotonic()))
+            link.rest_until = 0.0
+        self.assertEqual((rests, len(calls)), ([30, 60, 120, 240, 480, 600, 600, 600], 8))
+        self.assertFalse(hub.list_ai_workers()[0]["healthy"])
+        hub.register_ai_worker({"id": "one", "url": "http://127.0.0.1:9/one"})
+        hub._http_client_override = lambda *_args: (200, '{"score": 0.1}')
+        self.assertEqual(self._judge(hub)["backend"], "remote-ai-node", "saved again: tried at once")
+
+    def test_a_phone_that_is_off_costs_no_long_wait(self) -> None:
+        hub = self._farm(None, "one")  # real connections: nothing listens there
+        with mock.patch.object(hub, "_http_call", side_effect=AssertionError("must not be asked")):
+            self.assertEqual(self._judge(hub)["worker_url"], "local")
+        self.assertIn("does not answer", hub.list_ai_workers()[0]["last_error"])
+
+    def test_each_printer_keeps_its_phone_and_the_other_one_steps_in(self) -> None:
+        broken: set[str] = set()
+
+        def answer(_method: str, url: str, *_args: Any) -> tuple[int, str]:
+            name = url.split("/")[3]
+            return (500, "") if name in broken else (200, json.dumps({"score": 0.1, "backend": name}))
+
+        hub = self._farm(answer, "one", "two")
+        self.assertEqual([self._judge(hub, p)["backend"] for p in "abab"], ["one", "two", "one", "two"])
+        broken.add("one")
+        self.assertEqual([self._judge(hub, p)["backend"] for p in "abab"], ["two"] * 4)
+        broken.clear()
+        hub._ai_links["one"].rest_until = 0.0
+        self.assertEqual(self._judge(hub, "a")["backend"], "one", "a phone that works again gets its printer back")
+
+    def test_a_slow_phone_holds_up_no_other_and_gets_one_picture_at_a_time(self) -> None:
+        release = threading.Event()
+        lock = threading.Lock()
+        now: dict[str, int] = {"one": 0, "two": 0}
+        most = dict(now)
+
+        def answer(_method: str, url: str, *_args: Any) -> tuple[int, str]:
+            name = url.split("/")[3]
+            with lock:
+                now[name] += 1
+                most[name] = max(most[name], now[name])
+            if name == "one" and slow.is_set():
+                release.wait(20)
+            with lock:
+                now[name] -= 1
+            return 200, json.dumps({"score": 0.1, "backend": name})
+
+        slow = threading.Event()
+        hub = self._farm(answer, "one", "two", printers="abcd")
+        self._judge(hub, "a"), self._judge(hub, "b")
+        slow.set()
+        waiting = threading.Thread(target=self._judge, args=(hub, "a"), daemon=True)
+        waiting.start()
+        self.assertTrue(_wait_for(lambda: now["one"] == 1))
+        self.assertEqual([self._judge(hub, p)["backend"] for p in "bcd"], ["two"] * 3)  # c would belong to the slow one
+        release.set()
+        waiting.join(10)
+        self.assertEqual(most, {"one": 1, "two": 1})
+
+    def test_nonsense_is_never_a_failure(self) -> None:
+        nonsense = (
+            "{}", "[]", '{"error": "model not found"}', '{"score": "high"}', '{"score": true, "is_failure": true}', '{"score": 85, "is_failure": true}',
+            '{"score": -1}', '{"score": NaN, "is_failure": true}', '{"score": 0.9, "is_failure": "false"}', '{"confidence": 0.95, "label": "ok"}',
+            '{"score": 0.9, "is_failure": true, "label": "ok"}',
+        )
+        for text in nonsense:
+            with self.subTest(text=text):
+                seen = self._judge(self._farm(lambda *_args: (200, text), "one"))
+                self.assertEqual((seen["is_failure"], seen["worker_url"]), (False, "local"))
+        only_models = (
+            "It looks like spaghetti!", '{"score": 0.9}', '{"score": 0.1, "is_failure": true, "label": "spaghetti"}',
+            '{"score": 0.9, "is_failure": false, "label": "ok"}', '{"score": 0.9, "is_failure": true, "label": "a cat"}',
+        )
+        for text in nonsense + only_models:
+            with self.subTest(model=text):
+                wrapped = json.dumps({"choices": [{"message": {"content": text}}]})
+                seen = self._judge(self._farm(lambda *_args: (200, wrapped), "one", kind="openai-vlm"))
+                self.assertEqual((seen["is_failure"], seen["worker_url"]), (False, "local"))
+
+    def test_a_model_is_bound_to_the_answer_format_if_it_can_be(self) -> None:
+        asked: list[dict[str, Any]] = []
+
+        def answer(*args: Any) -> tuple[int, str]:
+            asked.append(json.loads(args[3]))
+            if "response_format" in asked[-1]:
+                return 400, "unknown field response_format"
+            verdict = '{"label": "spaghetti", "score": 0.9, "is_failure": true, "reason": "loose strands"}'
+            return 200, json.dumps({"choices": [{"message": {"content": f"```json\n{verdict}\n```"}}]})
+
+        hub = self._farm(answer, "one", kind="openai-vlm")
+        for _ in range(2):
+            seen = self._judge(hub)
+            self.assertEqual((seen["is_failure"], seen["label"], seen["reason"]), (True, "spaghetti", "loose strands"))
+        self.assertEqual(["response_format" in a for a in asked], [True, False, False])
+        schema = asked[0]["response_format"]["json_schema"]["schema"]
+        self.assertEqual(schema["required"], ["label", "score", "is_failure"])
+
+    def test_a_model_is_not_asked_about_a_black_picture(self) -> None:
+        hub = self._farm(mock.Mock(side_effect=AssertionError("must not be asked")), "one", kind="openai-vlm")
+        self.assertEqual(hub.run_ai_check("a", image_bytes=_jpeg(40, 30, lambda x, y: (3, 1)))["label"], "dark")
+
+
 if __name__ == "__main__":
     unittest.main()
