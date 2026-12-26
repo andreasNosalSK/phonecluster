@@ -6789,10 +6789,14 @@ main{padding-top:16px;}
     var fit = S.status.printers.filter(function(p){ var s = stateOf(p); return !LIVE[s] && s !== "offline" && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j))); });
     if (!fit.length) { toast(j.printer_id === "any" ? "No free printer fits this job" : printerName(j.printer_id) + " is busy or not reachable"); return; }
     var p = fit.filter(function(x){ return x.bed_clear; })[0] || fit[0];
-    if (p.bed_clear || btn._sure) { btn._sure = false; btn.textContent = "Start"; btn.className = ""; startJob(btn, j, p); return; }
+    if (p.bed_clear || btn._sure) {
+      btn._sure = false; btn.className = ""; btn.textContent = "Starting";
+      startJob(btn, j, p).then(function(){ btn.textContent = "Start"; });
+      return;
+    }
     btn._sure = true; btn.className = "main"; btn.textContent = "Bed of " + p.name + " is clear: start";
     aloud(btn.textContent);
-    setTimeout(function(){ btn._sure = false; btn.textContent = "Start"; btn.className = ""; }, 8000);
+    setTimeout(function(){ if (btn._sure) { btn._sure = false; btn.textContent = "Start"; btn.className = ""; } }, 8000);
   }
   function moveTo(j, place) {
     // `to` is a place in the whole list, which also holds jobs that are printing or done.
