@@ -5825,6 +5825,9 @@ def _cmd_storage_audit(args: argparse.Namespace) -> int:
                     str(v.get("status") or "ok").upper(),
                 ])
             print(_fmt_table(["APP", "NODE", "SIZE (MB)", "FILES", "QUOTA (MB)", "QUOTA %", "MOUNT FREE", "STATUS"], rows))
+        oldest = max((int(v.get("age_sec") or 0) for v in vols), default=0)
+        if oldest >= 60:
+            print(f"  NOTE        : large folders were counted up to {oldest // 60} min ago; run this again later for newer figures")
         for w in vol_rep.get("warnings") or []:
             print(f"  WARN        : {w}")
     return exit_code
