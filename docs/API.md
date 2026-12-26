@@ -356,7 +356,7 @@ Read-only routes require a valid Master Bearer token; **all mutating routes requ
 - `GET /api/selftest` — Current or last cluster self-test run status (`running`, `started_at`, `finished_at`, `dry_run`, `node`, `ok`, `passed`, `failed`, `skipped`, redacted `steps`, `error`).
 - `GET /api/sensors[?node_id=<id>]` — Sanitized per-node hardware sensor bridge status (`camera`, `imu`, `oled`, enabled/running state, redacted `scheme://host:port` target; never exposes credentials, env tokens, or local script paths).
 - `GET /api/bench` — Current or last quick benchmark run status (`running`, `started_at`, `finished_at`, `mode`, `node`, `ok`, bounded `results`, `error`).
-- `GET /api/cron` — Scheduled jobs with their last result: `last_ok`, `last_error`, `last_returncode`, `last_duration_sec`, `last_output` (the last 500 characters, passwords hidden), `last_node_id` (empty for jobs that run on the Master), `running` (`since`, `node_id`, or `null`), and the last runs in `history`. Schedules are in UTC.
+- `GET /api/cron` — Scheduled jobs with their last result: `last_ok`, `last_error`, `last_returncode`, `last_duration_sec`, `last_output` (the last 500 characters, passwords hidden), `last_node_id` (empty for jobs that run on the Master), `running` (`since`, `node_id`, or `null`), and the last runs in `history`. Schedules are in the Master's local time, named in `timezone`.
 - `GET /api/standby`, `GET /api/ingress/hostnames`, `GET /api/ingress/dns-rewrites`.
 
 ### Dashboard Mutating Endpoints *(All enforce CSRF + Bearer + HTTP 403 unless `--require-auth`)*

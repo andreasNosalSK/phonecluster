@@ -421,7 +421,7 @@ class ClusterCronTests(unittest.TestCase):
                 self.alerts = _FakeAlerts()
 
         ctrl = _FakeCtrl()
-        sched = ClusterCronScheduler(ctrl, config_dir=self.cfg_dir)
+        sched = ClusterCronScheduler(ctrl, config_dir=self.cfg_dir, tz=timezone.utc)
         self.assertFalse(sched.enabled)
         sched.add_job(
             CronJob(job_id="nightly-audit", schedule="0 3 * * *", kind="builtin", builtin_name="storage_audit"),

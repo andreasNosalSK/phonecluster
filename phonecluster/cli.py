@@ -7615,7 +7615,7 @@ def _cmd_cron(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps(out, indent=2))
         else:
-            print(f"Added cron job '{job_d.get('job_id')}' ({job_d.get('schedule')}, times in UTC).")
+            print(f"Added cron job '{job_d.get('job_id')}' ({job_d.get('schedule')}, local time).")
             if not out["enabled"]:
                 print("Scheduled jobs are off. Turn them on with: pc cron enable")
         return 0
@@ -7653,7 +7653,7 @@ def _cmd_cron(args: argparse.Namespace) -> int:
                 for line in j["last_output"].splitlines()[-5:]:
                     print(f"        {line}")
         if st["jobs"]:
-            print("Schedules are in UTC, the times of runs in local time. Jobs run while the dashboard is running.")
+            print(f"Times are the Master's local time ({st['timezone']}). Jobs run while the dashboard is running.")
         if st["state_error"]:
             print(f"Warning: {st['state_error']}", file=sys.stderr)
         elif st["invalid_jobs"]:
@@ -9449,7 +9449,7 @@ A backup key is needed first: pc auto-update backups init-key ~/.phonecluster/ba
     p_cr_l.add_argument("--json", action="store_true")
     p_cr_a = cr_sub.add_parser("add", help="Add a cron job (arbitrary shell commands are CLI-only)")
     p_cr_a.add_argument("id", help="Unique job ID")
-    p_cr_a.add_argument("schedule", help="5-field cron schedule in UTC (e.g. '0 3 * * *')")
+    p_cr_a.add_argument("schedule", help="5-field cron schedule in the Master's local time (e.g. '0 3 * * *')")
     p_cr_a.add_argument("--kind", choices=["builtin", "command"], default="builtin")
     p_cr_a.add_argument("--builtin", default="", help="Built-in maintenance job: backup_verify, digest_audit, "
                         "health_check, standby_sync or storage_audit (default: the job ID)")

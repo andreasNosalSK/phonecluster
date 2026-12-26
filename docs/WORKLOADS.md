@@ -58,7 +58,7 @@ pc cron add backup_verify '30 4 * * *'
 pc cron list
 ```
 
-- Schedules are in **UTC**. The dashboard on the Master starts the jobs, so it must be running. It notices new jobs by itself.
+- Schedules are in the Master's local time, which `pc cron list` names. A nightly job runs once a night, also when the clock changes. The dashboard on the Master starts the jobs, so it must be running. It notices new jobs by itself.
 - A command runs on the coolest phone that may take work, for up to 5 minutes. `pc cron list` and the dashboard (Advanced tools → Phones & alerts → Advanced) show the exit code and the end of its output.
 - A job that is still running is not started a second time. Jobs that are due during a power cut run once when the power is back (needs `pc ups`).
 - A failed job sends an alert if [alerts](SETUP_GUIDE.md#1-push-alerts--dead-mans-switch-pc-alerts) are on.

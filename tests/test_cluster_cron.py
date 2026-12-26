@@ -13,9 +13,10 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from phonecluster import cluster_cron
-from phonecluster.cluster_cron import ClusterCronScheduler
+from phonecluster.cluster_cron import ClusterCronScheduler, cron_due
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, load_config, save_config
 from phonecluster.master import MasterController
 from phonecluster.worker import WorkerState, create_worker_server
@@ -66,6 +67,7 @@ class CronCase(unittest.TestCase):
     def master(self) -> MasterController:
         ctrl = MasterController(load_config(self.cfg_path))
         ctrl.reliability_daemon = True
+        ctrl.cron._tz = timezone.utc  # the tests give their times in UTC
         self.addCleanup(lambda: wait_until(lambda: not ctrl.cron._active))
         return ctrl
 
@@ -262,6 +264,41 @@ class NodeChoiceTests(CronCase):
                 self.add(name, "sleep 0.5")
             self.tick()
             self.assertEqual([self.result(n)["last_ok"] for n in "abc"], [True] * 3)
+
+
+class LocalTimeTests(unittest.TestCase):
+    def runs(self, expr: str, day: datetime) -> list[str]:
+        """The UTC times in the 24 hours from `day` at which `expr` is due in Bratislava."""
+        try:
+            tz = ZoneInfo("Europe/Bratislava")
+        except ZoneInfoNotFoundError:
+            self.skipTest("no time zone data")
+        start = int(day.replace(tzinfo=timezone.utc).timestamp())
+        due = [t for t in range(start, start + 86400, 60) if cron_due(expr, t + 7, tz)]
+        return [datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M") for t in due]
+
+    def test_schedules_follow_the_local_clock(self) -> None:
+        self.assertEqual(self.runs("0 3 * * *", datetime(2026, 12, 6)), ["02:00"])
+        self.assertEqual(self.runs("0 3 * * *", datetime(2026, 7, 6)), ["01:00"])
+        self.assertEqual(self.runs("0 0 6 12 *", datetime(2026, 12, 5, 12)), ["23:00"])  # the local day counts
+
+    def test_a_nightly_job_runs_once_when_the_clock_changes(self) -> None:
+        spring, autumn = datetime(2026, 3, 29), datetime(2026, 10, 25)  # 2:00 -> 3:00 and 3:00 -> 2:00, both at 01:00 UTC
+        self.assertEqual(self.runs("30 2 * * *", spring), ["01:00"])  # 2:30 does not exist
+        self.assertEqual(self.runs("0 3 * * *", spring), ["01:00"])
+        self.assertEqual(self.runs("30 2 * * *", autumn), ["00:30"])  # 2:30 exists twice
+        self.assertEqual(self.runs("0 3 * * *", autumn), ["02:00"])
+        for day in (spring, autumn):
+            self.assertEqual(len(self.runs("*/30 * * * *", day)), 48)
+
+    def test_the_computers_own_time_zone_is_the_default(self) -> None:
+        code = ("from phonecluster.cluster_cron import ClusterCronScheduler, cron_due\n"
+                "import sys\nprint(cron_due('0 3 * * *', 1796522400), cron_due('0 3 * * *', 1796526000),"
+                " ClusterCronScheduler(None, config_dir=sys.argv[1]).status()['timezone'])\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run([sys.executable, "-c", code, tmp], cwd=REPO, env={**os.environ, "TZ": "XST-1"},
+                                 capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertEqual(out.split(), ["True", "False", "XST"])  # 02:00 and 03:00 UTC
 
 
 class SharedFileTests(CronCase):

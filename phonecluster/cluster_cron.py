@@ -1,7 +1,7 @@
 """Cluster-Wide Thermal-Aware Cron Scheduler (`pc cron`).
 
 Schedules recurring built-in maintenance jobs and CLI-defined cluster tasks onto the
-coolest eligible online, non-cordoned, non-overheated node. Schedules are in UTC.
+coolest eligible online, non-cordoned, non-overheated node. Schedules are in the Master's local time.
 
 `tick()` only decides what is due. The jobs themselves run in their own threads, so a slow one never holds up
 the health checks that call `tick()`. The `pc` command and the dashboard share `cron.json`: every change is
@@ -29,7 +29,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -191,6 +191,27 @@ def parse_cron_expression(expr: str) -> CronSchedule:
 def cron_matches(expr: str, dt: datetime) -> bool:
     """Return True iff `dt` matches the 5-field cron expression `expr`."""
     return parse_cron_expression(expr).matches(dt)
+
+
+def cron_due(expr: str, now_ts: float, tz: tzinfo | None = None) -> bool:
+    """True if `expr` is due in the minute of `now_ts`, in the time zone `tz` (None: the one of this computer).
+
+    When the clock changes, a job for certain hours still runs once a day: a time that is skipped in spring counts
+    right after the gap, and only the first of two equal times in autumn counts. Jobs for every hour just go on.
+    """
+    sched = parse_cron_expression(expr)
+    local = datetime.fromtimestamp(now_ts, tz)
+    if len(sched.hours) == 24:
+        return sched.matches(local)
+    if sched.matches(local) and not local.fold:
+        return True
+    clock, before = local.replace(tzinfo=None, second=0, microsecond=0), datetime.fromtimestamp(now_ts - 60, tz)
+    skipped = before.replace(tzinfo=None, second=0, microsecond=0) + timedelta(minutes=1)
+    while skipped < clock:
+        if sched.matches(skipped):
+            return True
+        skipped += timedelta(minutes=1)
+    return False
 
 
 def validate_cron_job_id(job_id: str) -> str:
@@ -554,6 +575,7 @@ class ClusterCronScheduler:
         builtin_handlers: dict[str, Callable[[CronJob, Any], dict[str, Any]]] | None = None,
         now_fn: Callable[[], float] | None = None,
         run_async: bool = True,
+        tz: tzinfo | None = None,
     ) -> None:
         self.controller = controller
         self._config_dir = (
@@ -563,6 +585,7 @@ class ClusterCronScheduler:
         )
         self._now_fn = now_fn or time.time
         self._run_async = run_async
+        self._tz = tz  # None: the time zone of this computer
         self._builtin_handlers: dict[str, Callable[[CronJob, Any], dict[str, Any]]] = dict(
             builtin_handlers or {}
         )
@@ -849,7 +872,7 @@ class ClusterCronScheduler:
                         reason = "paused"
                     elif job.last_run_minute == minute_key:
                         reason = "already_ran_this_minute"
-                    elif job.job_id not in self._held and not cron_matches(job.schedule, dt):
+                    elif job.job_id not in self._held and not cron_due(job.schedule, now_ts, self._tz):
                         continue
                     elif job.job_id in self._active or self._running_elsewhere(job, now_ts):
                         reason = "still_running"
@@ -1312,7 +1335,7 @@ class ClusterCronScheduler:
                 "config_path": str(self.cron_path),
                 "state_error": self._state_error,
                 "invalid_jobs": len(self._invalid_jobs),
-                "timezone": "UTC",
+                "timezone": datetime.fromtimestamp(now, self._tz).astimezone(self._tz).strftime("%Z"),
                 "job_count": len(jobs),
                 "jobs": jobs,
                 "builtin_maintenance_jobs": sorted(BUILTIN_MAINTENANCE_JOBS),
@@ -1328,6 +1351,7 @@ __all__ = [
     "CronSchedule",
     "DEFAULT_CRON_FILENAME",
     "VALID_JOB_KINDS",
+    "cron_due",
     "cron_matches",
     "parse_cron_expression",
     "select_coolest_node",

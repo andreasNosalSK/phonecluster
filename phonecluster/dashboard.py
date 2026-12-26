@@ -13751,7 +13751,7 @@ function renderCronJobs(data) {
     const failed = Boolean(j.last_run_ts) && !j.last_ok;
     const state = j.running ? ['neutral', 'Running'] : j.paused ? ['neutral', 'Paused']
       : !j.last_run_ts ? ['neutral', 'Not run yet'] : failed ? ['bad', 'Failed'] : ['ok', 'OK'];
-    head.append(_usbhEl('strong', '', j.job_id), _usbhEl('code', 'mono', String(j.schedule) + ' UTC'), _usbhPill(state[0], state[1]));
+    head.append(_usbhEl('strong', '', j.job_id), _usbhEl('code', 'mono', String(j.schedule) + ' ' + String(data.timezone || '')), _usbhPill(state[0], state[1]));
     row.appendChild(head);
     if (j.last_run_ts) {
       const result = j.last_error || (j.last_returncode === null ? 'OK' : 'exit code ' + String(j.last_returncode));
