@@ -19,6 +19,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from fake_verdicts import failure_is
 from phonecluster.apps import VALID_APP_CATEGORIES, VALID_APP_MODES, validate_profile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -548,6 +549,7 @@ class TestPrintFarmFleetAndBridges(unittest.TestCase):
             # 4) Deterministic fail-safe: even though llama-server times out, Moonraker auto-pause STILL runs!
             rng = random.Random(42)
             chaos = bytes(rng.randrange(0, 256) for _ in range(4096))
+            fleet._watch.look = failure_is(chaos)
             fleet.evaluate_frame(chaos)
             rec2 = fleet.evaluate_frame(chaos)
             self.assertTrue(rec2["pause_triggered"])

@@ -11,10 +11,10 @@
 - Direct OrcaSlicer Upload Gateway (OctoPrint + Moonraker compatible per printer, `X-Api-Key`
   and `Authorization: Bearer` auth, pure-Python multipart parser, `.gcode`/`.bgcode`/`.3mf`/`.gcode.3mf`
   metadata extractor, upload archiving, and print queue).
-- Distributed Local AI Vision Orchestrator: offloads camera failure inference to remote PhoneCluster
-  AI worker phones (`AI_VISION_WORKERS` + `$PHONECLUSTER_SERVICES` discovery) with round-robin +
-  automatic failover + local stdlib fallback. Safe-by-default `AUTO_PAUSE=FALSE` (global + per-printer
-  opt-in); deterministic native brand pause ALWAYS executes before any optional advisory LLM briefing.
+- Checks the camera pictures of running prints: on AI phones (`AI_VISION_WORKERS` + `$PHONECLUSTER_SERVICES`
+  discovery), each printer on its own phone and on another one if that fails. Without one the hub compares
+  the pictures itself; that shows sudden changes, but does not recognise failures. Safe-by-default
+  `AUTO_PAUSE=FALSE` (global + per-printer opt-in); deterministic native brand pause ALWAYS executes before any optional advisory LLM briefing.
 - Unified SSRF-guarded camera snapshot proxy (`GET /api/printers/<id>/snapshot`, 2s cache).
 - Companion integrations: `air_quality_hub`, `spoolman`, `go2rtc`, `AI_SUPERVISOR_URL`, webhooks, MQTT.
 - Zero-CDN, 100% XSS-safe dark industrial Web Control Center (`document.createElement` + `textContent` only).
@@ -35,7 +35,6 @@ import io
 import ipaddress
 import json
 import math
-import operator
 import os
 import re
 import secrets
@@ -54,10 +53,11 @@ import urllib.request
 import uuid
 import zipfile
 import zlib
+from array import array
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 # ---------------------------------------------------------------------------
 # Global Limits & Constants
@@ -78,11 +78,16 @@ KEEP_FREE_BYTES = 512 * 1024 * 1024  # with less left on the phone, old uploads 
 # Not image/svg+xml: opened on its own it runs the scripts of a hostile camera on the hub's own address.
 _PICTURE_TYPES = frozenset({"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/avif"})
 PARALLEL_POLLS = 8  # printers asked at the same time
-PARALLEL_AI_CHECKS = 2  # one picture is judged while the next is fetched
+PARALLEL_AI_CHECKS = 2  # pictures at the same time, but only one for each AI phone
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
 BAMBU_CANCELLED = 0x0300400C  # print_error after someone stopped the print
-FRAME_DIFF_BYTES = 8192
+AI_LONGEST_INTERVAL_SEC = 60.0  # while everything is calm; a longer AI_CHECK_INTERVAL_SEC stays as it is
+AI_ANSWER_SEC = 65.0  # a vision model on a phone needs its time (VLM_TIMEOUT_SEC is at most 60)
+AI_PHONE_REST_SEC = (30.0, 600.0)  # an AI phone that failed is left alone this long, twice as long after each failure
+CAMERA_REST_SEC = 300.0  # a camera that does not answer is asked at least this often
+FROZEN_AFTER_SEC = 180.0  # the very same picture for so long: a real camera always has some noise
+ALERT_AGAIN_SEC = 1800.0  # no second message about the same print before
 SDCP_UPLOAD_CHUNK_BYTES = 1024 * 1024
 UPLOAD_PIECE_BYTES = 256 * 1024
 REDACTED_VALUE = "***REDACTED***"
@@ -4255,81 +4260,394 @@ DRIVER_CLASSES: dict[str, type[BaseDriver]] = {
 
 
 # ---------------------------------------------------------------------------
-# Local Stdlib Spaghetti / Failure Fallback Analyzer
+# The hub's own look at the camera pictures (no AI model)
 # ---------------------------------------------------------------------------
 
-
-def _shannon_entropy(data: bytes) -> float:
-    if not data:
-        return 0.0
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
-    n = float(len(data))
-    ent = 0.0
-    for c in counts:
-        if c:
-            p = c / n
-            ent -= p * math.log2(p)
-    return ent
-
-
-def _edge_variation(data: bytes) -> float:
-    if len(data) < 2:
-        return 0.0
-    step = max(1, len(data) // 8192)
-    sample = data[::step]
-    if len(sample) < 2:
-        return 0.0
-    diffs = sum(map(abs, map(operator.sub, sample[1:], sample)))
-    return diffs / ((len(sample) - 1) * 255.0)
+# --- picture watch: the same text in printfarm_hub.py, printfarm_ai_node.py and printfarm_fleet_ai.py (a test compares them)
+WATCH_COLS, WATCH_ROWS = 32, 18  # pictures are compared as this many areas
+WATCH_CELLS = WATCH_COLS * WATCH_ROWS
+WATCH_MAX_PIXELS = 12_000_000
+WATCH_MAX_PRINTERS = 64
+WATCH_LEARN_LOOKS = 8  # pictures with movement in them before anything is judged
+WATCH_LEARN = 0.03  # how fast "normal" follows the pictures
+WATCH_RECENT = 0.2  # how fast "now" follows them: one odd picture alone changes little
+WATCH_LIMIT = 0.035  # this share of the picture must have changed and stayed changed
+WATCH_GAP_SEC = 900.0  # after a longer break the old pictures say nothing about the new one
+# Cameras that send MJPEG often leave the usual tables out (JPEG standard, annex K).
+_JPEG_USUAL_TABLES = bytes.fromhex(
+    "0000010501010101010100000000000000000102030405060708090a0b"
+    "100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f0243362728209"
+    "0a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a83848586"
+    "8788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6"
+    "e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    "0100030101010101010101010000000000000102030405060708090a0b"
+    "1100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a16"
+    "2434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a828384"
+    "85868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5"
+    "e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+)
 
 
-def _frame_diff_ratio(cur: bytes, prev: bytes | None) -> float:
-    if not prev or not cur:
-        return 0.0
-    n = min(len(cur), len(prev), FRAME_DIFF_BYTES)
-    if n <= 0:
-        return 0.0
-    diff = sum(map(abs, map(operator.sub, cur[:n], prev[:n])))
-    return diff / (n * 255.0)
+class PictureError(ValueError):
+    """A picture that cannot be looked at; the text says why."""
 
 
-def analyze_frame_local(
-    raw_bytes: bytes,
-    prev_bytes: bytes | None = None,
-    *,
-    threshold: float = 0.65,
-) -> dict[str, Any]:
-    """Pure-stdlib local fallback failure heuristic (`0.0` calm -> `1.0` chaotic spaghetti)."""
-    t0 = time.monotonic()
-    if not raw_bytes:
+class _JpegTable:
+    """One Huffman table, looked up with the next 16 bits of the picture."""
+
+    def __init__(self, spec: bytes) -> None:
+        one = array("H", bytes(131072))  # symbol << 8 | length of its code; 0: no such code
+        code, at = 0, 16
+        for length in range(1, 17):
+            for symbol in spec[at:at + spec[length - 1]]:
+                first, count = code << (16 - length), 1 << (16 - length)
+                if first + count > 65536:
+                    raise PictureError("the picture is damaged")
+                one[first:first + count] = array("H", [symbol << 8 | length]) * count
+                code += 1
+            at += spec[length - 1]
+            code <<= 1
+        self.one = one
+        self.many = array("I", bytes(262144))  # filled when needed, see skip()
+
+    def skip(self, window: int) -> int:
+        """All codes that fit in these 16 bits at once: end of block << 16 | coefficients << 8 | bits."""
+        used = passed = 0
+        while used < 16:
+            entry = self.one[window << used & 0xFFFF]
+            length, symbol = entry & 255, entry >> 8
+            if not entry or used + length > 16:
+                break
+            used += length
+            if symbol == 0:
+                self.many[window] = found = 65536 | passed << 8 | used
+                return found
+            used += symbol & 15
+            passed += (symbol >> 4) + 1
+        if not used:
+            raise PictureError("the picture is damaged")
+        self.many[window] = found = passed << 8 | used
+        return found
+
+
+_JPEG_TABLES: dict[bytes, _JpegTable] = {}
+
+
+def _jpeg_table(spec: bytes) -> _JpegTable:
+    table = _JPEG_TABLES.get(spec)
+    if table is None:
+        if len(_JPEG_TABLES) >= 8:  # a camera that makes its own tables for each picture must not fill the memory
+            _JPEG_TABLES.clear()
+        table = _JPEG_TABLES[spec] = _JpegTable(spec)
+    return table
+
+
+def _jpeg_tables(data: bytes) -> dict[int, bytes]:
+    found: dict[int, bytes] = {}
+    at = 0
+    while at + 17 <= len(data):
+        size = 17 + sum(data[at + 1:at + 17])
+        if at + size > len(data):
+            break
+        found[data[at]] = data[at + 1:at + size]
+        at += size
+    return found
+
+
+def picture_areas(data: bytes) -> tuple[list[float], list[float]]:
+    """Brightness (0 to 255) and detail (bits per 8x8 block) of each area of a JPEG.
+
+    JPEG stores the average of every block; the other numbers of a block are only skipped and their length counted. That
+    makes it cheap enough for a phone without any library.
+    """
+    if data[:2] != b"\xff\xd8":
+        raise PictureError("the camera does not send JPEG pictures")
+    tables = _jpeg_tables(_JPEG_USUAL_TABLES)
+    quant: dict[int, int] = {}
+    parts: list[tuple[int, int, int, int]] = []
+    width = height = restart = 0
+    progressive = False
+    at, end = 2, len(data)
+    while True:
+        while at < end and data[at] != 0xFF:
+            at += 1
+        while at < end and data[at] == 0xFF:
+            at += 1
+        if at + 3 > end:
+            raise PictureError("the picture is damaged")
+        marker = data[at]
+        size = data[at + 1] << 8 | data[at + 2]
+        body = data[at + 3:at + 1 + size]
+        at += 1 + size
+        if size < 2 or at > end:
+            raise PictureError("the picture is damaged")
+        if marker == 0xDB:
+            i = 0
+            while i < len(body):
+                wide = body[i] >> 4
+                if i + (129 if wide else 65) > len(body):
+                    raise PictureError("the picture is damaged")
+                quant[body[i] & 15] = body[i + 1] << 8 | body[i + 2] if wide else body[i + 1]
+                i += 129 if wide else 65
+        elif marker == 0xC4:
+            tables.update(_jpeg_tables(body))
+        elif marker == 0xDD and len(body) >= 2:
+            restart = body[0] << 8 | body[1]
+        elif marker in (0xC0, 0xC1, 0xC2):
+            if len(body) < 6 or len(body) < 6 + 3 * body[5] or body[0] != 8:
+                raise PictureError("this kind of JPEG picture is not supported")
+            progressive = marker == 0xC2
+            height, width = body[1] << 8 | body[2], body[3] << 8 | body[4]
+            parts = [(body[i], body[i + 1] >> 4, body[i + 1] & 15, body[i + 2]) for i in range(6, 6 + 3 * body[5], 3)]
+        elif 0xC3 <= marker <= 0xCF and marker != 0xC8 and marker != 0xCC:
+            raise PictureError("this kind of JPEG picture is not supported")
+        elif marker == 0xD9:
+            raise PictureError("the picture is damaged")
+        elif marker == 0xDA:
+            break
+    if not parts or not body or len(body) < 4 + 2 * body[0]:
+        raise PictureError("the picture is damaged")
+    if width * height > WATCH_MAX_PIXELS:
+        raise PictureError("the camera picture is larger than 12 megapixels")
+    if not width or not height or any(not 1 <= h <= 4 or not 1 <= v <= 4 for _, h, v, _ in parts):
+        raise PictureError("the picture is damaged")
+    chosen = {body[1 + 2 * i]: body[2 + 2 * i] for i in range(body[0])}
+    if parts[0][0] not in chosen or (progressive and (body[-3] != 0 or body[-2] != 0)):
+        raise PictureError("this kind of JPEG picture is not supported")
+    shift = body[-1] & 15 if progressive else 0
+    most_h, most_v = max(p[1] for p in parts), max(p[2] for p in parts)
+    scanned = [p for p in parts if p[0] in chosen]
+    if len(scanned) == 1:  # a picture without colour (or one part per scan) is stored block by block
+        _, h, v, q = scanned[0]
+        unit_w, unit_h = 8 * most_h // h, 8 * most_v // v
+        scanned = [(scanned[0][0], 1, 1, q)]
+    else:
+        unit_w, unit_h = 8 * most_h, 8 * most_v
+    across, down = -(-width // unit_w), -(-height // unit_h)
+    main_h, main_v = scanned[0][1], scanned[0][2]
+    plan: list[tuple[array[int], _JpegTable | None, bool]] = []
+    try:
+        for index, (part, h, v, _q) in enumerate(scanned):
+            pick = chosen[part]
+            plan += [(
+                _jpeg_table(tables[pick >> 4]).one, None if progressive else _jpeg_table(tables[16 | pick & 15]), index == 0,
+            )] * (h * v)
+        step = quant[scanned[0][3]] << shift
+    except KeyError:
+        raise PictureError("the picture is damaged") from None
+
+    averages: list[int] = []
+    lengths: list[int] = []
+    units = across * down
+    # Without restart marks the rest is one piece; the marks start with a byte that cannot appear in a piece.
+    pieces = re.split(rb"\xff+[\xd0-\xd7]", data[at:]) if restart else [data[at:]]
+    del data
+    left = units
+    for piece in pieces:
+        if left <= 0:
+            break
+        count = min(left, restart) if restart else left
+        left -= count
+        _jpeg_piece(piece, count, plan, averages, lengths)
+    if left > 0:
+        raise PictureError("the picture is damaged")
+
+    # Which area does each block belong to?
+    sums, bits, counts = [0] * WATCH_CELLS, [0] * WATCH_CELLS, [0] * WATCH_CELLS
+    cols = [min(WATCH_COLS - 1, x * unit_w // main_h * WATCH_COLS // width) for x in range(across * main_h)]
+    per_unit = main_h * main_v
+    for y in range(down):
+        for v in range(main_v):
+            row = min(WATCH_ROWS - 1, (y * main_v + v) * unit_h // main_v * WATCH_ROWS // height) * WATCH_COLS
+            for h in range(main_h):
+                start = y * across * per_unit + v * main_h + h
+                span = slice(start, start + across * per_unit, per_unit)
+                for col, value, length in zip(cols[h::main_h], averages[span], lengths[span]):
+                    sums[row + col] += value
+                    bits[row + col] += length
+                    counts[row + col] += 1
+    before = 1
+    for i in range(WATCH_CELLS):  # a very small picture has fewer blocks than areas
+        if i % WATCH_COLS == 0:
+            before = 1 if counts[i] else WATCH_COLS  # the area to the left, or in an empty row the one above
+        if not counts[i]:
+            j = i - before
+            sums[i], bits[i], counts[i] = sums[j], bits[j], counts[j]
+    scale = step / 8.0
+    return (
+        [min(255.0, max(0.0, total / n * scale + 128.0)) for total, n in zip(sums, counts)],
+        [total / n for total, n in zip(bits, counts)],
+    )
+
+
+def _jpeg_piece(
+    piece: bytes, units: int, plan: list[tuple[array[int], _JpegTable | None, bool]], averages: list[int], lengths: list[int]
+) -> None:
+    """Read `units` groups of blocks; adds the average of each block of the first part (the brightness) and its length."""
+    stop = piece.find(b"\xff\xd9")
+    bits = (piece[:stop] if stop >= 0 else piece).replace(b"\xff\x00", b"\xff")
+    limit = len(bits) * 8
+    bits += bytes(12 - len(bits) % 4)
+    # words[i] holds the 32 bits from bit 16 * i on: any 16 bits can then be read with one look.
+    words = array("I", bytes(2 * len(bits)))
+    words[0::2], words[1::2] = array("I", bits), array("I", bits[2:] + b"\0\0")
+    if sys.byteorder == "little":
+        words.byteswap()
+    del bits, piece
+    at = value = 0
+    note = averages.append
+    try:
+        for _ in range(units):
+            for first, rest, bright in plan:
+                entry = first[words[at >> 4] >> 16 - (at & 15) & 0xFFFF]
+                if not entry:
+                    raise PictureError("the picture is damaged")
+                at += entry & 255
+                size = entry >> 8 & 15
+                if bright:
+                    if size:
+                        step = words[at >> 4] >> 32 - size - (at & 15) & (1 << size) - 1
+                        value += step if step >> size - 1 else step - (1 << size) + 1
+                    note(value)
+                at += size
+                if rest is None:
+                    if bright:
+                        lengths.append(0)
+                    continue
+                began = at
+                many = rest.many
+                passed = 0
+                while passed < 63:
+                    window = words[at >> 4] >> 16 - (at & 15) & 0xFFFF
+                    entry = many[window] or rest.skip(window)
+                    now = passed + (entry >> 8 & 255)
+                    if now >= 63 and (now > 63 or entry > 65535):  # what follows belongs to the next block
+                        entry = rest.one[window]
+                        symbol = entry >> 8
+                        at += (entry & 255) + (symbol & 15)
+                        if not symbol:
+                            break
+                        passed += (symbol >> 4) + 1
+                        continue
+                    at += entry & 255
+                    if entry > 65535:
+                        break
+                    passed = now
+                if bright:
+                    lengths.append(at - began)
+    except IndexError:
+        raise PictureError("the picture is cut off") from None
+    if at > limit:
+        raise PictureError("the picture is cut off")
+
+
+class PictureWatch:
+    """Compares each picture of a printer with the ones before it. It does not know what a failed print looks like.
+
+    What it can say: the camera shows nothing, or a part of the picture changed and stayed changed while the printer moves.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+
+    def forget(self, printer_id: str) -> None:
+        with self._lock:
+            self._seen.pop(printer_id, None)
+
+    def look(self, printer_id: str, data: bytes, *, print_id: str = "", threshold: float = 0.65) -> dict[str, Any]:
+        """`label`: ok, learning, dark, looks_different or not_checked. Only looks_different is a reason to go and look."""
+        started = time.monotonic()
+        changed = 0.0
+        try:
+            areas = picture_areas(data)
+        except PictureError as exc:
+            label, reason = "not_checked", str(exc)
+        else:
+            with self._lock:
+                label, reason, changed = self._compare(printer_id, areas, print_id, started)
+        score = round(min(1.0, 0.65 * changed / WATCH_LIMIT), 4)
+        failed = label == "ok" and score >= threshold
+        if failed:
+            label = "looks_different"
+            reason = f"{round(changed * 100)}% of the picture became much more cluttered within the last minutes and stayed that way"
         return {
-            "score": 0.0,
-            "is_failure": False,
-            "label": "empty",
-            "confidence": 0.0,
-            "backend": "local-stdlib-empty",
-            "worker_url": "local",
-            "latency_ms": 0.0,
+            "score": score,
+            "is_failure": failed,
+            "label": label,
+            "reason": reason,
+            "confidence": 0.0,  # comparing pictures gives no probability
+            "backend": "stdlib-picture-watch",
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
         }
-    ent = _shannon_entropy(raw_bytes[:16384])
-    edge = _edge_variation(raw_bytes)
-    fdiff = _frame_diff_ratio(raw_bytes, prev_bytes)
-    ent_norm = min(1.0, max(0.0, (ent - 3.5) / 4.2))
-    edge_norm = min(1.0, max(0.0, edge * 3.0))
-    diff_norm = min(1.0, max(0.0, fdiff * 2.5))
-    score = round(min(1.0, max(0.0, 0.50 * ent_norm + 0.35 * edge_norm + 0.15 * diff_norm)), 4)
-    is_fail = score >= threshold
-    return {
-        "score": score,
-        "is_failure": is_fail,
-        "label": "spaghetti" if is_fail else "ok",
-        "confidence": score if is_fail else round(1.0 - score, 4),
-        "backend": "local-stdlib-fallback",
-        "worker_url": "local",
-        "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
-    }
+
+    def _compare(
+        self, printer_id: str, areas: tuple[list[float], list[float]], print_id: str, now: float
+    ) -> tuple[str, str, float]:
+        light, detail = areas
+        seen = self._seen.pop(printer_id, None)
+        if seen is None or seen["print"] != print_id or now - seen["at"] > WATCH_GAP_SEC:
+            seen = {"print": print_id, "still": 0, "normal": None}
+        self._seen[printer_id] = seen
+        while len(self._seen) > WATCH_MAX_PRINTERS:
+            self._seen.popitem(last=False)
+        seen["at"] = now
+
+        ordered = sorted(light)
+        if ordered[WATCH_CELLS * 95 // 100] < 24 or ordered[WATCH_CELLS * 98 // 100] - ordered[WATCH_CELLS // 50] < 4:
+            seen["normal"] = None  # what comes after the dark may be lit differently
+            return "dark", "the camera picture is dark or shows nothing", 0.0
+
+        normal = seen["normal"]
+        if normal is not None:
+            moved = _areas_off(light, seen["last"], 6.0)
+            seen["still"] = seen["still"] + 1 if moved * 100 < WATCH_CELLS else 0
+            if seen["still"] >= 3 or _areas_off(light, seen["usual"], 25.0) * 10 > WATCH_CELLS * 3:
+                # Parked or heating, or a different view altogether: what is normal has to be learned again.
+                normal = None
+        seen["last"] = array("f", light)
+        if normal is None:
+            seen.update(
+                looks=0, usual=array("f", light), normal=array("f", detail),
+                spread=array("f", bytes(4 * WATCH_CELLS)), recent=array("f", bytes(4 * WATCH_CELLS)),
+            )
+            return "learning", "learning what this printer looks like", 0.0
+
+        usual, spread, recent = seen["usual"], seen["spread"], seen["recent"]
+        seen["looks"] += 1
+        learning = seen["looks"] <= WATCH_LEARN_LOOKS
+        learn = 1.0 / (seen["looks"] + 1) if learning else WATCH_LEARN
+        gain = _middle_ratio(detail, normal)
+        more = 0
+        for i, value in enumerate(detail):
+            off = (value + 4.0) / gain - 4.0 - normal[i]
+            recent[i] += WATCH_RECENT * (off - recent[i])
+            most = 8.0 + 1.5 * spread[i]
+            if recent[i] > most:
+                more += 1
+            elif recent[i] < -most:
+                more -= 2  # something moved away from here: a knock against the camera is no new tangle
+            if not learning:
+                off = max(-most, min(most, off))
+            normal[i] += learn * off
+            spread[i] += learn * (abs(off) - spread[i])
+            usual[i] += 0.1 * (light[i] - usual[i])
+        if learning:
+            return "learning", "learning what this printer looks like", 0.0
+        return "ok", "", max(0, more) / WATCH_CELLS
+
+
+def _middle_ratio(now: Sequence[float], before: Sequence[float]) -> float:
+    """A lamp or the camera's own exposure changes everything by about the same factor: this one."""
+    return sorted((a + 4.0) / (b + 4.0) for a, b in zip(now, before))[len(now) // 2]
+
+
+def _areas_off(now: Sequence[float], before: Sequence[float], limit: float) -> int:
+    gain = _middle_ratio(now, before)
+    return sum(1 for a, b in zip(now, before) if abs((a + 4.0) / gain - 4.0 - b) > limit)
+
+
+# --- picture watch: end
 
 
 # ---------------------------------------------------------------------------
@@ -4575,6 +4893,63 @@ def _in_words(seconds: float) -> str:
     return f"{minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"{minutes} min"
 
 
+VISION_LABELS = ("ok", "spaghetti", "detached", "blob", "layer_shift")
+VISION_QUESTION = (
+    "You look at one camera picture of a running 3D printer and decide whether the print has failed. "
+    "Failed means: loose strands of filament in the air or on the bed (spaghetti), the object came off the bed (detached), "
+    "a lump of plastic around the nozzle (blob), or layers that no longer lie on top of each other (layer_shift). "
+    "A print head in front of the object, an unfinished object and supports are normal. If you cannot see enough, the label is ok. "
+    "Reply with one JSON object and nothing else. Its keys: label (one of ok, spaghetti, detached, blob, layer_shift), "
+    "score (a number from 0 for surely fine to 1 for surely failed), is_failure (true or false), reason (a few words)."
+)
+VISION_ANSWER = {
+    "type": "object",
+    "properties": {
+        "label": {"type": "string", "enum": list(VISION_LABELS)},
+        "score": {"type": "number", "minimum": 0, "maximum": 1},
+        "is_failure": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["label", "score", "is_failure"],
+}
+
+
+class _AiPhoneLink:
+    """How it went with one AI phone since the hub started. Not saved."""
+
+    def __init__(self) -> None:
+        self.turn = threading.Lock()  # one picture at a time, to not flood a phone that runs a large model
+        self.rest_until = 0.0
+        self.failures = 0
+        self.proven = False  # its last answer was a good one
+        self.plain = False  # it does not know how to be bound to an answer format
+
+
+class _PrintCheck:
+    """What the picture checks remember about one print. Not saved."""
+
+    def __init__(self, print_id: str) -> None:
+        self.print_id = print_id
+        self.due = 0.0
+        self.calm = 0
+        self.no_answer = 0
+        self.dark = 0
+        self.digest = b""
+        self.same = 0
+        self.same_since = 0.0
+        self.told: set[str] = set()
+        self.alerted_at = -math.inf
+
+
+class _SnapshotTurn:
+    """One fetch at a time from one camera, and how the last one failed."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.failed_at = -math.inf
+        self.error = ""
+
+
 class PrintFarmHub:
     """Thread-safe Multi-Vendor 3D Print Farm Hub, OrcaSlicer Gateway & Distributed AI Orchestrator."""
 
@@ -4658,9 +5033,11 @@ class PrintFarmHub:
         self.printers: dict[str, dict[str, Any]] = {}
         self.queue: list[dict[str, Any]] = []
         self.ai_workers: dict[str, dict[str, Any]] = {}
-        self._ai_rr_index = 0
-        self._prev_frames: dict[str, bytes] = {}
+        self._picture_watch = PictureWatch()
+        self._ai_checks: dict[str, _PrintCheck] = {}
+        self._ai_links: dict[str, _AiPhoneLink] = {}
         self._snapshot_cache: dict[str, tuple[float, bytes, str]] = {}
+        self._snapshot_turns: dict[str, _SnapshotTurn] = {}
         self.alerts: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
         self.ai_history: collections.deque[dict[str, Any]] = collections.deque(maxlen=200)
         self.material_grams: dict[str, float] = {m: 0.0 for m in _CANONICAL_MATERIALS}
@@ -4679,7 +5056,6 @@ class PrintFarmHub:
         self._stop = threading.Event()
         self._poll_slots = threading.BoundedSemaphore(PARALLEL_POLLS)
         self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
-        self._ai_turn = threading.Lock()
         self._starting_jobs: set[str] = set()
         self._starting_printers: set[str] = set()
         self._poll_thread: threading.Thread | None = None
@@ -5566,8 +5942,10 @@ class PrintFarmHub:
             self._live.pop(pid, None)
             if self.printer_state.pop(pid, None) is not None:
                 self._save_tracking_locked()
-            self._prev_frames.pop(pid, None)
+            self._ai_checks.pop(pid, None)
+            self._picture_watch.forget(pid)
             self._snapshot_cache.pop(pid, None)
+            self._snapshot_turns.pop(pid, None)
             self._save_printers_locked()
         self._forget_connections(pid)
         self._sync_fleet_transitions()
@@ -6782,14 +7160,25 @@ class PrintFarmHub:
     def fetch_printer_snapshot(self, printer_id: str, *, bypass_cache: bool = False) -> tuple[bytes, str]:
         printer = self._get_printer_internal(printer_id)
         pid = printer["id"]
-        now = time.monotonic()
+        asked = time.monotonic()
+        with self._lock:
+            turn = self._snapshot_turns.setdefault(pid, _SnapshotTurn())
+        with turn.lock:  # the page and the AI check at the same moment: the second one gets the picture of the first
+            if not bypass_cache:
+                with self._lock:
+                    cached = self._snapshot_cache.get(pid)
+                    if cached is not None and (time.monotonic() - cached[0]) <= SNAPSHOT_CACHE_TTL_SEC:
+                        return cached[1], cached[2]
+            if turn.failed_at >= asked:  # not one timeout after the other for everybody who waits
+                raise OSError(turn.error)
+            try:
+                return self._fetch_snapshot_now(printer)
+            except OSError as exc:
+                turn.failed_at, turn.error = time.monotonic(), str(exc)
+                raise
 
-        if not bypass_cache:
-            with self._lock:
-                cached = self._snapshot_cache.get(pid)
-                if cached is not None and (now - cached[0]) <= SNAPSHOT_CACHE_TTL_SEC:
-                    return cached[1], cached[2]
-
+    def _fetch_snapshot_now(self, printer: dict[str, Any]) -> tuple[bytes, str]:
+        pid = printer["id"]
         cam_url = self._resolve_camera_url(printer)
         if not cam_url:
             raise ValueError(f"Printer '{pid}' has no camera_url configured")
@@ -6846,6 +7235,7 @@ class PrintFarmHub:
         elif ctype.lower() not in _PICTURE_TYPES:
             ctype = "image/jpeg"
 
+        now = time.monotonic()  # when it arrived: a slow camera must not make its picture old at once
         with self._lock:
             # Pictures too old to be served again only take memory: up to 4 MB each.
             for old_pid in [k for k, v in self._snapshot_cache.items() if now - v[0] > SNAPSHOT_CACHE_TTL_SEC]:
@@ -6904,6 +7294,8 @@ class PrintFarmHub:
                 "last_seen": int(prev.get("last_seen", 0)),
             }
             self.ai_workers[wid] = entry
+            link = self._ai_links.setdefault(wid, _AiPhoneLink())
+            link.rest_until, link.failures, link.plain = 0.0, 0, False  # whoever saves it wants it tried now
             if persist:
                 self._save_workers_locked()
             return redact_secrets(entry)
@@ -6914,6 +7306,7 @@ class PrintFarmHub:
             if wid not in self.ai_workers:
                 return False
             del self.ai_workers[wid]
+            self._ai_links.pop(wid, None)
             self._save_workers_locked()
             return True
 
@@ -6958,206 +7351,280 @@ class PrintFarmHub:
             raise ValueError("OpenAI VLM reply did not contain JSON verdict")
         return verdict
 
-    def _infer_with_distributed_workers(
-        self,
-        printer: dict[str, Any],
-        raw_bytes: bytes,
-    ) -> dict[str, Any]:
-        """Dispatch snapshot to protocol-aware remote AI workers (round-robin + failover), else local stdlib fallback."""
-        pid = printer["id"]
+    def _next_ai_phone(self, printer_id: str, refused: set[str]) -> tuple[str, dict[str, Any], _AiPhoneLink] | None:
+        """An AI phone whose turn is taken for the caller, or None. A printer keeps its phone: that one knows its pictures."""
+        until = time.monotonic() + AI_ANSWER_SEC
+        while True:
+            now = time.monotonic()
+            busy: _AiPhoneLink | None = None
+            with self._lock:
+                enabled = [wid for wid in sorted(self.ai_workers) if self.ai_workers[wid].get("enabled", True)]
+                start = sorted(self.printers).index(printer_id) % len(enabled) if enabled and printer_id in self.printers else 0
+                for wid in enabled[start:] + enabled[:start]:
+                    link = self._ai_links.setdefault(wid, _AiPhoneLink())
+                    if wid in refused or link.rest_until > now:
+                        continue
+                    if link.turn.acquire(blocking=False):
+                        return wid, dict(self.ai_workers[wid]), link
+                    if link.proven and busy is None:
+                        busy = link
+            if busy is None or now >= until or not busy.turn.acquire(timeout=until - now):
+                return None
+            busy.turn.release()  # its picture is done: choose again, it may have failed
+
+    def _infer_with_distributed_workers(self, printer: dict[str, Any], raw_bytes: bytes, print_id: str = "") -> dict[str, Any]:
+        """Let an AI phone judge the picture; without one that answers the hub compares it with the ones before."""
+        own: dict[str, Any] | None = None
+
+        def look() -> dict[str, Any]:
+            seen = self._picture_watch.look(printer["id"], raw_bytes, print_id=print_id, threshold=self.score_threshold)
+            return {**seen, "worker_url": "local"}
+
+        refused: set[str] = set()
+        while True:
+            picked = self._next_ai_phone(printer["id"], refused)
+            if picked is None:
+                return own or look()
+            wid, worker, link = picked
+            try:
+                if worker.get("kind") == "openai-vlm" and own is None:
+                    own = look()
+                    if own["label"] == "dark":  # a model asked about a black picture makes something up
+                        return own
+                verdict = self._ask_ai_phone(printer, worker, link, raw_bytes, print_id)
+            finally:
+                link.turn.release()
+            if verdict is not None:
+                return verdict
+            refused.add(wid)
+
+    def _ask_ai_phone(
+        self, printer: dict[str, Any], worker: dict[str, Any], link: _AiPhoneLink, raw_bytes: bytes, print_id: str
+    ) -> dict[str, Any] | None:
+        w_url = str(worker["url"]).rstrip("/")
+        kind = str(worker.get("kind") or "printfarm-ai-node").strip().lower()
+        w_key = str(worker.get("api_key") or "").strip()
+        tok = w_key or self.ai_vision_token
+        limit = AI_ANSWER_SEC
+        model = str(worker.get("model") or self.ai_supervisor_model or "local-model").strip()
+        if kind == "openai-vlm":
+            endpoint = w_url if w_url.endswith("/chat/completions") else f"{w_url}{'' if w_url.endswith('/v1') else '/v1'}/chat/completions"
+            hdrs = {"Content-Type": "application/json"}
+            body = self._vision_request(printer, model, raw_bytes, bind=not link.plain)
+            backend = f"openai-vlm:{model}"
+        else:
+            about = {
+                "Printer-Id": printer["id"],
+                "Print-Id": print_id,
+                "Printer-State": (printer.get("telemetry") or {}).get("state") or printer.get("state"),
+                "Printer-Material": printer.get("material"),
+                "Printer-Brand": printer.get("brand"),
+                "Printer-Model": printer.get("model"),
+            }
+            # The picture itself, not as text inside JSON: a quarter less to send, and nothing to unpack.
+            hdrs = {"Content-Type": "application/octet-stream"}
+            hdrs.update({f"X-{k}": re.sub(r"[^ -~]+", " ", str(v)).strip()[:48] for k, v in about.items() if v})
+            body = raw_bytes
+            endpoint, backend = f"{w_url}/api/infer", "remote-ai-node"
+            if kind == "printfarm-ai-watcher":
+                tok = w_key or self.ai_watcher_token or self.ai_vision_token
+                endpoint, backend, limit = f"{w_url}/api/analyze", kind, 8.0
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+
+        def ask(content: bytes) -> tuple[bool, int, str]:
+            return self._http_call(
+                endpoint, method="POST", headers=hdrs, body=content, timeout=limit, max_bytes=MAX_AI_RESP_BYTES
+            )
+
+        t0 = time.monotonic()
+        ok, code, txt = False, 0, "the AI phone does not answer"
+        if link.proven or self._ai_phone_is_there(w_url):
+            ok, code, txt = ask(body)
+            if kind == "openai-vlm" and code in (400, 422) and not link.plain:
+                link.plain = True  # an older server: it gets the question without the answer format
+                ok, code, txt = ask(self._vision_request(printer, model, raw_bytes, bind=False))
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        err_txt = f"HTTP {code}: {txt[:120]}" if code else txt[:120]
+        verdict: dict[str, Any] = {}
+        if ok:
+            try:
+                verdict = self._read_verdict(self._parse_openai_vlm_verdict(txt) if kind == "openai-vlm" else json.loads(txt), kind)
+                verdict["worker_url"] = redact_url(w_url)
+                verdict["backend"] = str(verdict["backend"] or backend)[:48]
+                verdict["latency_ms"] = round(_safe_float(verdict["latency_ms"], elapsed_ms) or 0.0, 1)
+            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+                ok, err_txt = False, f"Invalid AI worker JSON: {exc}"
+
         with self._lock:
-            enabled_ids = [wid for wid in sorted(self.ai_workers.keys()) if self.ai_workers[wid].get("enabled", True)]
-            ordered_ids: list[str] = []
-            if enabled_ids:
-                start = self._ai_rr_index % len(enabled_ids)
-                self._ai_rr_index = (self._ai_rr_index + 1) % len(enabled_ids)
-                rotated = enabled_ids[start:] + enabled_ids[:start]
-                # Prefer currently healthy workers first while still failing over to previously unhealthy ones
-                healthy = [wid for wid in rotated if self.ai_workers[wid].get("healthy", True)]
-                unhealthy = [wid for wid in rotated if not self.ai_workers[wid].get("healthy", True)]
-                ordered_ids = healthy + unhealthy
-            workers_snap = [(wid, dict(self.ai_workers[wid])) for wid in ordered_ids]
-
-        if workers_snap:
-            p_state = str((printer.get("telemetry") or {}).get("state") or printer.get("state") or "idle")
-            p_mat = str(printer.get("material") or "PLA")
-            p_brand = str(printer.get("brand") or "")
-            p_model = str(printer.get("model") or "")
-            img_b64_cache: str | None = None
-            img_mime = "image/png" if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-
-            def _get_b64() -> str:
-                nonlocal img_b64_cache
-                if img_b64_cache is None:
-                    img_b64_cache = base64.b64encode(raw_bytes).decode("ascii")
-                return img_b64_cache
-
-            for wid, wobj in workers_snap:
-                w_url = str(wobj["url"]).rstrip("/")
-                kind = str(wobj.get("kind") or "printfarm-ai-node").strip().lower()
-                w_key = str(wobj.get("api_key") or "").strip()
-
-                if kind == "printfarm-ai-watcher":
-                    tok = w_key or self.ai_watcher_token or self.ai_vision_token
-                    endpoint = f"{w_url}/api/analyze"
-                    hdrs = {"Content-Type": "application/json"}
-                    body = json.dumps({"image_b64": _get_b64(), "source": pid}).encode("utf-8")
-                    default_backend = "printfarm-ai-watcher"
-                elif kind == "openai-vlm":
-                    tok = w_key or self.ai_vision_token
-                    if w_url.endswith("/chat/completions"):
-                        endpoint = w_url
-                    elif w_url.endswith("/v1"):
-                        endpoint = f"{w_url}/chat/completions"
-                    else:
-                        endpoint = f"{w_url}/v1/chat/completions"
-                    vlm_model = str(wobj.get("model") or self.ai_supervisor_model or "local-model").strip()
-                    hdrs = {"Content-Type": "application/json"}
-                    vlm_req = {
-                        "model": vlm_model,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": (
-                                    "You are a 3D print failure vision inspector. Reply ONLY with compact JSON: "
-                                    '{"score": <0.0-1.0>, "is_failure": <true|false>, "label": "<ok|spaghetti|detached|blob|layer_shift>"}.'
-                                ),
-                            },
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": (
-                                            f"Inspect this 3D printer camera frame for printer '{pid}' "
-                                            f"({p_brand} {p_model}, material={p_mat}, state={p_state}). Return JSON only."
-                                        ),
-                                    },
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {"url": f"data:{img_mime};base64,{_get_b64()}"},
-                                    },
-                                ],
-                            },
-                        ],
-                        "max_tokens": 120,
-                        "temperature": 0.0,
-                    }
-                    body = json.dumps(vlm_req).encode("utf-8")
-                    default_backend = f"openai-vlm:{vlm_model}"[:48]
-                else:
-                    # Default: printfarm-ai-node
-                    tok = w_key or self.ai_vision_token
-                    endpoint = f"{w_url}/api/infer"
-                    if len(raw_bytes) > 2 * 1024 * 1024:
-                        hdrs = {
-                            "Content-Type": "application/octet-stream",
-                            "X-Printer-Id": pid,
-                            "X-Printer-State": p_state,
-                            "X-Printer-Material": p_mat,
-                        }
-                        body = raw_bytes
-                    else:
-                        hdrs = {"Content-Type": "application/json"}
-                        body = json.dumps(
-                            {
-                                "printer_id": pid,
-                                "image_b64": _get_b64(),
-                                "printer_state": p_state,
-                                "material": p_mat,
-                                "brand": p_brand,
-                                "model": p_model,
-                            }
-                        ).encode("utf-8")
-                    default_backend = "remote-ai-node"
-
-                if tok:
-                    hdrs["Authorization"] = f"Bearer {tok}"
-
-                extra_sec = tuple(s for s in (w_key, tok, self.ai_vision_token, self.ai_watcher_token) if s)
-                t0 = time.monotonic()
-                ok, code, txt = self._http_call(
-                    endpoint,
-                    method="POST",
-                    headers=hdrs,
-                    body=body,
-                    timeout=12.0 if kind == "openai-vlm" else 8.0,
-                    max_bytes=MAX_AI_RESP_BYTES,
-                )
-                elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            link.proven = ok
+            link.failures = 0 if ok else link.failures + 1
+            shortest, longest = AI_PHONE_REST_SEC
+            link.rest_until = 0.0 if ok else time.monotonic() + min(longest, shortest * 2 ** min(10, link.failures - 1))
+            shown = self.ai_workers.get(worker["id"])
+            if shown is not None:
+                shown["healthy"] = ok
                 if ok:
-                    try:
-                        if kind == "openai-vlm":
-                            resp_obj = self._parse_openai_vlm_verdict(txt)
-                        else:
-                            resp_obj = json.loads(txt)
-                        if not isinstance(resp_obj, dict):
-                            raise ValueError("non-dict AI worker response")
-                        raw_score = resp_obj.get("score", resp_obj.get("failure_score", resp_obj.get("confidence", 0.0)))
-                        if isinstance(raw_score, bool):
-                            raise ValueError("boolean score in AI worker response")
-                        score_f = float(raw_score)
-                        if not math.isfinite(score_f):
-                            raise ValueError("non-finite score in AI worker response")
-                        score = max(0.0, min(1.0, score_f))
-                        is_fail = bool(resp_obj.get("is_failure", score >= self.score_threshold))
-                        label = str(resp_obj.get("label") or resp_obj.get("class") or ("spaghetti" if is_fail else "ok"))[:48]
-                        conf_raw = resp_obj.get("confidence", score if is_fail else (1.0 - score))
-                        conf = max(0.0, min(1.0, float(conf_raw))) if not isinstance(conf_raw, bool) else score
-                        backend = str(resp_obj.get("backend") or resp_obj.get("model") or default_backend)[:48]
-                        lat = _safe_float(resp_obj.get("latency_ms"), elapsed_ms) or 0.0
-                        with self._lock:
-                            if wid in self.ai_workers:
-                                self.ai_workers[wid]["healthy"] = True
-                                self.ai_workers[wid]["requests"] = int(self.ai_workers[wid].get("requests", 0)) + 1
-                                self.ai_workers[wid]["last_latency_ms"] = round(lat, 1)
-                                self.ai_workers[wid]["last_backend"] = backend
-                                self.ai_workers[wid]["last_error"] = ""
-                                self.ai_workers[wid]["last_seen"] = int(time.time())
-                        return {
-                            "score": round(score, 4),
-                            "is_failure": is_fail,
-                            "label": label,
-                            "confidence": round(conf, 4),
-                            "worker_url": redact_url(w_url),
-                            "backend": backend,
-                            "latency_ms": round(lat, 1),
-                        }
-                    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-                        err_txt = f"Invalid AI worker JSON: {exc}"
+                    shown["requests"] = int(shown.get("requests", 0)) + 1
+                    shown["last_latency_ms"] = verdict["latency_ms"]
+                    shown["last_backend"] = verdict["backend"]
+                    shown["last_error"] = ""
+                    shown["last_seen"] = int(time.time())
                 else:
-                    err_txt = f"HTTP {code}: {txt[:120]}"
+                    shown["failures"] = int(shown.get("failures", 0)) + 1
+                    hidden = tuple(x for x in (w_key, tok, self.ai_vision_token, self.ai_watcher_token) if x)
+                    shown["last_error"] = scrub_text(err_txt, hidden)[:160]
+        return verdict if ok else None
 
-                with self._lock:
-                    if wid in self.ai_workers:
-                        self.ai_workers[wid]["healthy"] = False
-                        self.ai_workers[wid]["failures"] = int(self.ai_workers[wid].get("failures", 0)) + 1
-                        self.ai_workers[wid]["last_error"] = scrub_text(err_txt, extra_sec)[:160]
+    def _ai_phone_is_there(self, url: str) -> bool:
+        """A quick look before the long wait for an answer: a phone that is off must cost seconds, not a minute."""
+        if self._http_client_override is not None:
+            return True
+        if not is_url_safe(url, allow_public=self.allow_public_urls, allow_loopback=self.allow_loopback_urls)[0]:
+            return True  # the request itself is refused, with the reason
+        parts = urllib.parse.urlsplit(url)
+        try:
+            address = (str(parts.hostname), parts.port or (443 if parts.scheme.lower() == "https" else 80))
+            socket.create_connection(address, timeout=3.0).close()
+        except (OSError, ValueError):
+            return False
+        return True
 
-        # All remote AI phones unreachable or none configured -> deterministic local stdlib fallback
+    @staticmethod
+    def _vision_request(printer: dict[str, Any], model: str, raw_bytes: bytes, *, bind: bool) -> bytes:
+        mime = "image/png" if raw_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        about = f"Printer: {printer.get('brand') or ''} {printer.get('model') or ''}, material {printer.get('material') or 'PLA'}."
+        picture = f"data:{mime};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+        request: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": VISION_QUESTION},
+                {"role": "user", "content": [{"type": "text", "text": about}, {"type": "image_url", "image_url": {"url": picture}}]},
+            ],
+            "max_tokens": 120,
+            "temperature": 0.0,
+        }
+        if bind:
+            request["response_format"] = {
+                "type": "json_schema", "json_schema": {"name": "verdict", "strict": True, "schema": VISION_ANSWER},
+            }
+        return json.dumps(request).encode("utf-8")
+
+    def _read_verdict(self, answer: Any, kind: str) -> dict[str, Any]:
+        """Only a complete answer that agrees with itself counts; anything else raises and is no verdict at all."""
+        if not isinstance(answer, dict):
+            raise ValueError("non-dict AI worker response")
+        score = answer.get("score", answer.get("failure_score"))
+        if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 1:
+            raise ValueError("no score between 0 and 1")
+        failed = answer.get("is_failure", None if kind == "openai-vlm" else score >= self.score_threshold)
+        if not isinstance(failed, bool):
+            raise ValueError("is_failure is neither true nor false")
+        label = str(answer.get("label") or answer.get("class") or ("failure" if failed else "ok")).strip()[:48]
+        if kind == "openai-vlm" and (label not in VISION_LABELS or failed != (score >= self.score_threshold) or failed == (label == "ok")):
+            raise ValueError("score, is_failure and label contradict each other")
+        if failed and label.lower() in {"ok", "good", "none", "normal"}:
+            raise ValueError("it reports a failure and says that all is well")
+        sure = answer.get("confidence")
+        if isinstance(sure, bool) or not isinstance(sure, (int, float)) or not 0 <= sure <= 1:
+            sure = score if failed else 1.0 - score
+        return {
+            "score": round(float(score), 4),
+            "is_failure": failed,
+            "label": label,
+            "reason": str(answer.get("reason") or "")[:200],
+            "confidence": round(float(sure), 4),
+            "worker_url": "",
+            "backend": answer.get("backend") or answer.get("model"),
+            "latency_ms": answer.get("latency_ms"),
+        }
+
+    def _print_check(self, pid: str) -> _PrintCheck:
+        """The memory of the running print. What was found on the last one says nothing about this one."""
         with self._lock:
-            prev = self._prev_frames.get(pid)
-            self._prev_frames[pid] = raw_bytes[:FRAME_DIFF_BYTES]
-        return analyze_frame_local(raw_bytes, prev, threshold=self.score_threshold)
+            print_id = str((self.prints.get(pid) or {}).get("id") or "")
+            check = self._ai_checks.get(pid)
+            if check is None or check.print_id != print_id:
+                printer = self.printers.get(pid)
+                if printer is not None and print_id:
+                    printer["ai"] = {**(printer.get("ai") or {}), "failure_streak": 0, "pause_latched": False}
+                check = self._ai_checks[pid] = _PrintCheck(print_id)
+            return check
+
+    def _camera_trouble(self, pid: str, check: _PrintCheck, trouble: str, text: str, *, sure: bool) -> None:
+        """Show that nobody can watch this print, and tell it once for each print and kind of trouble."""
+        with self._lock:
+            cur = self.printers.get(pid)
+            if cur is None:
+                return
+            cur["ai"] = {**(cur.get("ai") or {}), "camera": trouble, "reason": text, "last_check_ts": int(time.time())}
+            state = str((cur.get("telemetry") or {}).get("state") or cur.get("state") or "")
+            if not sure or trouble in check.told or state != "printing":
+                return
+            check.told.add(trouble)
+            name = str(cur.get("name") or pid)
+        self._emit_alert(
+            "camera_problem",
+            f"{name}: {text}. The print itself may be fine, but its pictures cannot be checked until this is solved.",
+            {"printer_id": pid, "camera": trouble},
+        )
+
+    def _same_picture_again(self, printer: dict[str, Any], check: _PrintCheck) -> dict[str, Any]:
+        """The camera sent exactly the bytes of the last check: nothing to judge, and after some time a frozen camera."""
+        pid = printer["id"]
+        since = time.monotonic() - check.same_since
+        check.same += 1
+        frozen = check.same >= 3 and since >= FROZEN_AFTER_SEC
+        if frozen:
+            self._camera_trouble(pid, check, "frozen", f"the camera has sent the very same picture for {round(since / 60)} minutes", sure=True)
+        with self._lock:
+            streak = int(((self.printers.get(pid) or {}).get("ai") or {}).get("failure_streak", 0))
+        return {
+            "ts": int(time.time()),
+            "printer_id": pid,
+            "score": 0.0,
+            "is_failure": False,
+            "label": "frozen" if frozen else "same_picture",
+            "reason": "the camera sent the same picture as before",
+            "confidence": 0.0,
+            "worker_url": "local",
+            "backend": "none",
+            "latency_ms": 0.0,
+            "failure_streak": streak,
+            "streak_threshold": self.streak_threshold,
+            "auto_pause_effective": self.auto_pause and bool(printer.get("auto_pause")),
+            "pause_triggered": False,
+            "pause_detail": "",
+            "ai_briefing": None,
+        }
 
     def run_ai_check(self, printer_id: str, *, image_bytes: bytes | None = None) -> dict[str, Any]:
-        """Run distributed AI failure detection on a printer and apply safe-by-default auto-pause policy."""
+        """Judge the current picture of a printer (or the given one). Tells a person; pauses only if both switches allow it."""
         printer = self._get_printer_internal(printer_id)
         pid = printer["id"]
+        check = self._print_check(pid)
 
         if image_bytes is None:
-            raw_bytes, _ctype = self.fetch_printer_snapshot(pid, bypass_cache=True)
+            raw_bytes, _ctype = self.fetch_printer_snapshot(pid)
+            digest = hashlib.sha256(raw_bytes).digest()
+            if digest == check.digest:
+                return self._same_picture_again(printer, check)
+            check.digest, check.same, check.same_since = digest, 0, time.monotonic()
         else:
             if len(image_bytes) > MAX_SNAPSHOT_BYTES:
                 raise ValueError("Image exceeds 4 MB limit")
             raw_bytes = image_bytes
 
-        inf = self._infer_with_distributed_workers(printer, raw_bytes)
+        inf = self._infer_with_distributed_workers(printer, raw_bytes, check.print_id)
+        dark = inf["label"] == "dark"
+        check.dark = check.dark + 1 if dark else 0
 
         should_incident = False
         per_printer_auto_pause = False
         with self._lock:
-            cur = self.printers[pid]
+            cur = self.printers.get(pid)
+            if cur is None:
+                raise KeyError(f"Unknown printer '{pid}'")
             ai_state = dict(cur.get("ai") or {})
             streak = int(ai_state.get("failure_streak", 0))
             latched = bool(ai_state.get("pause_latched", False))
@@ -7177,6 +7644,8 @@ class PrintFarmHub:
                     "score": inf["score"],
                     "is_failure": inf["is_failure"],
                     "label": inf["label"],
+                    "reason": inf["reason"],
+                    "camera": "dark" if dark else "ok",
                     "confidence": inf["confidence"],
                     "worker_url": inf["worker_url"],
                     "backend": inf["backend"],
@@ -7187,6 +7656,8 @@ class PrintFarmHub:
                 }
             )
             cur["ai"] = ai_state
+        if dark:
+            self._camera_trouble(pid, check, "dark", inf["reason"], sure=check.dark >= 3)
 
         pause_triggered = False
         pause_detail = ""
@@ -7194,6 +7665,15 @@ class PrintFarmHub:
 
         # Deterministic hardware safety ALWAYS executes unconditionally BEFORE any optional advisory LLM hook!
         if should_incident:
+            if "picture-watch" in inf["backend"]:
+                found = (
+                    f"the camera picture looks very different: {inf['reason']} ({streak} checks in a row). Please have a look. "
+                    "This check only compares pictures, it cannot tell whether the print failed"
+                )
+            else:
+                found = f"the AI model sees a failed print: {inf['label']} (score {inf['score']}, {streak} checks in a row). Please have a look"
+            found = f"{printer.get('name') or pid}: {found}"
+            extra = {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]}
             if effective_auto_pause:
                 try:
                     cmd_res = self.command_printer(pid, "pause")
@@ -7204,19 +7684,13 @@ class PrintFarmHub:
                 if pause_triggered:
                     with self._lock:
                         self.pause_triggered_count += 1
-                self._emit_alert(
-                    "print_failure_pause",
-                    f"[{pid}] Auto-pause triggered ({pause_detail}) after {streak}/{self.streak_threshold} detections (score={inf['score']}, label={inf['label']}).",
-                    {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]},
-                )
+                self._emit_alert("print_failure_pause", f"{found}. Auto-pause: {pause_detail}.", extra)
             else:
                 why = "global AUTO_PAUSE=FALSE" if not self.auto_pause else "printer auto_pause=false"
                 pause_detail = f"alert-only ({why})"
-                self._emit_alert(
-                    "print_failure_alert",
-                    f"[{pid}] Print failure detected ({streak}/{self.streak_threshold}, score={inf['score']}, label={inf['label']}) — {pause_detail}.",
-                    {"printer_id": pid, "score": inf["score"], "label": inf["label"], "worker_url": inf["worker_url"]},
-                )
+                if time.monotonic() - check.alerted_at >= ALERT_AGAIN_SEC:
+                    check.alerted_at = time.monotonic()
+                    self._emit_alert("print_failure_alert", f"{found}. The printer was not paused: {pause_detail}.", extra)
             with self._lock:
                 if pid in self.printers:
                     self.printers[pid]["ai"]["last_pause_detail"] = pause_detail
@@ -7410,20 +7884,48 @@ class PrintFarmHub:
             self._stop.wait(self.poll_interval_sec)
 
     def _scheduled_ai_check(self, printer_id: str) -> None:
-        raw_bytes, _ctype = self.fetch_printer_snapshot(printer_id, bypass_cache=True)
-        with self._ai_turn:  # one picture at a time, to not flood a phone that runs a large model
-            self.run_ai_check(printer_id, image_bytes=raw_bytes)
+        check = self._print_check(printer_id)
+        base = self.ai_check_interval_sec
+        wait = longest = max(base, AI_LONGEST_INTERVAL_SEC)
+        try:
+            result = self.run_ai_check(printer_id)
+        except (OSError, ValueError) as exc:
+            check.no_answer += 1
+            wait = max(base, min(CAMERA_REST_SEC, base * 2 ** min(10, check.no_answer)))
+            # Many presets only guess the address of a camera: before the first picture of a print there may be none at all.
+            lost = isinstance(exc, OSError) and check.digest != b"" and check.no_answer >= 3
+            self._camera_trouble(printer_id, check, "no_answer", f"the camera does not answer ({str(exc)[:120]})", sure=lost)
+        else:
+            check.no_answer = 0
+            if result["label"] in {"frozen", "dark", "not_checked"}:
+                check.calm = 0
+            elif result["is_failure"] or result["score"] * 2 >= self.score_threshold:
+                check.calm = 0
+                wait = base
+            else:
+                check.calm += 1
+                wait = min(longest, base * (1 if check.calm < 12 else 2 if check.calm < 24 else 4))
+            if result["worker_url"] == "local":  # large pictures on a slow phone: at most a twentieth of its time per printer
+                wait = max(wait, min(longest, result["latency_ms"] / 1000.0 * 20.0))
+        finally:
+            check.due = time.monotonic() + wait
+
+    def _ai_checks_due(self) -> list[str]:
+        soon = time.monotonic() + self.ai_check_interval_sec / 2  # half a round early is better than most of a round late
+        with self._lock:
+            for pid in [p for p in self._ai_checks if p not in self.prints]:
+                del self._ai_checks[pid]  # the print is over
+            printing = [
+                pid
+                for pid, p in self.printers.items()
+                if str((p.get("telemetry") or {}).get("state") or p.get("state") or "").lower() == "printing" and self._resolve_camera_url(p)
+            ]
+            return [pid for pid in printing if self._print_check(pid).due <= soon]
 
     def _ai_loop(self) -> None:
         busy: set[str] = set()
         while not self._stop.is_set():
-            with self._lock:
-                active_pids = [
-                    pid
-                    for pid, p in self.printers.items()
-                    if str((p.get("telemetry") or {}).get("state") or p.get("state") or "").lower() == "printing"
-                ]
-            self._in_background(active_pids, busy, self._ai_slots, self._scheduled_ai_check)
+            self._in_background(self._ai_checks_due(), busy, self._ai_slots, self._scheduled_ai_check)
             self._stop.wait(self.ai_check_interval_sec)
 
     # ------------------------------------------------------------------

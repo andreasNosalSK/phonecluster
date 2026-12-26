@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["3dprinting", "printfarm-fleet-ai", "ai", "spaghetti", "moonraker", "octoprint", "bambu", "spoolman"],
-  "hardware_notes": "Runs on Tier 1/2/3; links to air-quality-ai-guardian via $PHONECLUSTER_SERVICES or AIR_QUALITY_HUB_URL; AUTO_PAUSE=FALSE default.",
+  "hardware_notes": "No AI model: it compares camera pictures and tells you when one is dark, frozen or suddenly very different. Links to air-quality-ai-guardian via $PHONECLUSTER_SERVICES or AIR_QUALITY_HUB_URL. AUTO_PAUSE=FALSE default.",
   "description": "Air-Hub Print Watcher: Lightweight camera failure watcher tied to Air Quality Guardian & MQTT restock alerts (not a full controller, 8180/tcp)",
   "arch": "any",
   "min_ram_mb": 256,
@@ -33,7 +33,7 @@
     "AI_SUPERVISOR_MODEL": "local-model",
     "RESTOCK_WEBHOOK_URL": "",
     "RESTOCK_INTERVAL_G": "1000",
-    "CHECK_INTERVAL_SEC": "5",
+    "CHECK_INTERVAL_SEC": "15",
     "FAILURE_STREAK_THRESHOLD": "3",
     "AUTO_PAUSE": "FALSE"
   },
