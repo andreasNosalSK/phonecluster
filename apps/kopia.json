@@ -79,7 +79,7 @@
       "entrypoint": "/bin/sh",
       "command": [
         "-c",
-        "case \"$KOPIA_SERVER_PASSWORD\" in ''|'{{'*) echo 'KOPIA_SERVER_PASSWORD is missing; refusing to start Kopia without a password' >&2; exit 1;; esac; exec /bin/kopia server start --address=0.0.0.0:51515 --insecure --server-username=\"${KOPIA_SERVER_USERNAME:-phonecluster}\" --server-password=\"$KOPIA_SERVER_PASSWORD\""
+        "case \"$KOPIA_SERVER_PASSWORD\" in ''|'{{'*) echo 'KOPIA_SERVER_PASSWORD is missing; refusing to start Kopia without a password' >&2; exit 1;; esac; exec /bin/kopia server start --address=0.0.0.0:51515 --insecure --server-username=\"${KOPIA_SERVER_USERNAME:-phonecluster}\""
       ]
     }
   }

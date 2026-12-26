@@ -51,7 +51,7 @@
       "apt": ["ca-certificates"],
       "workdir": "/srv/phonecluster/victoria-metrics",
       "install_cmd": "mkdir -p /srv/phonecluster/victoria-metrics/data",
-      "start_cmd": "case \"${VM_HTTP_AUTH_PASSWORD:-}\" in ''|'{{'*) echo 'Error: VM_HTTP_AUTH_PASSWORD is not set' >&2; exit 1;; esac; exec /srv/phonecluster/victoria-metrics/victoria-metrics-prod -storageDataPath=/srv/phonecluster/victoria-metrics/data -httpListenAddr=:8428 -retentionPeriod=30d -httpAuth.username=\"${VM_HTTP_AUTH_USERNAME:-phonecluster}\" -httpAuth.password=\"${VM_HTTP_AUTH_PASSWORD}\""
+      "start_cmd": "case \"${VM_HTTP_AUTH_PASSWORD:-}\" in ''|'{{'*) echo 'Error: VM_HTTP_AUTH_PASSWORD is not set' >&2; exit 1;; esac; export VM_httpAuth_username=\"${VM_HTTP_AUTH_USERNAME:-phonecluster}\" VM_httpAuth_password=\"$VM_HTTP_AUTH_PASSWORD\"; exec /srv/phonecluster/victoria-metrics/victoria-metrics-prod -envflag.enable -envflag.prefix=VM_ -storageDataPath=/srv/phonecluster/victoria-metrics/data -httpListenAddr=:8428 -retentionPeriod=30d"
     }
   }
 }
