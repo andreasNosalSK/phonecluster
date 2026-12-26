@@ -12,6 +12,9 @@ on:
       - "phonecluster/dashboard.py"
       - "tests/check_dashboard_controls.py"
       - "tests/check_dashboard_actions.mjs"
+      - "scripts/apps/printfarm_hub.py"
+      - "tests/check_print_page.py"
+      - "tests/print_page_fake.py"
       - ".github/workflows/dashboard-browser.yml"
   push:
     branches: [main]
@@ -19,6 +22,9 @@ on:
       - "phonecluster/dashboard.py"
       - "tests/check_dashboard_controls.py"
       - "tests/check_dashboard_actions.mjs"
+      - "scripts/apps/printfarm_hub.py"
+      - "tests/check_print_page.py"
+      - "tests/print_page_fake.py"
       - ".github/workflows/dashboard-browser.yml"
   workflow_dispatch:
 
@@ -56,6 +62,8 @@ jobs:
         env:
           PC_PLAYWRIGHT_TRACE_DIR: ${{ runner.temp }}/playwright-traces
         run: PYTHONPATH=. "$RUNNER_TEMP/pw-venv/bin/python" tests/check_dashboard_controls.py -v
+      - name: Print lab page
+        run: PYTHONPATH=. "$RUNNER_TEMP/pw-venv/bin/python" tests/check_print_page.py -v
       - name: Upload Playwright traces
         if: failure()
         uses: actions/upload-artifact@v4

@@ -5660,6 +5660,7 @@ class PrintFarmHub:
             return {
                 "bed_clear": bool(state.get("bed_clear", True)),
                 "last_print_id": str(state.get("last_print_id", "")),
+                "next_job_id": str((self._next_job_locked(self.printers[pid]) or {}).get("id") or "") if pid in self.printers else "",
                 "stats": {
                     "prints": int(state.get("prints", 0)),
                     "hours": round(hours, 1),
@@ -6399,7 +6400,7 @@ class PrintFarmHub:
             raw = {"material": meta.get("filament_type") or ""}
         if not isinstance(raw, dict):
             raise ValueError("needs must be an object with 'material' and 'model'")
-        return {"material": _material_key(raw.get("material")), "model": str(raw.get("model") or "").strip()[:80]}
+        return {"material": _material_key(raw.get("material", meta.get("filament_type"))), "model": str(raw.get("model") or "").strip()[:80]}
 
     @staticmethod
     def _printer_fits(printer: dict[str, Any], job: dict[str, Any], *, chosen_by_hub: bool) -> bool:
@@ -6669,11 +6670,27 @@ class PrintFarmHub:
     # The Next Job: Only After a Person Said That the Bed Is Clear
     # ------------------------------------------------------------------
 
-    def confirm_bed_clear(self, printer_id: str, print_id: str = "") -> dict[str, Any]:
+    def _next_job_locked(self, printer: dict[str, Any]) -> dict[str, Any] | None:
+        """The first waiting job that the hub itself may start on this printer."""
+        pid = printer["id"]
+        return next(
+            (
+                item
+                for item in self.queue
+                if item.get("status") == "queued"
+                and item.get("archived_path")
+                and item.get("id") not in self._starting_jobs
+                and (item.get("printer_id") == pid or (item.get("printer_id") == "any" and self._printer_fits(printer, item, chosen_by_hub=True)))
+            ),
+            None,
+        )
+
+    def confirm_bed_clear(self, printer_id: str, print_id: str = "", job_id: str | None = None) -> dict[str, Any]:
         """A person has emptied the bed. With `auto_next` on, this starts the first job of the queue that fits.
 
         This is the only place where a print begins without a person having chosen it. One confirmation is good for one
-        start: a second click, or a second open page, finds the bed already confirmed.
+        start: a second click, or a second open page, finds the bed already confirmed. `job_id` is the job that the person
+        saw as the next one ("" for none): another one does not start in its place.
         """
         pid = str(self._get_printer_internal(printer_id)["id"])
         with self._lock:
@@ -6706,17 +6723,9 @@ class PrintFarmHub:
                 if pid not in self.printers or state["last_print_id"] != last or state["bed_clear"]:
                     return answer("something else was printed meanwhile: please look at the bed again")
                 printer = self.printers[pid]
-                job = next(
-                    (
-                        item
-                        for item in self.queue
-                        if item.get("status") == "queued"
-                        and item.get("archived_path")
-                        and item.get("id") not in self._starting_jobs
-                        and (item.get("printer_id") == pid or (item.get("printer_id") == "any" and self._printer_fits(printer, item, chosen_by_hub=True)))
-                    ),
-                    None,
-                )
+                job = self._next_job_locked(printer)
+                if job_id is not None and job_id != str((job or {}).get("id") or ""):
+                    return answer("the queue has changed: please look at which job is next now")
                 state["bed_clear"] = True  # used up now, whatever happens to the start
                 self._save_tracking_locked()
                 if job is None:
@@ -8155,10 +8164,10 @@ main{padding-top:16px;}
     (st.queue || []).forEach(function(j){
       by["k" + j.id] = j;
       if (j.status === "queued") {
-        st.printers.forEach(function(p){ if (!S.next[p.id] && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j)))) { S.next[p.id] = j; } });
+        st.printers.forEach(function(p){ if (p.next_job_id === undefined && !S.next[p.id] && (j.printer_id === p.id || (j.printer_id === "any" && fits(p, j)))) { S.next[p.id] = j; } });
       } else if (j.status === "printing") { S.running[j.printer_id] = j; }
       // A hub that says itself which job is next knows better.
-      st.printers.forEach(function(p){ if (p.next_job_id !== undefined && p.next_job_id === j.id) { S.next[p.id] = j; } });
+      st.printers.forEach(function(p){ if (p.next_job_id === j.id) { S.next[p.id] = j; } });
     });
     st.printers.forEach(function(p){ if (p.current_print !== undefined) { S.running[p.id] = p.current_print ? by["k" + p.current_print.job_id] : undefined; } });
   }
@@ -9488,7 +9497,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 if m_pj:
                     obj = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                     print_id = str(obj.get("print_id") or "") if isinstance(obj, dict) else ""
-                    res = hub.confirm_bed_clear(m_pj.group(1), print_id) if m_pj.group(2) == "bed-clear" else hub.mark_serviced(m_pj.group(1))
+                    job_id = str(obj["job_id"] or "") if isinstance(obj, dict) and "job_id" in obj else None
+                    res = hub.confirm_bed_clear(m_pj.group(1), print_id, job_id) if m_pj.group(2) == "bed-clear" else hub.mark_serviced(m_pj.group(1))
                     self._send_json(HTTPStatus.OK, res)
                     return
 

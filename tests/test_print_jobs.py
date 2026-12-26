@@ -642,6 +642,23 @@ class TestNextJob(HubCase):
         self.assertTrue(self.hub.confirm_bed_clear("a")["started"])
         self.assertEqual(self.started(), ["0.gcode", "fits.gcode"])
 
+    def test_only_the_job_that_the_person_saw_starts(self) -> None:
+        self.print_first()
+        seen = self.hub.get_printer("a")["next_job_id"]
+        self.assertEqual(seen, self.jobs[1])
+        self.hub.move_job(self.jobs[2], 0)
+        for other in (seen, ""):
+            answer = self.hub.confirm_bed_clear("a", job_id=other)
+            self.assertFalse(answer["started"])
+            self.assertIn("queue has changed", answer["reason"])
+        self.assertEqual((self.started(), self.bed_clear()), (["0.gcode"], False))
+        now = self.hub.get_printer("a")["next_job_id"]
+        self.assertEqual(self.hub.confirm_bed_clear("a", job_id=now)["job_id"], self.jobs[2])
+
+    def test_a_file_for_one_model_still_needs_its_own_material(self) -> None:
+        self.hub.handle_upload("any", "petg.gcode", PETG_50G, enqueue=True, needs={"model": "X"})
+        self.assertEqual(self.hub.list_queue()[-1]["needs"], {"material": "PETG", "model": "X"})
+
     def test_no_job_fits(self) -> None:
         self.print_first()
         for job in self.jobs[1:]:
