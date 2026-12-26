@@ -49,6 +49,30 @@ Every job automatically receives cross-tier context environment variables:
 - `PHONECLUSTER_TASK_INDEX` (`0`, `1`, `2`, ...)
 - Live cross-tier service endpoints discovered across every phone (`PHONECLUSTER_MQTT_HOST`, `PHONECLUSTER_MQTT_URL`, `PHONECLUSTER_HOMEASSISTANT_URL`, `PHONECLUSTER_ADGUARD_URL`, `PHONECLUSTER_LLAMA_API_URL`, `PHONECLUSTER_POOL_COMPUTE_HOSTS`, `PHONECLUSTER_POOL_SERVICES_HOSTS`, `PHONECLUSTER_POOL_DOCKER_HOSTS`, etc.)
 
+### Scheduled jobs (`pc cron`)
+
+```bash
+pc cron enable
+pc cron add nightly-clean '0 3 * * *' --kind command --command 'rm -rf ~/scratch/*'
+pc cron add backup_verify '30 4 * * *'
+pc cron list
+```
+
+- Schedules are in **UTC**. The dashboard on the Master starts the jobs, so it must be running. It notices new jobs by itself.
+- A command runs on the coolest phone that may take work, for up to 5 minutes. `pc cron list` and the dashboard (Advanced tools → Phones & alerts → Advanced) show the exit code and the end of its output.
+- A job that is still running is not started a second time. Jobs that are due during a power cut run once when the power is back (needs `pc ups`).
+- A failed job sends an alert if [alerts](SETUP_GUIDE.md#1-push-alerts--dead-mans-switch-pc-alerts) are on.
+
+Built-in jobs run on the Master:
+
+| Job | What it does | Fails when |
+| :--- | :--- | :--- |
+| `health_check` | Checks that every phone in service answers and may take work | a phone is off, too hot or low on battery |
+| `backup_verify` | Restore test for the newest backup of every installed app, like `pc backup verify` | a backup is damaged, or there is none yet |
+| `storage_audit` | Free space, mounts and log size of the Master | the disk is almost full or read-only |
+| `digest_audit` | Counts which container images in the catalog have a fixed version | a profile is unreadable |
+| `standby_sync` | Sends the encrypted settings to the standby Master | none is set up, or it cannot be reached |
+
 ---
 
 ## 1B. Mixed-Tier Heterogeneous Clusters (Tier 1 + Tier 2 + Tier 3 as One System)

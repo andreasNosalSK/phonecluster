@@ -3757,6 +3757,7 @@ pc usb-hub verify</pre>
           <div><strong>Hostname Routing &amp; Built-In Cron Triggers Locked (HTTP 403):</strong> Turn on dashboard login (<code class="mono">pc dashboard-login on</code>, or Settings → Dashboard login) to register HTTPS hostnames or trigger/pause built-in maintenance jobs. Arbitrary shell cron jobs and secret plaintext values are strictly CLI-only.</div>
         </div>
         <div id="ops-wave2-chips" class="chips" style="margin-bottom:10px;"></div>
+        <div id="ops-cron-jobs" style="margin-bottom:10px;"></div>
         <div class="form-grid" style="margin-bottom:10px;">
           <div class="field">
             <label for="ops-w2-hostname">Friendly Hostname (e.g. grafana.home.arpa)</label>
@@ -4820,6 +4821,7 @@ function scrubSensitiveDom(scrubFleet) {
   clearAppUpgrades();
   closeSplitDialog();
   clearTopology();
+  renderCronJobs(null);
   closeNodeTlsEditor();
   if (_wave1LogAbort) {
     try { _wave1LogAbort.abort(); } catch (_e) { /* already aborted */ }
@@ -13589,8 +13591,36 @@ function renderWave2ResiliencePanel(secData, cronData, stbyData, hostData) {
   }
 }
 
+function renderCronJobs(data) {
+  const box = document.getElementById('ops-cron-jobs');
+  if (!box) return;
+  const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+  const when = (ts) => new Date(Number(ts) * 1000).toLocaleString();
+  const rows = jobs.map(j => {
+    const row = _usbhEl('div', '', null);
+    row.style.marginBottom = '8px';
+    const head = _usbhEl('div', 'row', null);
+    head.style.margin = '0';
+    const failed = Boolean(j.last_run_ts) && !j.last_ok;
+    const state = j.running ? ['neutral', 'Running'] : j.paused ? ['neutral', 'Paused']
+      : !j.last_run_ts ? ['neutral', 'Not run yet'] : failed ? ['bad', 'Failed'] : ['ok', 'OK'];
+    head.append(_usbhEl('strong', '', j.job_id), _usbhEl('code', 'mono', String(j.schedule) + ' UTC'), _usbhPill(state[0], state[1]));
+    row.appendChild(head);
+    if (j.last_run_ts) {
+      const result = j.last_error || (j.last_returncode === null ? 'OK' : 'exit code ' + String(j.last_returncode));
+      row.appendChild(_usbhEl('div', 'hint', 'Last run ' + when(j.last_run_ts) + ' on ' + (j.last_node_id || 'the Master') + ': ' + result));
+    }
+    if (j.last_output) row.appendChild(_usbhEl('pre', 'code', j.last_output));
+    return row;
+  });
+  if (data && data.state_error) rows.unshift(_usbhEl('div', 'banner warn', data.state_error));
+  else if (jobs.length && !data.enabled) rows.unshift(_usbhEl('div', 'hint', 'Scheduled jobs are off. Turn them on with: pc cron enable'));
+  box.replaceChildren(...rows);
+}
+
 async function loadWave2ResilienceSection() {
   if (!getToken()) return;
+  const session = appSession;
   try {
     const [rSec, rCron, rStby, rHost] = await Promise.all([
       apiFetch('/api/secrets', { timeoutMs: 10000 }),
@@ -13602,6 +13632,8 @@ async function loadWave2ResilienceSection() {
     const cronData = rCron.ok ? await readJsonSafe(rCron) : null;
     const stbyData = rStby.ok ? await readJsonSafe(rStby) : null;
     const hostData = rHost.ok ? await readJsonSafe(rHost) : null;
+    if (session !== appSession) return;  // logged out meanwhile
+    if (cronData) renderCronJobs(cronData);
     if (secData || cronData || stbyData || hostData) {
       renderWave2ResiliencePanel(secData || {}, cronData || {}, stbyData || {}, hostData || {});
     }
@@ -21374,7 +21406,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except (KeyError, ValueError, PermissionError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            self._send_json(HTTPStatus.OK, res)
+            self._send_json(HTTPStatus.ACCEPTED if res["ok"] is None else HTTPStatus.OK, res)
 
         elif path == "/api/cron/pause":
             if not self._require_strict_dashboard_auth_lock():

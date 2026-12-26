@@ -507,8 +507,10 @@ class ClusterCronTests(unittest.TestCase):
         node = NodeConfig(id="n1", host="127.0.0.1", role="worker")
         snaps = [NodeSnapshot(node=node, online=True, health={"temp_c": 30.0})]
         for bname in sorted(BUILTIN_MAINTENANCE_JOBS):
-            res = sched.trigger_builtin_job(bname, snapshots=snaps)
+            res = sched.trigger_builtin_job(bname, snapshots=snaps, run_fn=lambda _job, _snap: {"ok": True})
             self.assertTrue(res["ok"], f"builtin {bname} failed: {res}")
+        # Without a Master there are no backups to check: that is a failure, not a success
+        self.assertFalse(sched.trigger_builtin_job("backup_verify", snapshots=snaps)["ok"])
 
 
 class MasterStandbyTests(unittest.TestCase):

@@ -103,6 +103,23 @@ class DashboardControls(unittest.TestCase):
         self.page.locator(f"#tab-{name}").click()
         expect(self.page.locator(f"#panel-{name}")).to_be_visible()
 
+    def test_scheduled_jobs_show_their_last_result(self):
+        job = {"schedule": "0 3 * * *", "paused": False, "running": None, "last_run_ts": 1796526000, "last_ok": True,
+               "last_error": "", "last_returncode": 0, "last_node_id": "phone-a", "last_output": ""}
+        self.get_json["/api/cron"] = {"enabled": True, "state_error": "", "jobs": [
+            {**job, "job_id": "cleanup", "last_output": "<img src=x onerror=alert(1)>"},
+            {**job, "job_id": "broken", "last_ok": False, "last_error": "exit code 3", "last_returncode": 3},
+            {**job, "job_id": "busy", "running": {"since": 1796526000, "node_id": "phone-a"}},
+            {**job, "job_id": "new", "last_run_ts": 0, "last_ok": None, "last_returncode": None, "last_node_id": ""}]}
+        self.page.evaluate("loadWave2ResilienceSection()")
+        rows = self.page.locator("#ops-cron-jobs > div")
+        expect(rows).to_have_count(4)
+        self.assertEqual(rows.locator(".pill").all_text_contents(), ["OK", "Failed", "Running", "Not run yet"])
+        self.assertEqual(rows.nth(0).locator("pre").text_content(), "<img src=x onerror=alert(1)>")
+        self.assertIn("on phone-a: exit code 3", rows.nth(1).text_content())
+        self.page.evaluate("() => { const late = loadWave2ResilienceSection(); clearToken(true); return late; }")
+        self.assertEqual(rows.count(), 0)
+
     def test_page_comes_back_when_its_script_did_not_arrive(self):
         script = next(path for path in PAGE_FILES if path != "/")
         asked = []

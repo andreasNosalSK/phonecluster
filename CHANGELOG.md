@@ -405,6 +405,12 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Clusters with more than 32 phones:** `pc run --target all` reaches up to 128 phones at once, and phones that are silent delay new settings for the others less.
 - **Quieter databases:** while nobody uses them, QuestDB and Kafka need about half the processor time and write far less (QuestDB nothing instead of 2.4 MB a minute, Kafka 1 MB instead of 8.5). SurrealDB writes about a fifth less, and Kavita needs 294 MB of memory instead of 423. Your data is saved as before. Applies to each app at its next deploy.
 ### Fixed
+- **Scheduled jobs (`pc cron`) work now.** What was wrong:
+  - **Every command job failed** before it reached a phone. Commands now run on the chosen phone with a time limit, and `pc cron list` and the dashboard show exit code, output and time of the last run.
+  - **Most built-in jobs did nothing and reported success.** `backup_verify`, `storage_audit`, `digest_audit` and `standby_sync` now do their work, `health_check` looks at every phone in service, and a job that cannot do its work says why. If you scheduled `standby_sync` or `backup_verify` earlier, it had no effect until now.
+  - **A running dashboard ignored jobs added with `pc cron`** and deleted them at its next save. It now sees them within seconds, and changes from both sides are kept. A damaged `cron.json` is no longer replaced by an empty one.
+  - A slow job no longer holds up health checks, and a job that is still running is not started again, not even after a restart of the Master.
+  - Commands such as `pc status` no longer start scheduled jobs; only the dashboard does. Jobs due during a power cut wait until the power is back.
 - **Encrypted backups from another OpenSSL version:** a backup encrypted on Debian 11 (OpenSSL 1.1) could not be opened on a newer system, or the other way round, for example on a new Master. All combinations open now, including backups made before this fix.
 - **A port relay could stop for good** after one failed connection or when the Master ran out of open files, while it was still shown as running. It now pauses for a moment and goes on. The same goes for the HTTPS names.
 - **Dashboard:** the keyboard focus in the backup table and above the cluster map no longer gets lost at a refresh.
