@@ -94,13 +94,27 @@ echo "  AdGuard     : $([[ "${WITH_ADGUARD}" -eq 1 ]] && echo "YES (Native binar
 echo "  Firewall    : $([[ "${WITH_FIREWALL}" -eq 1 ]] && echo "YES (nftables LAN-only)" || echo "Skip (pass --with-firewall to add)")"
 echo "============================================================"
 
-# 1. Core packages (lightweight, zero Docker bloat)
-apt-get update -qq
+# 1. Core packages (lightweight, zero Docker bloat). Nothing is fetched when they are all there.
 PKGS=(python3 openssh-client curl ca-certificates openssl)  # openssl: the local worker's pinned TLS certificate
 if [[ "${WITH_FIREWALL}" -eq 1 ]]; then
   PKGS+=(nftables)
 fi
-apt-get install -y -qq "${PKGS[@]}"
+has_packages() {
+  local installed
+  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "$@" 2>/dev/null | grep -cx installed || true)"
+  [[ "${installed}" -eq $# ]]
+}
+if has_packages "${PKGS[@]}"; then
+  echo "[OK] Packages are already installed: ${PKGS[*]}"
+else
+  echo "Installing packages (${PKGS[*]}). On a Raspberry Pi this can take a few minutes..."
+  export DEBIAN_FRONTEND=noninteractive
+  dpkg --configure -a < /dev/null || true  # after a power cut during an installation, apt refuses all work until this has run
+  if ! { apt-get update -qq && apt-get install -y -qq --fix-broken "${PKGS[@]}"; }; then
+    echo "Error: the packages could not be installed. Check the internet connection and run this again: it continues where it stopped." >&2
+    exit 1
+  fi
+fi
 
 # 2. Global `pc` & `phonecluster` CLI wrapper
 cat > /usr/local/bin/phonecluster <<EOF
@@ -154,8 +168,16 @@ if [[ "${ENABLE_GATEWAY}" -eq 1 ]]; then
     --config "${CFG_PATH}" gateway --enable --mode allowlist
 fi
 
-# Detect Master node ID from cluster.json (supports pre-existing custom Master node IDs)
-MASTER_NODE_ID="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); n=next((x for x in c["nodes"] if x.get("role")=="master"), c["nodes"][0]); print(n["id"])' "${CFG_PATH}" 2>/dev/null || echo "node0")"
+# Read the Master's node ID (it may have been changed) and the ports from cluster.json
+read -r MASTER_NODE_ID DASH_PORT GW_ENABLED_CFG GW_PORT_CFG <<< "$(python3 - "${CFG_PATH}" <<'PY' 2>/dev/null || echo "node0 8080 0 8888"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    cfg = json.load(fh)
+node = next((n for n in cfg["nodes"] if n.get("role") == "master"), cfg["nodes"][0])
+gateway = cfg.get("gateway") or {}
+print(node["id"], int(cfg.get("dashboard_port", 8080)), 1 if gateway.get("enabled") else 0, int(gateway.get("port", 8888)))
+PY
+)"
 if [[ ! "${MASTER_NODE_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; then
   MASTER_NODE_ID="node0"
 fi
@@ -209,34 +231,33 @@ systemctl restart phonecluster-worker.service phonecluster-master.service
 wait_tcp_port() {
   local _port="$1"
   local _label="$2"
-  local _max_attempts="${3:-20}"
-  local _i=0
-  while [[ "${_i}" -lt "${_max_attempts}" ]]; do
-    if python3 -c "import socket, sys; s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=0.5); s.close()" "${_port}" 2>/dev/null; then
+  local _max_sec="${3:-60}"  # the first start on a small Pi compiles all code
+  local _end=$((SECONDS + _max_sec))
+  echo "Waiting for the ${_label} to start (up to ${_max_sec} s)..."
+  while [[ "${SECONDS}" -lt "${_end}" ]]; do
+    if (exec 3<> "/dev/tcp/127.0.0.1/${_port}") 2>/dev/null; then
       echo "[OK] ${_label} listening on 127.0.0.1:${_port}"
       return 0
     fi
-    sleep 0.5
-    _i=$((_i + 1))
+    sleep 0.2
   done
-  echo "[WARN] ${_label} did not answer on 127.0.0.1:${_port} within $((_max_attempts / 2))s (check: journalctl -u phonecluster-master -n 30)" >&2
+  echo "[WARN] ${_label} did not answer on 127.0.0.1:${_port} within ${_max_sec} s (check: journalctl -u phonecluster-master -n 30)" >&2
   return 1
 }
 
-DASH_PORT="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print(int(c.get("dashboard_port", 8080)))' "${CFG_PATH}" 2>/dev/null || echo "8080")"
-GW_ENABLED_CFG="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print("1" if (c.get("gateway") or {}).get("enabled") else "0")' "${CFG_PATH}" 2>/dev/null || echo "0")"
-GW_PORT_CFG="$(python3 -c 'import json, sys; c=json.load(open(sys.argv[1], encoding="utf-8")); print(int((c.get("gateway") or {}).get("port", 8888)))' "${CFG_PATH}" 2>/dev/null || echo "8888")"
-
-wait_tcp_port "${DASH_PORT}" "Master Dashboard" 20 || true
+wait_tcp_port "${DASH_PORT}" "Master Dashboard" || true
 if [[ "${ENABLE_GATEWAY}" -eq 1 || "${GW_ENABLED_CFG}" == "1" ]]; then
-  wait_tcp_port "${GW_PORT_CFG}" "Master Network Guard" 20 || true
+  wait_tcp_port "${GW_PORT_CFG}" "Master Network Guard" || true
 fi
 echo "[OK] Installed & restarted phonecluster-worker.service + phonecluster-master.service (http://${MASTER_IP}:${DASH_PORT})"
 
 # 5. Optional: Native AdGuard Home (NO Docker required — single ~12 MB Go binary!)
 if [[ "${WITH_ADGUARD}" -eq 1 ]]; then
-  if [[ -x /opt/AdGuardHome/AdGuardHome ]]; then
+  if [[ -x /opt/AdGuardHome/AdGuardHome ]] && [[ -e /etc/systemd/system/AdGuardHome.service || -e /etc/init.d/AdGuardHome ]]; then
     echo "[OK] Native AdGuard Home already installed at /opt/AdGuardHome/AdGuardHome"
+  elif [[ -x /opt/AdGuardHome/AdGuardHome ]]; then
+    echo "AdGuard Home is there but not set up as a service (an earlier start was cut off?). Finishing that..."
+    /opt/AdGuardHome/AdGuardHome -s install
   else
     echo "Installing native AdGuard Home (pinned release with SHA-256 verification)..."
     AGH_VERSION="${ADGUARD_VERSION:-v0.107.56}"
@@ -248,14 +269,18 @@ if [[ "${WITH_ADGUARD}" -eq 1 ]]; then
     esac
     AGH_ASSET="AdGuardHome_linux_${AGH_ARCH}.tar.gz"
     AGH_BASE="https://github.com/AdguardTeam/AdGuardHome/releases/download/${AGH_VERSION}"
-    AGH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pc-adguard.XXXXXX")"
+    mkdir -p /opt
+    AGH_TMP="$(mktemp -d /opt/.pc-adguard.XXXXXX)"  # next to its destination, so the finished program is moved there whole
+    AGH_GET=(curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 20 --speed-limit 1 --speed-time 30)
+    set +e  # for `$?` below; `( ... ) || ...` would switch `set -e` off inside, and with it the checksum's verdict
     (
+      set -e
       trap 'rm -rf -- "${AGH_TMP}"' EXIT
-      curl -fsSL -o "${AGH_TMP}/${AGH_ASSET}" "${AGH_BASE}/${AGH_ASSET}"
+      "${AGH_GET[@]}" -o "${AGH_TMP}/${AGH_ASSET}" "${AGH_BASE}/${AGH_ASSET}"
       if [[ -n "${ADGUARD_SHA256:-}" ]]; then
         AGH_SHA="${ADGUARD_SHA256}"
       else
-        curl -fsSL -o "${AGH_TMP}/checksums.txt" "${AGH_BASE}/checksums.txt"
+        "${AGH_GET[@]}" -o "${AGH_TMP}/checksums.txt" "${AGH_BASE}/checksums.txt"
         AGH_SHA="$(awk -v f="./${AGH_ASSET}" -v f2="${AGH_ASSET}" '$2 == f || $2 == f2 || $2 == ("*" f2) { print $1; exit }' "${AGH_TMP}/checksums.txt")"
       fi
       if [[ ! "${AGH_SHA:-}" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -263,10 +288,18 @@ if [[ "${WITH_ADGUARD}" -eq 1 ]]; then
         exit 1
       fi
       printf '%s  %s\n' "${AGH_SHA}" "${AGH_TMP}/${AGH_ASSET}" | sha256sum -c - >/dev/null
+      tar -xzf "${AGH_TMP}/${AGH_ASSET}" -C "${AGH_TMP}"
+      sync
       mkdir -p /opt/AdGuardHome
-      tar -xzf "${AGH_TMP}/${AGH_ASSET}" -C /opt
+      mv -f "${AGH_TMP}/AdGuardHome"/* /opt/AdGuardHome/
       /opt/AdGuardHome/AdGuardHome -s install
     )
+    AGH_RC=$?
+    set -e
+    if [[ "${AGH_RC}" -ne 0 ]]; then
+      echo "Error: AdGuard Home was not installed (see above). The Master itself is ready; run this again to add AdGuard Home." >&2
+      exit 1
+    fi
   fi
   echo "[OK] Open AdGuard Home setup wizard at: http://${MASTER_IP}:3000"
   echo "     Then paste DNS rewrites from: pc net-audit --adguard"
@@ -294,7 +327,7 @@ echo
 echo "============================================================"
 echo "  Raspberry Pi / Debian Master Ready!"
 echo "============================================================"
-echo "  Web Control Center : http://${MASTER_IP}:8080"
+echo "  Web Control Center : http://${MASTER_IP}:${DASH_PORT}"
 echo "  Show Unlock Token  : pc token"
 echo "  Pair Phone Workers : pc pair   (then run 'pc join' on each phone)"
 echo "  Network Audit      : pc net-audit"

@@ -338,6 +338,18 @@ check_cgroup_v2_status() {
   fi
 }
 
+# Whether every package is installed and was asked for by name, so that apk keeps it. `apk add` would download the
+# package lists even then.
+apk_has_packages() {
+  _count=0
+  for _pkg in ${APK_PKGS}; do
+    grep -qxF "${_pkg}" /etc/apk/world 2>/dev/null || return 1
+    _count=$((_count + 1))
+  done
+  # shellcheck disable=SC2086
+  [ "$(apk info -e ${APK_PKGS} 2>/dev/null | grep -c .)" -eq "${_count}" ]
+}
+
 check_native_docker_status() {
   printf '[Docker Flavor] Verifying standard non-Snap Docker detection...\n'
   _docker_path="$(command -v docker 2>/dev/null || true)"
@@ -452,9 +464,14 @@ else
     printf 'Error: apk package manager not found. Run this script on postmarketOS / Nura / Alpine Linux.\n' >&2
     exit 1
   fi
+  if apk_has_packages; then
+    printf '  [OK] All packages are already installed.\n'
   # Intentional word splitting of validated static package list
   # shellcheck disable=SC2086
-  apk add --no-cache ${APK_PKGS}
+  elif ! apk add --no-cache ${APK_PKGS}; then
+    printf 'Error: the packages could not be installed. Check the internet connection and the free storage, then run this again.\n' >&2
+    exit 1
+  fi
 fi
 printf '\n'
 

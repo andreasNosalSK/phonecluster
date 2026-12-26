@@ -37,8 +37,10 @@ Implements a single deterministic pipeline (`run_onboard`) covering:
 from __future__ import annotations
 
 import copy
+import glob
 import hashlib
 import hmac
+import http.client
 import inspect
 import ipaddress
 import json
@@ -49,18 +51,19 @@ import shlex
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Optional, Sequence, Union
 
 from .auth import build_signed_auth_headers
 from .config import (
+    exclusive_file_lock,
     DEFAULT_CONFIG_PATH,
     DEFAULT_SSH_PORT,
     DEFAULT_WORKER_PORT,
@@ -2171,14 +2174,15 @@ def _find_local_checksums(directory: Path, apk_name: str) -> Optional[str]:
     return None
 
 
-def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+@contextmanager
+def _http_open(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, offset: int = 0) -> Iterator[Any]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError(f"Refusing non-HTTPS APK/release download URL: {url!r}")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "PhoneCluster-Onboard/1.0", "Accept": "application/vnd.github+json"},
-    )
+    headers = {"User-Agent": "PhoneCluster-Onboard/1.0", "Accept": "application/vnd.github+json"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    req = urllib.request.Request(url, headers=headers)
     opener = http_opener if http_opener is not None else urllib.request.build_opener()
     with opener.open(req, timeout=timeout) as resp:
         if hasattr(resp, "geturl"):
@@ -2189,6 +2193,62 @@ def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: f
                     raise ValueError(
                         f"Refusing HTTPS->non-HTTPS redirect downgrade for {url!r} -> {final_url!r}"
                     )
+        yield resp
+
+
+def _http_download(
+    url: str,
+    part: Path,
+    *,
+    http_opener: Optional[Any] = None,
+    max_bytes: int = 128 * 1024 * 1024,
+) -> None:
+    """Download `url` to `part`. What an interrupted download left there is kept and continued, also by a later start.
+
+    The caller must compare the checksum: only that shows that all pieces belong to the same file.
+    """
+    attempts = 5
+    for attempt in range(1, attempts + 1):
+        fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "r+b") as fh:
+            offset = fh.seek(0, os.SEEK_END)
+            try:
+                with _http_open(url, http_opener=http_opener, timeout=30.0, offset=offset) as resp:
+                    headers = getattr(resp, "headers", None) or {}
+                    content_range = str(headers.get("Content-Range") or "")
+                    if offset and not (getattr(resp, "status", 200) == 206 and content_range.startswith(f"bytes {offset}-")):
+                        offset = 0  # this server sends the whole file again
+                        fh.seek(0)
+                        fh.truncate()
+                    length = str(headers.get("Content-Length") or "")
+                    size = offset
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            raise ValueError(f"Downloaded payload from {url} exceeded {max_bytes} byte limit")
+                        fh.write(chunk)
+                    if length.isdigit() and size < offset + int(length):
+                        raise ConnectionError(f"the connection ended after {size} bytes")
+                fh.flush()
+                os.fsync(fh.fileno())
+                return
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code == 416:  # nothing follows what is here: it is complete (the checksum will tell), or wrong
+                    return
+                if exc.code < 500 or attempt == attempts:
+                    raise
+            except (OSError, http.client.HTTPException) as exc:  # Wi-Fi dropped, or nothing arrived for 30 seconds
+                if attempt == attempts:
+                    raise OSError(f"the download stopped ({exc}). Run this again: it continues where it stopped") from exc
+        time.sleep(3.0)
+
+
+def _http_fetch_bytes(url: str, *, http_opener: Optional[Any] = None, timeout: float = 30.0, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+    with _http_open(url, http_opener=http_opener, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"Downloaded payload from {url} exceeded {max_bytes} byte limit")
@@ -2296,33 +2356,32 @@ def resolve_cached_apk(
         raise ValueError(f"Release for '{asset_name}' is missing a SHA-256 checksum asset; refusing unverified download.")
 
     checksums_text = _http_fetch_bytes(ck_url, http_opener=http_opener, timeout=20.0, max_bytes=512 * 1024).decode("utf-8", errors="replace")
-    apk_bytes = _http_fetch_bytes(dl_url, http_opener=http_opener, timeout=120.0)
-
     effective_cache.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{asset_name}.", suffix=".tmp", dir=str(effective_cache))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(apk_bytes)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if not verify_apk_sha256(tmp_path, checksums_text, asset_name):
-            raise ValueError(
-                f"SHA-256 checksum verification FAILED for downloaded APK '{asset_name}'; discarding file."
-            )
-        digest = _compute_file_sha256(tmp_path)
-        dest_apk = effective_cache / asset_name
-        if dest_apk.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink APK path: {dest_apk}")
-        os.chmod(tmp_path, 0o644)
-        os.replace(str(tmp_path), str(dest_apk))
+    dest_apk = effective_cache / asset_name
+    if dest_apk.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink APK path: {dest_apk}")
+    tmp_path = effective_cache / f".{asset_name}.part"
+    with exclusive_file_lock(effective_cache / ".download.lock"):  # two commands must not write one file together
+        if not verify_apk_sha256(dest_apk, checksums_text, asset_name):  # unless the other command has just finished it
+            for entry in effective_cache.glob(f".{glob.escape(asset_name.split('_', 1)[0])}_*.part"):
+                if entry.name != tmp_path.name:
+                    entry.unlink(missing_ok=True)  # an older version that will never be finished
+            try:
+                _http_download(dl_url, tmp_path, http_opener=http_opener)  # tens of MB: written as they arrive
+                if not verify_apk_sha256(tmp_path, checksums_text, asset_name):
+                    raise ValueError(
+                        f"SHA-256 checksum verification FAILED for downloaded APK '{asset_name}'; discarding file."
+                    )
+            except ValueError:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            os.chmod(tmp_path, 0o644)
+            os.replace(str(tmp_path), str(dest_apk))
+        digest = _compute_file_sha256(dest_apk)
         sidecar = effective_cache / f"{asset_name}.sha256"
         if not sidecar.is_symlink():
             sidecar.write_text(f"{digest}  {asset_name}\n", encoding="utf-8")
             os.chmod(sidecar, 0o644)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
     return {
         "ok": True,
@@ -2436,6 +2495,42 @@ def _validate_ssh_public_key(public_key: str) -> str:
     return clean
 
 
+_TERMUX_PACKAGES = "python openssl-tool openssh termux-api"
+
+
+def _termux_mirror_script(mirror: str) -> str:
+    """Commands that make `mirror` the only server for Termux packages ($PREFIX must be set)."""
+    if not mirror:
+        return ""
+    # A newer Termux names its server in main.sources. With both files, all package lists would be downloaded twice.
+    return (
+        'mkdir -p "$PREFIX/etc/apt"\n'
+        'if [ -f "$PREFIX/etc/apt/sources.list.d/main.sources" ]; then\n'
+        f'  sed -i "s#^URIs:.*#URIs: {mirror}#" "$PREFIX/etc/apt/sources.list.d/main.sources"\n'
+        "else\n"
+        f"  printf 'deb {mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"\n"
+        "fi\n"
+    )
+
+
+def _termux_packages_script() -> str:
+    """Commands for Termux that upgrade it and install what the worker needs, or do nothing if that is all there.
+
+    The status is 0 only if every package is installed. After an interruption the next run continues.
+    """
+    opts = "-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Get::Fix-Broken=true"
+    wanted = len(_TERMUX_PACKAGES.split())
+    return (
+        "export DEBIAN_FRONTEND=noninteractive\n"
+        f"if [ \"$(dpkg-query -W -f='${{db:Status-Status}}\\n' {_TERMUX_PACKAGES} 2>/dev/null | grep -cx installed)\" != {wanted} ]; then\n"
+        "  # If the phone went off during an installation, apt refuses all work until dpkg has finished it.\n"
+        "  dpkg --force-confdef --force-confold --configure -a </dev/null || true\n"
+        # apt-get and not pkg, which would test the mirrors again and might leave the one chosen with --termux-mirror.
+        f"  apt-get update </dev/null && apt-get upgrade {opts} </dev/null && apt-get install {opts} {_TERMUX_PACKAGES} </dev/null\n"
+        "fi\n"
+    )
+
+
 def render_unrooted_termux_bootstrap_script(
     node_id: str,
     public_key: str,
@@ -2447,7 +2542,6 @@ def render_unrooted_termux_bootstrap_script(
     clean_id = validate_onboard_node_id(node_id)
     clean_mirror = validate_termux_mirror(termux_mirror)
     clean_pub = _validate_ssh_public_key(public_key) if public_key else ""
-    pkgs = "python openssl-tool openssh termux-api tsu" if rooted else "python openssl-tool openssh termux-api"
     boot_script = render_termux_boot_script(clean_id)
 
     lines: list[str] = [
@@ -2456,22 +2550,18 @@ def render_unrooted_termux_bootstrap_script(
         '[ -d /data/data/com.termux ] || { echo "ERROR: Run inside Termux on the phone, not on the Linux Master."; exit 1; }',
         "set -eu",
         "",
-        "export DEBIAN_FRONTEND=noninteractive",
+        _termux_mirror_script(clean_mirror)
+        + "termux_packages() {\n"
+        + _termux_packages_script()
+        + "}\n"
+        + 'echo "Installing packages. The first time this takes several minutes: keep Termux open."\n'
+        + "termux_packages || {\n"
+        + '  echo "ERROR: Not all packages were installed. Check the Wi-Fi, then run this script again: it continues where it stopped."\n'
+        + "  exit 1\n"
+        + "}\n",
     ]
-    if clean_mirror:
-        lines.extend(
-            [
-                "# Configure custom Termux APT mirror",
-                'mkdir -p "$PREFIX/etc/apt"',
-                f"printf 'deb {clean_mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"",
-            ]
-        )
     lines.extend(
         [
-            "apt-get update -y",
-            'apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"',
-            f"pkg install -y {pkgs}",
-            "",
             'mkdir -p "$HOME/.ssh" "$HOME/.termux/boot" "$HOME/phonecluster/logs"',
             'chmod 700 "$HOME/.ssh"',
         ]
@@ -2554,12 +2644,7 @@ def _inject_rooted_termux_ssh_and_boot(
         timeout=30.0,
     )
 
-    mirror_cmd = ""
-    if clean_mirror:
-        mirror_cmd = (
-            'mkdir -p "$PREFIX/etc/apt"\n'
-            f"printf 'deb {clean_mirror} stable main\\n' > \"$PREFIX/etc/apt/sources.list\"\n"
-        )
+    mirror_cmd = _termux_mirror_script(clean_mirror)
 
     pub_block = ""
     if clean_pub:
@@ -2589,12 +2674,7 @@ def _inject_rooted_termux_ssh_and_boot(
         "PATH=/data/data/com.termux/files/usr/bin:/system/bin "
         "DEBIAN_FRONTEND=noninteractive; "
     )
-    termux_pkg_cmd = (
-        termux_env_prefix
-        + "apt-get update -y && "
-        + 'apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && '
-        + "pkg install -y python openssl-tool openssh termux-api tsu"
-    )
+    termux_pkg_cmd = termux_env_prefix + "\n" + _termux_packages_script()
     termux_sshd_start_cmd = (
         termux_env_prefix
         + "(pkill -x sshd >/dev/null 2>&1 || true); sshd"
@@ -2614,7 +2694,7 @@ def _inject_rooted_termux_ssh_and_boot(
         f"{pub_block}"
         f"{mirror_cmd}"
         f"{chown_block}"
-        f"{run_as_prefix}{shlex.quote(termux_pkg_cmd)}\n"
+        f"{run_as_prefix}{shlex.quote(termux_pkg_cmd)} </dev/null\n"  # stdin is the rest of this script
         'SSHD_CFG="$PREFIX/etc/ssh/sshd_config"\n'
         'mkdir -p "$PREFIX/etc/ssh"\n'
         'if [ -f "$SSHD_CFG" ]; then\n'
@@ -2630,7 +2710,13 @@ def _inject_rooted_termux_ssh_and_boot(
         f"{run_as_prefix}{shlex.quote(termux_sshd_start_cmd)}\n"
     )
 
-    proc = helpers.adb_run_root(clean_serial, root_script, timeout=180.0, cmd_runner=cmd_runner)
+    try:
+        # Slow Wi-Fi and an old phone can need many minutes. Stopping early would cut an installation in half.
+        proc = helpers.adb_run_root(clean_serial, root_script, timeout=1800.0, cmd_runner=cmd_runner)
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess([], 124, "", "The packages were not installed within 30 minutes. Check the phone's Wi-Fi")
+    if proc.returncode != 0:
+        proc.stderr = f"{(proc.stderr or proc.stdout or '').strip()[-200:]} (run the same command again: it continues where it stopped)"
     return {
         "ok": proc.returncode == 0 and bool(boot_res.get("ok", True)),
         "dry_run": False,
@@ -2798,12 +2884,17 @@ def _run_tier2_debian_upgrade(
         f"  bash {shlex.quote(remote_setup_path)} --dir {shlex.quote(clean_chroot)}\n"
         "fi\n"
     )
-    setup_proc = helpers.adb_run_root(
-        clean_serial,
-        tier2_root_script,
-        timeout=600.0,
-        cmd_runner=cmd_runner,
-    )
+    try:
+        # Downloads and unpacks about 90 MB: slow Wi-Fi and an old phone can need more than the ten minutes this once had.
+        setup_proc = helpers.adb_run_root(
+            clean_serial,
+            tier2_root_script,
+            timeout=1800.0,
+            cmd_runner=cmd_runner,
+        )
+    except subprocess.TimeoutExpired:
+        setup_proc = subprocess.CompletedProcess(
+            [], 124, "", "not finished within 30 minutes. Run the same command again: it continues where it stopped")
     if setup_proc.returncode != 0:
         return {
             "ok": False,
@@ -3344,6 +3435,8 @@ def run_onboard(
                 if pkg_name in installed_pkgs and clean_apk_dir is None:
                     apk_results[app_kind] = {"ok": True, "already_installed": True, "package": pkg_name}
                     continue
+                if not is_dry_run:
+                    _emit(f"  Getting the {app_kind} app for the phone (downloaded once, then kept for the next phones)...")
                 apk_res = resolve_cached_apk(
                     app_kind,
                     abi=abi,
@@ -3385,6 +3478,8 @@ def run_onboard(
             stage3["termux_boot_script"] = render_termux_boot_script(allocated_id)
 
             if effective_has_root and target_serial:
+                if not is_dry_run:
+                    _emit("  Installing packages on the phone. The first time this takes several minutes...")
                 inj = _inject_rooted_termux_ssh_and_boot(
                     target_serial,
                     allocated_id,
@@ -3917,7 +4012,7 @@ def run_onboard(
                 )
         stages["stage6_tier2_chroot"] = t2_res
     elif strategy["install_tier2_chroot"] and effective_has_root and target_serial:
-        _emit(f"[Stage 6] Upgrading '{allocated_id}' to Tier 2 Debian 13 ARM64 chroot...")
+        _emit(f"[Stage 6] Upgrading '{allocated_id}' to Tier 2 Debian 13 ARM64 chroot (downloads about 90 MB, takes several minutes)...")
         t2_res = _run_tier2_debian_upgrade(
             target_serial,
             chroot_path=legacy_chroot,

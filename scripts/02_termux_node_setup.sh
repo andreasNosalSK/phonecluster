@@ -67,23 +67,40 @@ if [[ "${PREFIX:-}" != *"com.termux"* ]]; then
   echo "Warning: This script is intended for Termux on Android (PREFIX does not look like Termux)." >&2
 fi
 
-# install.sh has normally installed these moments ago, and `pkg install` is slow on a phone even with nothing to do.
-install_missing() {
+PACKAGES=(openssh termux-api python jq tmux git openssl-tool)  # openssl-tool: the worker's pinned TLS certificate
+if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
+  PACKAGES+=(clang cmake make distcc openmpi htop)
+fi
+
+has_packages() {
   local installed
-  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "$@" 2>/dev/null | grep -cx installed || true)"
-  [[ "${installed}" -eq $# ]] || pkg install -y "$@"
+  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "${PACKAGES[@]}" 2>/dev/null | grep -cx installed || true)"
+  [[ "${installed}" -eq "${#PACKAGES[@]}" ]]
 }
 
 if [[ "${BOOT_ONLY}" -eq 0 ]]; then
-  echo "[1/4] Updating Termux packages and installing core cluster dependencies..."
-  export DEBIAN_FRONTEND=noninteractive
-  pkg upgrade -y -o Dpkg::Options::="--force-confold"  # refreshes the package index itself, like `pkg update`
-  # openssl-tool provides the `openssl` command the worker uses to create its pinned TLS certificate
-  install_missing openssh termux-api python jq tmux git openssl-tool
-
-  if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
-    echo "[1b/4] Installing native ARM64 compute & compiler toolchain..."
-    install_missing clang cmake make distcc openmpi htop
+  # install.sh sets PHONECLUSTER_PACKAGES_READY when it has upgraded and installed everything a moment ago.
+  if [[ "${PHONECLUSTER_PACKAGES_READY:-}" == "1" ]] && has_packages; then
+    echo "[1/4] Termux packages are ready."
+  else
+    echo "[1/4] Updating Termux packages and installing core cluster dependencies..."
+    export DEBIAN_FRONTEND=noninteractive
+    PKG_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Get::Fix-Broken=true)
+    # If the phone went off while packages were being installed, apt refuses all work until this has run.
+    dpkg --force-confdef --force-confold --configure -a < /dev/null || true
+    if ! pkg upgrade "${PKG_OPTS[@]}" < /dev/null; then  # fetches the package lists itself, like `pkg update`
+      if ! has_packages; then
+        echo "Error: the Termux packages could not be updated. Check the internet connection, then run this again: it" >&2
+        echo "  continues where it stopped. If it fails again, choose another server with: termux-change-repo" >&2
+        exit 1
+      fi
+      echo "Warning: Termux was not updated (no internet?). Everything needed is installed, so the setup continues." >&2
+    fi
+    if ! has_packages && ! pkg install "${PKG_OPTS[@]}" "${PACKAGES[@]}" < /dev/null; then
+      echo "Error: not all packages could be installed. Check the internet connection and the free storage, then run" >&2
+      echo "  this again: it continues where it stopped." >&2
+      exit 1
+    fi
   fi
 
   echo "[2/4] Ensuring SSH daemon (port 8022) is ready..."
