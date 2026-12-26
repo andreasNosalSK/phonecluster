@@ -360,7 +360,7 @@ class TestMqtt(_HubCase):
         self.assertTrue(_wait_for(lambda: "pm2_5" in announced()))
         self.assertNotIn("hcho_ppb", announced())
         hub.ingest({"pm2_5": 900})
-        self.assertTrue(_wait_for(lambda: '"pm2_5"' in "".join(self.broker.got("phonecluster/aq/state"))))
+        self.assertTrue(_wait_for(lambda: "pm2_5" in json.loads(self.broker.got("phonecluster/aq/state")[-1])["fused_metrics"]))
         order = [t if t != "phonecluster/aq/state" else f"{t} {'pm2_5' in json.loads(b)['fused_metrics']}" for _k, t, b in self.broker.messages]
         self.assertLess(order.index("homeassistant/sensor/phonecluster_aq/pm2_5/config"), order.index("phonecluster/aq/state True"))
 
