@@ -53,7 +53,12 @@ class Engine:
     def __call__(self, argv, **kw):
         verb, last = argv[1], argv[-1]
         out = SimpleNamespace(returncode=0, stdout="c0ffee", stderr="")
-        if verb == "image":
+        if verb == "image" and argv[2] == "rm":
+            self.calls.append(f"image {' '.join(argv[2:])}")
+            if any(c["image"] == last for c in self.containers.values()):
+                return SimpleNamespace(returncode=1, stdout="", stderr="image is in use")
+            self.here.discard(last)
+        elif verb == "image":
             out.returncode = 0 if last in self.here else 1
         elif verb == "pull":
             self.calls.append(f"pull {last}")

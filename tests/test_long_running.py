@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -168,6 +169,46 @@ class AppLogTests(unittest.TestCase):
         self.assertEqual(self.logs(), everything)
         self.sup.drop_logs_of_removed_apps()
         self.assertEqual(self.logs(), everything - {*self.LOGS})
+
+
+class OldImageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.phone = upgrades.WorkerTests()
+        self.addCleanup(self.phone.doCleanups)
+        self.phone.setUp()
+        self.eng, self.sup, self.now = self.phone.eng, self.phone.sup, self.phone.first()
+
+    def upgrade(self, version: int, code: int = 200) -> None:
+        new = f"{version:032x}"
+        self.assertEqual(self.phone.upgrade(f"web:{version}", self.now, new)[0], code)
+        self.now = new
+        for thread in threading.enumerate():
+            if thread.name == "old-image":
+                thread.join(10)
+
+    def test_a_phone_keeps_the_running_version_and_the_one_to_go_back_to(self) -> None:
+        self.upgrade(2)
+        self.assertEqual(self.eng.here, {"web:1", "web:2"})
+        for version in range(3, 8):
+            self.upgrade(version)
+            self.assertEqual(self.eng.here, {f"web:{version - 1}", f"web:{version}"})
+        self.assertFalse([c for c in self.eng.calls if "force" in c or " -f" in c])
+
+    def test_an_image_that_something_else_uses_stays(self) -> None:
+        self.sup.deploy_service({**upgrades.payload("web:1"), "name": "second"})
+        self.upgrade(2)
+        self.upgrade(3)
+        self.assertNotIn("image rm web:1", self.eng.calls)
+        self.eng.containers["by-hand"] = {"image": "web:2"}
+        self.upgrade(4)
+        self.assertIn("image rm web:2", self.eng.calls)
+        self.assertEqual(self.eng.here, {"web:1", "web:2", "web:3", "web:4"})
+
+    def test_a_version_that_does_not_start_deletes_nothing(self) -> None:
+        self.upgrade(2)
+        self.eng.behaviour["web:3"] = {"run_error": "no"}
+        self.upgrade(3, 500)
+        self.assertEqual(self.eng.here, {"web:1", "web:2", "web:3"})
 
 
 class BackupLeftoverTests(upgrades.MasterFixture):

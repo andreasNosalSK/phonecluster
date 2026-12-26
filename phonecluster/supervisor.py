@@ -2120,9 +2120,11 @@ class ServiceSupervisor:
                 except (OSError, ValueError) as exc:
                     return 507, {"error": f"Could not prepare destination directory: {exc}"}
 
+            replaced: ManagedService | None = None
             with self._lock:
                 self._services[name] = svc
                 if upgrade and existing is not None:
+                    replaced = self._previous.get(name)
                     self._previous[name] = existing
                 else:
                     self._previous.pop(name, None)
@@ -2148,6 +2150,9 @@ class ServiceSupervisor:
                 rec["kept_env"] = kept_env  # names only
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
+            if replaced is not None:
+                with contextlib.suppress(RuntimeError):  # the phone is short of processes
+                    threading.Thread(target=self._drop_image, args=(replaced.image,), name="old-image", daemon=True).start()
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
 
     @staticmethod
@@ -2882,6 +2887,30 @@ class ServiceSupervisor:
             pull.error = str(exc)
             pull.done.set()
         return pull
+
+    def _drop_image(self, image: str) -> None:
+        """Delete the image from before the last version, which nothing can go back to any more.
+
+        Otherwise each upgrade would cost the phone hundreds of megabytes for good. Without `--force` the engine
+        refuses while any container uses the image, also one that is not from PhoneCluster.
+        """
+        with self._lock:
+            wanted = {s.image for s in (*self._services.values(), *self._previous.values())}
+            if not image or image in wanted or image in self._pulls or image in self._prefetch_queue:
+                return
+        eng = self._container_engine()
+        if eng is None:
+            return
+        try:
+            res = self._cmd_runner(eng.argv(["image", "rm", image]), stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, errors="replace", timeout=300.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.info("Could not delete the old image %s: %s", image, exc)
+            return
+        if res.returncode == 0:
+            LOG.info("Deleted the image %s. Two newer versions of its app are on this phone", image)
+        else:
+            LOG.info("The old image %s stays: %s", image, (res.stderr or "").strip()[-200:])
 
     def _fetch_image(self, image: str) -> str:
         """Have `image` on this phone before a deploy goes on. Returns what went wrong ('' = it is here)."""
