@@ -419,6 +419,8 @@ def _setup(opts: SshSetupOptions, target: str, host: str, ssh: SshClient, say: P
             while not (ready := _docker_answers(cfg, node)) and time.monotonic() < deadline:
                 sleep(1.0)
             if ready:
+                cfg = load_config(cfg_path)  # installing Docker took minutes, and others may have saved something
+                node = cfg.get_node(node.id)
                 node.tier, node.pool = 3, "docker"
                 node.tags = [t for t in node.tags if not re.fullmatch(r"tier\d", t)] + ["tier3"]
                 save_config(cfg, cfg_path)

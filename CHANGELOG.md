@@ -436,6 +436,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **`pc apps move` and `pc node drain` finish by themselves while the dashboard runs.** They stopped halfway and left both copies running.
 - **The old copy of an app you removed stops** when its phone comes back. Interrupted restores are cleaned up, and offsite cleaning keeps one good copy of every earlier installation.
 - **Palworld, Satisfactory, Terraria, OpenTTD and Mindustry save when they are stopped.** Tried with the real servers, as were Valheim, Project Zomboid, Minecraft and Factorio, which already did. OpenTTD and Mindustry go on with the last game instead of beginning a new one. A Satisfactory server that a player claimed needs `SATISFACTORY_ADMIN_PASSWORD` for this.
+- **Pairing a phone works while the dashboard saves something.** `pc pair` ended with "changed on disk" then, most often right after the Master was installed.
 - **Docker apps without a health check keep running** when a phone's worker restarts, for example at every sync.
 - **`pc ssh-setup --docker` makes the phone a Docker phone.** Before, it never got Docker apps. Linux phones without Docker or a Debian folder run apps that have a Termux variant.
 - **An app deployed as `latest` never goes back to an older version.**

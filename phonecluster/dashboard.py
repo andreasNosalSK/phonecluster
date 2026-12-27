@@ -18839,6 +18839,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self.client_address[0], body, local_ip=local_ip
             )
             if status == HTTPStatus.OK:
+                if self.server.pairing_manager.config is not self.server.controller.config:
+                    self.server.maybe_reload_config()  # it was added to settings that were saved meanwhile
                 self.server.invalidate_live()
             self._send_json(status, data)
             return

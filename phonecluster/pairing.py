@@ -64,6 +64,7 @@ from .config import (
     format_host_port,
     generate_auth_token,
     is_loopback_or_unspecified_host,
+    load_config,
     normalize_host,
     save_config,
     validate_host,
@@ -85,6 +86,7 @@ LOG = logging.getLogger("phonecluster.pairing")
 
 _DIRECT_OPENER = build_direct_opener()
 _MAX_PAIR_RESP_BYTES = 128 * 1024
+_SAVE_ATTEMPTS = 4
 
 PAIR_SEARCH_TYPE = "phonecluster_pair_search_v1"
 PAIR_BEACON_TYPE = "phonecluster_pair_beacon_v1"
@@ -703,6 +705,62 @@ class PairingManager:
                 "expires_in_sec": max(0, int(s.expires_at - time.monotonic())),
             }
 
+    def _enroll_locked(self, details: dict[str, Any], about: str) -> NodeConfig:
+        """Add the phone to the config, or renew its entry, and save. Leaves the config as it was if that fails."""
+        client_ip = details["host"]
+        # If this exact non-loopback LAN worker IP was previously paired, rotate its token & refresh metadata.
+        # Never match ADB USB-hub workers (host=127.0.0.1) by loopback IP!
+        on_this_host = is_loopback_or_unspecified_host(client_ip)
+        existing = next(
+            (
+                n
+                for n in self.config.nodes
+                if normalize_host(n.host) == client_ip
+                and n.role != "master"
+                and n.adb is None
+                and (
+                    not on_this_host
+                    or ("usb-mode:adb" not in (n.tags or []) and n.worker_port == details["worker_port"])
+                )
+            ),
+            None,
+        )
+        before: dict[str, Any] = {}
+        if existing is not None:
+            changes = {**details, "ssh_user": details["ssh_user"] or existing.ssh_user, "notes": f"Re-paired {about}"}
+            # Pin only what this handshake attested; a phone without openssl stays unpinned.
+            if details["tls_fingerprint"]:
+                changes["legacy_http"] = False
+            before = {key: getattr(existing, key) for key in changes}
+            for key, value in changes.items():
+                setattr(existing, key, value)
+            node = existing
+        else:
+            existing_ids = {n.id for n in self.config.nodes}
+            idx = len(self.config.nodes)
+            while f"node{idx}" in existing_ids:
+                idx += 1
+            tier = details["tier"]
+            node = NodeConfig(
+                id=f"node{idx}",
+                role="worker",
+                weight=1.0,
+                tags=["worker", "paired", f"tier{tier}" if tier else "auto"],
+                notes=f"Securely paired {about}",
+                **details,
+            )
+            self.config.nodes.append(node)
+        if self.config_path is not None:
+            try:
+                save_config(self.config, self.config_path)
+            except Exception:
+                if existing is None:
+                    self.config.nodes.pop()
+                for key, value in before.items():
+                    setattr(node, key, value)
+                raise
+        return node
+
     def complete_pairing(
         self, client_ip: str, body: dict[str, Any], local_ip: str = ""
     ) -> tuple[int, dict[str, Any]]:
@@ -837,107 +895,27 @@ class PairingManager:
             if peer_pub in self._session.used_peer_pubs or client_proof in self._session.used_proofs:
                 return HTTPStatus.FORBIDDEN, {"error": "Replayed pairing proof rejected."}
 
-            # If this exact non-loopback LAN worker IP was previously paired, rotate its token & refresh metadata.
-            # Never match ADB USB-hub workers (host=127.0.0.1) by loopback IP!
-            if is_loopback_or_unspecified_host(client_ip):
-                existing = next(
-                    (
-                        n
-                        for n in self.config.nodes
-                        if normalize_host(n.host) == client_ip
-                        and n.role != "master"
-                        and n.adb is None
-                        and "usb-mode:adb" not in (n.tags or [])
-                        and n.worker_port == worker_port
-                    ),
-                    None,
-                )
-            else:
-                existing = next(
-                    (
-                        n
-                        for n in self.config.nodes
-                        if normalize_host(n.host) == client_ip and n.role != "master" and n.adb is None
-                    ),
-                    None,
-                )
-            prev_snapshot: tuple[Any, ...] | None = None
-            appended_new = False
-            if existing is not None:
-                prev_snapshot = (
-                    existing.host,
-                    existing.worker_port,
-                    existing.ssh_port,
-                    existing.ssh_user,
-                    existing.max_concurrency,
-                    existing.tier,
-                    existing.pool,
-                    existing.auth_token,
-                    existing.notes,
-                    existing.tls_fingerprint,
-                    existing.legacy_http,
-                )
-                existing.host = client_ip
-                existing.worker_port = worker_port
-                existing.ssh_port = ssh_port
-                existing.ssh_user = ssh_user or existing.ssh_user
-                existing.max_concurrency = max_conc
-                existing.tier = node_tier
-                existing.pool = node_pool
-                existing.auth_token = node_token
-                # Pin only what this handshake attested; a phone without openssl stays unpinned.
-                existing.tls_fingerprint = tls_fingerprint
-                if tls_fingerprint:
-                    existing.legacy_http = False
-                existing.notes = f"Re-paired ({os_env}, T{node_tier or '?'} {node_pool}, {cores}c, {mem_mb} MB RAM)"
-                assigned_node = existing
-            else:
-                existing_ids = {n.id for n in self.config.nodes}
-                idx = len(self.config.nodes)
-                while f"node{idx}" in existing_ids:
-                    idx += 1
-                assigned_node = NodeConfig(
-                    id=f"node{idx}",
-                    host=client_ip,
-                    role="worker",
-                    worker_port=worker_port,
-                    ssh_port=ssh_port,
-                    ssh_user=ssh_user,
-                    max_concurrency=max_conc,
-                    weight=1.0,
-                    tier=node_tier,
-                    pool=node_pool,
-                    tags=["worker", "paired", f"tier{node_tier}" if node_tier else "auto"],
-                    notes=f"Securely paired ({os_env}, T{node_tier or '?'} {node_pool}, {cores}c, {mem_mb} MB RAM)",
-                    auth_token=node_token,
-                    tls_fingerprint=tls_fingerprint,
-                )
-                self.config.nodes.append(assigned_node)
-                appended_new = True
-
-            if self.config_path is not None:
+            details = {
+                "host": client_ip, "worker_port": worker_port, "ssh_port": ssh_port, "ssh_user": ssh_user,
+                "max_concurrency": max_conc, "tier": node_tier, "pool": node_pool, "auth_token": node_token,
+                "tls_fingerprint": tls_fingerprint,
+            }
+            about = f"({os_env}, T{node_tier or '?'} {node_pool}, {cores}c, {mem_mb} MB RAM)"
+            for attempt in range(_SAVE_ATTEMPTS):
                 try:
-                    save_config(self.config, self.config_path)
+                    assigned_node = self._enroll_locked(details, about)
+                    break
+                except ConfigConflictError as exc:
+                    # Another part of PhoneCluster saved something since `pc pair` started. Add the phone to that.
+                    try:
+                        if self.config_path is None or attempt == _SAVE_ATTEMPTS - 1:
+                            raise exc
+                        self.config = load_config(self.config_path)
+                    except (OSError, ValueError, TypeError, KeyError) as err:
+                        LOG.error("Failed to save cluster config during pairing: %s", err)
+                        return HTTPStatus.CONFLICT, {"error": f"{err} Restart pairing on the Master."}
                 except Exception as exc:
-                    if existing is not None and prev_snapshot is not None:
-                        (
-                            existing.host,
-                            existing.worker_port,
-                            existing.ssh_port,
-                            existing.ssh_user,
-                            existing.max_concurrency,
-                            existing.tier,
-                            existing.pool,
-                            existing.auth_token,
-                            existing.notes,
-                            existing.tls_fingerprint,
-                            existing.legacy_http,
-                        ) = prev_snapshot
-                    elif appended_new:
-                        self.config.nodes.pop()
                     LOG.error("Failed to save cluster config during pairing: %s", exc)
-                    if isinstance(exc, ConfigConflictError):
-                        return HTTPStatus.CONFLICT, {"error": f"{exc} Restart pairing on the Master."}
                     return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to persist cluster config: {exc}"}
 
             self._session.used_peer_pubs.add(peer_pub)
