@@ -61,6 +61,12 @@ class Engine:
         elif args[0] == "inspect" and "--type" in args:
             if self.inspect_fails:
                 raise subprocess.TimeoutExpired(argv, 20)
+            template = args[args.index("--format") + 1]
+            if "{{.Id}}" in template and "{{if .State.Health}}" in template:
+                # The Docker command knows the field as .ID. With .Id it falls back to the plain JSON, where asking
+                # for a field that is not there is an error, and most containers have no Health.
+                out.returncode, out.stderr = 1, 'template: :1:168: executing "" at <.State.Health>: map has no entry for key "Health"'
+                return out
             for name in args[args.index("--format") + 2:]:
                 c = self.box.get(name)
                 if c is None:

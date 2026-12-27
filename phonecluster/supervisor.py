@@ -3487,7 +3487,7 @@ class ServiceSupervisor:
         eng = self._container_engine() if wanted else None
         if eng is None:
             return names
-        fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{json .Created}}|{{json .State.StartedAt}}|'
+        fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.ID}}|{{json .Created}}|{{json .State.StartedAt}}|'
                '{{index .Config.Labels "' + RUN_LABEL + '"}}|{{.Image}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}')
         try:
             res = self._cmd_runner(
