@@ -193,7 +193,8 @@ Turn on in `cluster.json` and the Master daemon backs up every app that keeps da
 each backup into a throwaway folder, and alerts when a backup fails or gets old. If a phone stays offline past a grace
 period (5 minutes and 3 missed polls by default, so reboots and Wi-Fi blips are ignored), apps without data move to
 another phone by themselves. Apps with data wait for you, with a one-command restore from the newest verified backup.
-When the phone comes back, its old copies are stopped before both can run.
+When the phone comes back, it may start its old copies. The Master stops them as soon as it reaches the phone, normally
+within half a minute, and keeps their data.
 
 ```json
 "backups":  {"enabled": true, "schedule": "daily", "at": "02:30", "retention": 7},
