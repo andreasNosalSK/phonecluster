@@ -36,6 +36,13 @@ class TestQuietWhileIdle(unittest.TestCase):
         # .NET's server garbage collector keeps one heap per CPU core; the workstation one keeps a single heap
         self.assertEqual(profile("kavita")["env_defaults"]["DOTNET_gcServer"], "0")
 
+    def test_solr_starts_with_a_small_heap(self) -> None:
+        # SOLR_HEAP sets the first and the largest size to the same value, and Solr's start script touches all of it.
+        # SOLR_JAVA_MEM sets them apart, but only counts while SOLR_HEAP is not set.
+        env = profile("solr")["adapters"]["tier3_docker"]["env"]
+        self.assertEqual(env["SOLR_JAVA_MEM"], "-Xms128m -Xmx512m")
+        self.assertNotIn("SOLR_HEAP", env)
+
 
 if __name__ == "__main__":
     unittest.main()
