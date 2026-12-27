@@ -820,7 +820,7 @@ def prepare_forgejo_runner(forgejo: Ctx) -> dict[str, str]:
     for argv in (["forgejo", "actions", "generate-runner-token"], ["forgejo", "forgejo-cli", "actions", "generate-runner-token"]):
         res = forgejo.exec(argv, user="git")
         lines = res.stdout.strip().splitlines()
-        if res.returncode == 0 and lines and re.fullmatch(r"[A-Za-z0-9]{20,}", lines[-1].strip()):
+        if res.returncode == 0 and lines and re.fullmatch(r"[A-Za-z0-9_-]{20,}", lines[-1].strip()):
             token = lines[-1].strip()
             break
     if not token:
