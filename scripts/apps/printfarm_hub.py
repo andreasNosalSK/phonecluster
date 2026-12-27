@@ -5345,7 +5345,10 @@ class PrintFarmHub:
         running = {job["job_id"] for job in self.prints.values() if job["job_id"]}
         for item in self.queue:
             jid = str(item.get("id") or "")
-            wanted = "printing" if jid in running else (results.get(jid, "unknown") if item.get("status") == "printing" else item.get("status"))
+            # Still waiting, but sent to a printer: the hub stopped during the start. It may have been printed, so it must not
+            # start by itself again.
+            seen = item.get("status") == "printing" or (item.get("status") == "queued" and item.get("tried_on"))
+            wanted = "printing" if jid in running else results.get(jid, "unknown") if seen else item.get("status")
             if wanted != item.get("status"):
                 item["status"] = wanted
                 changed = True
@@ -6413,7 +6416,7 @@ class PrintFarmHub:
     def _link_queued_job_locked(self, pid: str, job: dict[str, Any]) -> None:
         """A print that began at the printer may be a file the hub sent there, or one whose start was not confirmed."""
         for item in reversed(self.queue):
-            tried = item.get("tried_on") == pid and 0 <= time.time() - _num(item.get("tried_at"), top=1e11) < 900
+            tried = item.get("tried_on") == pid and -120 <= job["started_at"] - _num(item.get("tried_at"), top=1e11) < 900
             sent = item.get("status") == "uploaded" and item.get("printer_id") == pid
             if (sent or (tried and item.get("status") != "printing")) and _name_key(item.get("filename")) == _name_key(job["seen_name"]):
                 item["status"] = "printing"
