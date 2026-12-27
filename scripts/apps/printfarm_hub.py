@@ -512,6 +512,11 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
 
 
+# Cameras have their own names for a password: ?usr=admin&pwd=..., &loginpas=..., or even /user=admin&password=... in the path
+_URL_SECRET_RE = re.compile(r"pass|pwd|psw|loginpas|^key$|^sig", re.IGNORECASE)
+_PATH_SECRET_RE = re.compile(r"((?:pass(?:word|wd)?|pwd|psw)=)[^&/;]+", re.IGNORECASE)
+
+
 def redact_url(raw_url: str) -> str:
     """Redact credentials in userinfo or sensitive query parameters of any URL string."""
     s = str(raw_url or "")
@@ -530,9 +535,11 @@ def redact_url(raw_url: str) -> str:
             if query:
                 q_pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
                 query = urllib.parse.urlencode(
-                    [(k, REDACTED_VALUE if _is_sensitive_key(k) else v) for k, v in q_pairs]
+                    [(k, REDACTED_VALUE if v and (_is_sensitive_key(k) or _URL_SECRET_RE.search(k)) else v) for k, v in q_pairs],
+                    safe="*",  # else the page would not know it again
                 )
-            return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, p.fragment))
+            path = _PATH_SECRET_RE.sub(lambda m: m.group(1) + REDACTED_VALUE, p.path)
+            return urllib.parse.urlunsplit((p.scheme, netloc, path, query, p.fragment))
         except ValueError:
             return frag
 
@@ -5903,6 +5910,11 @@ class PrintFarmHub:
                 raise ValueError(f"Printer registry limit reached (max {MAX_PRINTERS})")
 
         merged_in = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
+        for key in ("url", "camera_url"):  # as the hub shows them, without the password
+            if REDACTED_VALUE in str(merged_in.get(key) or ""):
+                if redact_url(str(existing.get(key) or "")) != str(merged_in[key]).strip():
+                    raise ValueError(f"Enter the whole {key} again, with its password: the hub does not show the saved one")
+                merged_in[key] = existing[key]
 
         preset_id = str(merged_in.get("preset_id") or merged_in.get("preset") or existing.get("preset_id") or "").strip().lower()
         preset = PRINTER_PRESETS.get(preset_id) if preset_id else None
@@ -7370,7 +7382,9 @@ class PrintFarmHub:
                 )
             fetch_url = f"{self.go2rtc_url}/api/frame.jpeg?src={urllib.parse.quote(pid)}"
             routed_go2rtc = True
-        elif printer["driver"] == "prusalink":
+        elif printer["driver"] == "prusalink" and (  # another camera must not learn the printer's password
+            urllib.parse.urlsplit(cam_url).hostname == _printer_host_port(printer, 80)[0].strip("[]").lower()
+        ):
             if printer.get("api_key"):
                 hdrs["X-Api-Key"] = str(printer["api_key"])
             digest_user = str(printer.get("username") or "maker").strip() or "maker"

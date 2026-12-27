@@ -361,5 +361,36 @@ class TestTwoHubs(unittest.TestCase):
             self.assertEqual(waits.communicate(timeout=60)[0].strip(), "free")
 
 
+class TestSecrets(unittest.TestCase):
+    def test_no_password_of_a_camera_is_shown(self) -> None:
+        hub = hub_mod.PrintFarmHub(allow_loopback_urls=True)
+        for address in (
+            "http://10.0.0.9/snap.cgi?usr=admin&pwd=Geheim77", "http://10.0.0.9/snap?user=admin&loginpas=Geheim77", "http://10.0.0.9/a?psw=Geheim77&x=1",
+            "http://admin:Geheim77@10.0.0.9/a.jpg", "rtsp://10.0.0.9:554/user=admin&password=Geheim77&channel=1", "http://10.0.0.9/a?key=Geheim77",
+        ):
+            with self.subTest(address):
+                shown = hub.upsert_printer({"id": "p1", "host": "10.0.0.5", "camera_url": address})["camera_url"]
+                self.assertNotIn("Geheim77", json.dumps([hub.status(), shown], default=str))
+                self.assertIn("***REDACTED***", shown)  # by this the page knows that there is one
+                # what the hub showed comes back when somebody changes something else
+                hub.upsert_printer({"id": "p1", "host": "10.0.0.5", "camera_url": shown, "name": "New"})
+                self.assertEqual(hub.printers["p1"]["camera_url"], address)
+                with self.assertRaisesRegex(ValueError, "with its password"):
+                    hub.upsert_printer({"id": "p1", "host": "10.0.0.5", "camera_url": shown.replace("10.0.0.9", "10.0.0.8")})
+
+    def test_another_camera_does_not_get_the_password_of_the_printer(self) -> None:
+        seen: list[tuple[str, dict[str, str]]] = []
+
+        def fetch(_method: str, url: str, headers: dict[str, str], _body: bytes, _timeout: float) -> tuple[int, bytes, str]:
+            seen.append((url, headers))
+            return 200, JPEG, "image/jpeg"
+
+        hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, http_bytes_fn=fetch)
+        for camera, gets_it in (("http://10.0.0.5/api/v1/cameras/snap", True), ("http://10.0.0.6/snap.jpg", False)):
+            hub.upsert_printer({"id": "p1", "driver": "prusalink", "host": "10.0.0.5", "api_key": "maker-secret", "camera_url": camera})
+            hub.fetch_printer_snapshot("p1", bypass_cache=True)
+            self.assertEqual("maker-secret" in str(seen[-1][1]), gets_it, camera)
+
+
 if __name__ == "__main__":
     unittest.main()
