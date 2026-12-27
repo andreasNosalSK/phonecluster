@@ -19,7 +19,7 @@ from playwright.sync_api import expect, sync_playwright
 from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_choice import BROWSER, launch  # noqa: E402
+from browser_choice import BROWSER, frames_drawn, launch  # noqa: E402
 
 PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
@@ -2086,6 +2086,7 @@ class DashboardControls(unittest.TestCase):
         page.evaluate("refreshLive()")
         self.assertEqual(asked, [])
         page.set_viewport_size({"width": 320, "height": 640})
+        frames_drawn(page)  # the cards above change their height, and the click would miss
         page.locator("#topo-card > summary").click()
         expect(page.locator(".topo-svg")).to_be_visible()
         self.assertEqual(len(asked), 1)
