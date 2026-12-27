@@ -620,7 +620,7 @@ def read_battery_via_upower(timeout_sec: float = 3.0) -> BatteryInfo | None:
 
 
 def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
-    """Return True if this host has a system battery (sysfs, Termux:API, or Ubuntu Touch UPower).
+    """Return True if this host has a system battery (sysfs, Ubuntu Touch UPower, or any Android phone).
 
     Returns False on battery-less SBCs and Linux servers (Raspberry Pi, Orange Pi, desktops).
     """
@@ -639,11 +639,11 @@ def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
         except OSError:
             pass
 
-    t_bat = read_battery_via_termux()
-    if t_bat is not None and (t_bat.percentage is not None or t_bat.source == "termux-api"):
-        return True
-
     os_env = detect_os_environment()
+    if os_env == "termux":
+        # Android hides the battery from apps, and Termux:API is the only one to ask. Without an answer (its app is
+        # missing) the phone still has a battery; one that runs without it says so in the config (`no_battery`).
+        return True
     if is_ubuntu_touch_os(os_env):
         u_bat = read_battery_via_upower()
         if u_bat is not None and (u_bat.percentage is not None or u_bat.source == "upower"):

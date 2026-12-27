@@ -114,7 +114,10 @@ if [[ "${BOOT_ONLY}" -eq 0 ]]; then
       echo "Note: Non-interactive shell — run 'passwd' manually in Termux if you need SSH password login." >&2
     fi
   fi
-  pgrep -x sshd >/dev/null 2>&1 || sshd
+fi
+# Also after `pc join` (--boot-only): the Master sends updates over SSH, and not only after the next reboot.
+if command -v sshd >/dev/null 2>&1; then
+  pgrep -x sshd >/dev/null 2>&1 || sshd || echo "Warning: the SSH server did not start. Run in Termux: sshd" >&2
 fi
 
 echo "[3/4] Creating ~/.termux/boot/00-start-cluster.sh for automatic startup on reboot..."
@@ -164,11 +167,15 @@ if command -v termux-battery-status >/dev/null 2>&1; then
   timeout 5 termux-battery-status || echo "  (Install Termux:API from the same source as Termux if this timed out)"
 fi
 
-LAN_IP="$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1 || true)"
+# Termux has no `ip` command by itself. This sends nothing: it only picks the address other devices reach.
+LAN_IP="$(python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("192.0.2.1", 9))
+print(s.getsockname()[0])' 2>/dev/null || true)"
 echo
 echo "=== Node '${NODE_ID}' Ready ==="
 echo "SSH User : $(whoami)"
-echo "LAN IP   : ${LAN_IP:-<check router / ip addr>}"
+echo "LAN IP   : ${LAN_IP:-<see the Wi-Fi settings of the phone>}"
 echo "SSH Cmd  : ssh -p 8022 $(whoami)@${LAN_IP:-<phone-ip>}"
 echo "Boot Sh  : ${BOOT_SCRIPT}"
 echo "Reminder : Open the Termux:Boot Android app once manually so Android enables boot autostart."

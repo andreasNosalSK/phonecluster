@@ -690,8 +690,13 @@ else
 fi
 mkdir -p "${BIN_DIR}"
 
+# Android has no /usr/bin/env. Termux's shell hides that, but programs started by Termux:Boot or a widget lack its help.
+PC_SHEBANG="/usr/bin/env sh"
+if [[ "${IS_TERMUX}" -eq 1 && -n "${PREFIX:-}" ]]; then
+  PC_SHEBANG="${PREFIX}/bin/sh"
+fi
 cat > "${BIN_DIR}/phonecluster" <<EOF
-#!/usr/bin/env sh
+#!${PC_SHEBANG}
 if [ -d "/snap/bin" ]; then
   PATH="/snap/bin:\${PATH}"
   export PATH
