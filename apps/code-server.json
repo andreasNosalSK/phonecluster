@@ -23,8 +23,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/code-server:latest",
+      "image": "lscr.io/linuxserver/code-server:4.151.0-ls387",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 1024,
       "mounts": [{ "subpath": "config", "container": "/config" }],
       "env": {}
     }
