@@ -188,7 +188,7 @@ GAMING_APPS: dict[str, tuple[str, ...]] = {
     "steam-black-mesa": (),
     "steam-dst": (),
     "steam-scp-sl": (),
-    "steam-project-zomboid": (),
+    "steam-project-zomboid": ("ZOMBOID_ADMIN_PASSWORD",),
     "steam-7dtd": (),
     "steam-necesse": (),
     "steam-css": (),

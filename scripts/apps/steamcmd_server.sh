@@ -121,6 +121,11 @@ if [ "${APP_ID}" = 380870 ]; then
   mkfifo "${PIPES}/console"
   exec 3<>"${PIPES}/console"
   rm -rf "${PIPES}"
+  # Its first start asks for the password of "admin", twice, and waits for ever for an answer.
+  if [ -n "${ZOMBOID_ADMIN_PASSWORD:-}" ] && ! ls "${HOME}"/Zomboid/db/*.db >/dev/null 2>&1; then
+    printf '%s\n%s\n' "${ZOMBOID_ADMIN_PASSWORD}" "${ZOMBOID_ADMIN_PASSWORD}" >&3
+  fi
+  unset ZOMBOID_ADMIN_PASSWORD
 else
   exec 3</dev/null
 fi

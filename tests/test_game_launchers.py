@@ -81,6 +81,18 @@ class TestSteamLaunchers(unittest.TestCase):
                 for name in ("started", "saved"):
                     (self.data / name).unlink()
 
+    def test_project_zomboid_gets_its_first_password_from_us(self) -> None:
+        self.script("data/server/start.sh", f'read -r a; read -r b; echo "$a $b" > "{self.tmp}/asked"; echo "[$ZOMBOID_ADMIN_PASSWORD]"\n')
+        env = {**self.env("380870", "start.sh"), "ZOMBOID_ADMIN_PASSWORD": "drawn-by-lot"}
+        res = subprocess.run(["sh", str(APPS_DIR / "steamcmd_server.sh")], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((self.tmp / "asked").read_text(encoding="utf-8"), "drawn-by-lot drawn-by-lot\n")
+        self.assertIn("[]", res.stdout)
+        (self.data / "home/Zomboid/db").mkdir(parents=True)
+        (self.data / "home/Zomboid/db/phonecluster.db").touch()
+        self.script("data/server/start.sh", f'read -r -t 0.3 a; echo "got:$a" > "{self.tmp}/asked"\n')
+        subprocess.run(["sh", str(APPS_DIR / "steamcmd_server.sh")], env=env, capture_output=True, timeout=30)
+        self.assertEqual((self.tmp / "asked").read_text(encoding="utf-8"), "got:\n")
+
     def test_a_windows_game_gets_ctrl_c_and_its_display_does_not(self) -> None:
         # Wine shows the path of the game as the program name. Here Python runs under that name.
         self.script("bin/wine", f'PYTHONHOME="{sys.base_prefix}" exec -a "$1" "{sys.executable}" -S "{self.tmp}/game.py"\n')
