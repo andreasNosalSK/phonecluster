@@ -19,7 +19,7 @@ from playwright.sync_api import expect, sync_playwright
 from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from browser_choice import launch  # noqa: E402
+from browser_choice import BROWSER, launch  # noqa: E402
 
 PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
@@ -41,7 +41,7 @@ class DashboardControls(unittest.TestCase):
             self.addCleanup(self.save_trace, trace_dir)
         self.page = self.context.new_page()
         self.addCleanup(self.page.close)
-        self.page.set_default_timeout(2500)
+        self.page.set_default_timeout(10000)  # WebKit takes seconds for its first picture
         self.page_errors = []
         self.page.on("pageerror", lambda exc: self.page_errors.append(str(exc)))
         self.nodes = [{"id": "phone-a", "role": "worker", "tier": 1, "host": "phone-a.test"}]
@@ -63,6 +63,10 @@ class DashboardControls(unittest.TestCase):
         }
         self.page.route("**/*", self.handle)
         self.page.add_init_script("sessionStorage.setItem('pc_token', 'fixture')")
+        if BROWSER == "webkit":  # see answer_304()
+            self.page.add_init_script("""const send = window.fetch;
+                window.fetch = (...args) => send(...args).then(r => (r.headers.get('X-Test-Status')
+                    ? new Response(null, { status: Number(r.headers.get('X-Test-Status')), headers: r.headers }) : r));""")
         self.page.goto("http://dashboard.test/")
         expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1)
         self.page.locator("#poll-select").select_option("0")
@@ -97,6 +101,13 @@ class DashboardControls(unittest.TestCase):
                 route.fulfill(json=self.responses.get(path, {}))
         else:
             route.fulfill(json={})
+
+    def answer_304(self, route, headers=None):
+        """Playwright cannot send a 304 in WebKit, so there the page's own fetch() turns a marked answer into one."""
+        if BROWSER == "webkit":
+            route.fulfill(headers={**(headers or {}), "X-Test-Status": "304"})
+        else:
+            route.fulfill(status=304, headers=headers or {})
 
     def open_advanced_tab(self, name):
         toggle = self.page.locator("#btn-advanced-toggle")
@@ -897,7 +908,7 @@ class DashboardControls(unittest.TestCase):
         expect(updated).to_have_text(re.compile(r"^Updated just now · \d+/1 phones connected$"))
         self.page.evaluate("_lastSampleRecvMs = Date.now() - 125000; renderLastUpdated()")
         expect(updated).to_have_text(re.compile(r"^Updated 2 min ago"))
-        self.assertTrue(updated.get_attribute("title").startswith("Sampled "))
+        expect(updated).to_have_attribute("title", re.compile("^Sampled "))
         self.page.route("**/api/live*", lambda route: route.abort())
         self.page.evaluate("refreshLive()")
         expect(updated).to_contain_text("Connection error")
@@ -1632,7 +1643,7 @@ class DashboardControls(unittest.TestCase):
             tag = route.request.headers.get("if-none-match")
             asked.append((urlsplit(route.request.url).query, tag, "authorization" in route.request.headers))
             if tag == '"one"':
-                route.fulfill(status=304, headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": age[0]})
+                self.answer_304(route, {"ETag": '"one"', "X-PhoneCluster-Sample-Age": age[0]})
             else:
                 route.fulfill(headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "3"}, json=sample)
 
@@ -1672,9 +1683,9 @@ class DashboardControls(unittest.TestCase):
 
     def test_a_header_that_says_the_same_is_not_written_again(self):
         sample = self.page.evaluate("lastLive")
-        self.page.route("**/api/live*", lambda route: route.fulfill(
-            status=304 if route.request.headers.get("if-none-match") else 200, json=sample,
-            headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}))
+        headers = {"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}
+        self.page.route("**/api/live*", lambda route: self.answer_304(route, headers)
+                        if route.request.headers.get("if-none-match") else route.fulfill(json=sample, headers=headers))
         self.page.evaluate("refreshLive({fresh: false})")
         expect(self.page.locator("#last-updated")).to_contain_text("Updated 3 min ago")
         writes = self.page.evaluate("""async () => {
@@ -1717,7 +1728,7 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
 
     def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
-        self.page.route("**/api/live*", lambda route: route.fulfill(status=304))
+        self.page.route("**/api/live*", lambda route: self.answer_304(route))
         self.page.evaluate("refreshLive({fresh: false})")
         expect(self.page.locator("#last-updated")).to_contain_text("Dashboard error (HTTP 304)")
 

@@ -64,7 +64,7 @@ class PrintPage(unittest.TestCase):
         if token:
             context.add_init_script(f"sessionStorage.setItem('pc_hub_token', '{token}')")
         self.page = context.new_page()
-        self.page.set_default_timeout(5000)
+        self.page.set_default_timeout(10000)
         self.errors: list[str] = []
         self.page.on("pageerror", lambda exc: self.errors.append(str(exc)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "warning" or "Content Security" in m.text else None)
