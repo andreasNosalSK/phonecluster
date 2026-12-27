@@ -44,7 +44,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "flowise": (),
     "technitium-dns": ("DNS_SERVER_ADMIN_PASSWORD",),
     "nats": (),
-    "steam-satisfactory": (),
+    "steam-satisfactory": ("SATISFACTORY_ADMIN_PASSWORD",),
     "steam-gmod": (),
 }
 NEW_STACKS = {

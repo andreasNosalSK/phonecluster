@@ -128,6 +128,27 @@ class TestSteamLaunchers(unittest.TestCase):
                        capture_output=True, timeout=30)
         self.assertIn('OptionSettings=(AdminPassword="x1",RESTAPIEnabled=True)', ini.read_text(encoding="utf-8"))
 
+    def test_satisfactory_is_claimed_with_our_password_and_told_to_save(self) -> None:
+        # Stands in for the server's API: a claimed server gives no login without the admin password
+        self.script("bin/curl", f"""cd "{self.tmp}"
+body="$(cat)"; login="$(cat <&4)"
+case "$body" in
+  *PasswordlessLogin*) if [ -e claimed ]; then echo '{{"errorCode":"passwordless_login_not_possible"}}'; else echo '{{"data":{{"authenticationToken":"first=="}}}}'; fi ;;
+  *ClaimServer*'"AdminPassword":"drawn by lot"'*) [ "$login" = 'header = "Authorization: Bearer first=="' ] && touch claimed && until [ -e data/starting ]; do sleep 1; done && mv data/starting data/started ;;
+  *PasswordLogin*'"Password":"drawn by lot"'*) echo '{{"data":{{"authenticationToken":"admin=="}}}}' ;;
+  *) [ "$login" = 'header = "Authorization: Bearer admin=="' ] || exit 22
+     case "$body" in
+       *QueryServerState*) echo '{{"data":{{"serverGameState":{{"activeSessionName":"Our factory","isGameRunning":true}}}}}}' ;;
+       *'"SaveName":"Our factory_stopped"'*) touch data/saved ;;
+     esac ;;
+esac
+""")
+        self.script("bin/sleep", "exec /bin/sleep 0.1\n")
+        self.script("data/server/start.sh", 'trap "exit 0" INT\n[ -z "${SATISFACTORY_ADMIN_PASSWORD+x}" ] || exit 1\n'
+                                            'echo $$ > "$STEAM_DATA/starting"\nwhile :; do sleep 1; done\n')
+        with mock.patch.dict(os.environ, {"SATISFACTORY_ADMIN_PASSWORD": "drawn by lot"}):
+            self.stop_running_game("steamcmd_server.sh", "1690800", "start.sh", "")
+
     def test_project_zomboid_gets_its_first_password_from_us(self) -> None:
         self.script("data/server/start.sh", f'read -r a; read -r b; echo "$a $b" > "{self.tmp}/asked"; echo "[$ZOMBOID_ADMIN_PASSWORD]"\n')
         env = {**self.env("380870", "start.sh"), "ZOMBOID_ADMIN_PASSWORD": "drawn-by-lot"}
