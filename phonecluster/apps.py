@@ -2301,6 +2301,9 @@ class AppManager:
             result["port_guards"] = list(svc_rec.get("port_guards") or [])
             # Docker setups in which LAN hosts can bypass the guard (old Docker, iptables disabled).
             result["warnings"].extend(str(w) for w in svc_rec.get("guard_warnings") or [])
+        image_kept = str((resp.get("service") or {}).get("image_kept") or "")
+        if image_kept:  # the phone runs a newer `latest` than the version in the catalog
+            result["warnings"].append(image_kept)
         # Only publish the new destination after the Master can find it on disk.
         if config_path is not None:
             try:
@@ -2309,7 +2312,7 @@ class AppManager:
                     env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
                     secret_refs=secret_ref_map or None, config_path=config_path, limits=limits,
                     deployment_id=(resp.get("service") or {}).get("deployment_id"),
-                    image=str(ad_cfg.get("image") or ""),
+                    image=str(((resp.get("service") or {}).get("image") if image_kept else "") or ad_cfg.get("image") or ""),
                     private_env=[*((upgrade or {}).get("private_env") or []), *((resp.get("service") or {}).get("kept_env") or [])],
                 )
             except (OSError, ValueError) as exc:

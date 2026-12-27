@@ -2111,6 +2111,13 @@ class ServiceSupervisor:
                 if problem:
                     kept = f" The installed version of '{name}' was not changed." if existing is not None else ""
                     return 500, {"error": problem + kept}
+            image_kept = ""
+            if existing is not None and adapter == "tier3_docker":
+                image_kept = self._newer_than(existing, str(adapter_cfg["image"]).strip())
+                if image_kept and upgrade:
+                    return 409, {"error": image_kept}
+                if image_kept:
+                    svc.manifest["adapters"] = {**adapters, adapter: {**adapter_cfg, "image": existing.image}}
             # Stop any prior version of this service before re-deploying
             if existing is not None:
                 self._stop_service_internal(name)
@@ -2152,6 +2159,8 @@ class ServiceSupervisor:
                 rec = self._status_with_guards(cur_svc)
             if kept_env:
                 rec["kept_env"] = kept_env  # names only
+            if image_kept:
+                rec["image_kept"] = image_kept
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
             if replaced is not None:
@@ -2929,6 +2938,51 @@ class ServiceSupervisor:
         if not pull.done.wait(IMAGE_WAIT_SEC):
             return f"{image} is still downloading and goes on in the background. Deploy again in a few minutes."
         return f"Could not download {image}: {pull.error.rstrip('.')}." if pull.error else ""
+
+    def _newer_than(self, old: ManagedService, image: str) -> str:
+        """Why `old`, deployed from a moving tag such as `latest`, must not be replaced by `image` ('' = it may be).
+
+        `latest` can be newer than the version the catalog names, and an app's older version often cannot read
+        files that the newer one already converted. Both images are on this phone, so ask them: the version they
+        carry counts, and the day they were built when that says nothing.
+        """
+        from .pin_updates import parse_image_reference, parse_version
+
+        cfg = (old.manifest.get("adapters") or {}).get("tier3_docker") if old.adapter == "tier3_docker" else None
+        eng = self._container_engine()
+        if eng is None or not isinstance(cfg, dict) or not (cfg.get("mounts") or cfg.get("volumes")):
+            return ""
+        try:
+            ran, wanted = parse_image_reference(old.image), parse_image_reference(image)
+            target = parse_version(wanted.tag)
+            if ran.digest or parse_version(ran.tag) is not None or target is None:
+                return ""
+            res = self._cmd_runner(eng.argv(["image", "inspect", old.image, image]), stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=20.0)
+            infos = json.loads(res.stdout or "[]") if res.returncode == 0 else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return ""
+        if not isinstance(infos, list) or len(infos) != 2 or not all(isinstance(i, dict) for i in infos):
+            return ""
+        versions, built = [], []
+        for info in infos:
+            labels = (info.get("Config") or {}).get("Labels") or {}
+            versions.append(parse_version(str(labels.get("org.opencontainers.image.version") or "")))
+            built.append(_engine_time(json.dumps(info.get("Created"))) or 0.0)
+        have, new = versions
+        shorter = min(new.precision, target.precision) if new else 0
+        # Some images only pass on the label of the system they are built on, so it must fit the image's own tag.
+        if have and new and new.nums[:shorter] == target.nums[:shorter] and not have.prerelease and have.family == new.family:
+            shorter = min(have.precision, new.precision)
+            newer = have.nums[:shorter] > new.nums[:shorter]
+            label = have.tag
+        else:
+            newer = min(built) > 978307200 and built[0] > built[1]  # some images carry a made-up date, such as 1980
+            label = f"'{ran.tag or 'latest'}' of {time.strftime('%Y-%m-%d', time.gmtime(built[0]))}"
+        if not newer:
+            return ""
+        return (f"'{old.name}' runs a newer version ({label}) than {wanted.tag} from this PhoneCluster, and an older version "
+                "often cannot read newer data. It stays on its version until an update of PhoneCluster brings a newer one")
 
     def prefetch_images(self, payload: Any) -> tuple[int, dict[str, Any]]:
         """Download images that a template needs next, one after another, in the background.

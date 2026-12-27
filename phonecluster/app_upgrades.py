@@ -92,6 +92,9 @@ def compare_images(running: str, target: str, *, stateful: bool) -> dict[str, An
     va, vb = parse_version(a.tag), parse_version(b.tag)
     for ref, ver in ((a, va), (b, vb)):
         if ver is None and not ref.digest:
+            if ref is a and vb is not None:  # `ServiceSupervisor._newer_than` compares the two images on the phone
+                return out("unknown", f"'{a.tag or 'latest'}' names no fixed version. The phone compares both and keeps the running "
+                                      f"one if that is newer than {b.tag}.", stateful)
             return out("unknown", f"'{ref.tag or 'latest'}' names no fixed version, so there is nothing to compare.", stateful)
     if running == target:
         return out("current", "Up to date.")
