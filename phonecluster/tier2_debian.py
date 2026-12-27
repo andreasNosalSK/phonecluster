@@ -65,6 +65,7 @@ from .config import (
 )
 from .discovery import detect_local_ip
 from .gateway import GATEWAY_PRESETS, derive_proxy_password
+from .ssh_host_keys import host_alias, known_hosts_path, learn_over_adb, read_known, set_known, ssh_options
 from .usb_hardening import (
     DEFAULT_USB_ISOLATION_PERSIST_PATH,
     CommandRunner,
@@ -1295,7 +1296,10 @@ def configure_airgap_apt_proxy(
         }
     else:
         resolved_key = _resolve_master_ssh_privkey(home_dir, ssh_identity_path)
-        ssh_argv = _build_debian_ssh_base_argv(phone_ip, ssh_identity_path=resolved_key) + [
+        ssh_argv = _build_debian_ssh_base_argv(
+            phone_ip, ssh_identity_path=resolved_key,
+            host_key_options=ssh_options(clean_node_id, known_hosts_path(cfg_path)),
+        ) + [
             "apt-get",
             "update",
         ]
@@ -1527,7 +1531,9 @@ def _resolve_master_ssh_privkey(home_dir: Path | None = None, explicit_key: Path
     return cand if cand.is_file() and not cand.is_symlink() else None
 
 
-def _build_debian_ssh_base_argv(phone_ip: str, *, ssh_identity_path: Path | None = None) -> list[str]:
+def _build_debian_ssh_base_argv(
+    phone_ip: str, *, ssh_identity_path: Path | None = None, host_key_options: Sequence[str] = ()
+) -> list[str]:
     argv = [
         "ssh",
         "-p",
@@ -1536,8 +1542,8 @@ def _build_debian_ssh_base_argv(phone_ip: str, *, ssh_identity_path: Path | None
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
+        # The phone's keys as read over USB. Only without them, take what answers on the network.
+        *(host_key_options or ("-o", "StrictHostKeyChecking=accept-new")),
     ]
     if ssh_identity_path is not None:
         argv.extend(["-i", str(ssh_identity_path), "-o", "IdentitiesOnly=yes"])
@@ -1599,10 +1605,13 @@ def _verify_debian_ssh_and_uids(
     phone_ip: str,
     *,
     ssh_identity_path: Path | None = None,
+    host_key_options: Sequence[str] = (),
     cmd_runner: CommandRunner | None = None,
 ) -> dict[str, Any]:
     """Verify passwordless SSH to Debian 13 (`trixie`) and confirm ONLY UID-0 sshd/worker PIDs run."""
-    ssh_argv = _build_debian_ssh_base_argv(phone_ip, ssh_identity_path=ssh_identity_path) + [
+    ssh_argv = _build_debian_ssh_base_argv(
+        phone_ip, ssh_identity_path=ssh_identity_path, host_key_options=host_key_options
+    ) + [
         "cat",
         "/etc/os-release",
     ]
@@ -2047,6 +2056,12 @@ def provision_tier2_debian(
         cmd_runner=cmd_runner,
     )
 
+    # Take the phone's SSH keys over the USB cable, so nothing on the network can pose as it, not even the first time.
+    known_hosts = known_hosts_path(cfg_path)
+    known_before = read_known(known_hosts).get(host_alias(clean_node_id), [])
+    if not learn_over_adb(clean_serial, clean_node_id, f"{clean_chroot}/etc/ssh", cfg_path, cmd_runner=cmd_runner):
+        set_known(known_hosts, clean_node_id, [])  # those of the system that was there before
+
     # Persist staged config temporarily if air-gapped APT needs gateway saved, rolling back if verification fails
     save_config(staged_cfg, cfg_path)
 
@@ -2076,6 +2091,7 @@ def provision_tier2_debian(
         clean_serial,
         phone_ip,
         ssh_identity_path=ssh_privkey,
+        host_key_options=ssh_options(clean_node_id, known_hosts_path(cfg_path)),
         cmd_runner=cmd_runner,
     )
 
@@ -2090,6 +2106,7 @@ def provision_tier2_debian(
         except Exception:
             prev_cfg_snapshot._source = None
         save_config(prev_cfg_snapshot, cfg_path)
+        set_known(known_hosts, clean_node_id, known_before)
     result = {
         "ok": overall_ok,
         "dry_run": False,
@@ -2497,6 +2514,12 @@ def migrate_termux_to_debian(
         cmd_runner=cmd_runner,
     )
 
+    # Take the phone's SSH keys over the USB cable, so nothing on the network can pose as it, not even the first time.
+    known_hosts = known_hosts_path(cfg_path)
+    known_before = read_known(known_hosts).get(host_alias(clean_node_id), [])
+    if not learn_over_adb(clean_serial, clean_node_id, f"{clean_chroot}/etc/ssh", cfg_path, cmd_runner=cmd_runner):
+        set_known(known_hosts, clean_node_id, [])  # those of the system that was there before
+
     # Persist staged config before optional air-gapped APT proxy verification; roll back if verification fails!
     save_config(staged_cfg, cfg_path)
 
@@ -2526,6 +2549,7 @@ def migrate_termux_to_debian(
         clean_serial,
         phone_ip,
         ssh_identity_path=ssh_privkey,
+        host_key_options=ssh_options(clean_node_id, known_hosts_path(cfg_path)),
         cmd_runner=cmd_runner,
     )
 
@@ -2541,6 +2565,7 @@ def migrate_termux_to_debian(
         except Exception:
             prev_cfg_snapshot._source = None
         save_config(prev_cfg_snapshot, cfg_path)
+        set_known(known_hosts, clean_node_id, known_before)
 
     # 9. ONLY AFTER full verification succeeds (`overall_ok`), optionally uninstall Termux packages
     termux_uninstalled = False

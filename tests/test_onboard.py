@@ -52,6 +52,7 @@ from phonecluster.onboard import (
     validate_termux_suite_signatures,
     verify_apk_sha256,
 )
+from phonecluster.ssh_host_keys import read_known, set_known
 from phonecluster.usb_hardening import (
     apply_udev_pin_artifacts,
     generate_udev_pin_artifacts,
@@ -779,6 +780,12 @@ class TestFullOnboardPipelines(unittest.TestCase):
             nft_path = root / "usb_isolation.nft"
 
             cmd_log: list[list[str]] = []
+            known_at_sync: list[dict[str, list[str]]] = []
+            key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "Ab" * 21 + "A"
+            set_known(root / "config" / "ssh_known_hosts", "usb1", [key.replace("Ab", "Cd")])  # of an earlier phone
+
+            def as_root(_serial, script, **_kw):
+                return _cp(["adb"], 0, f"{key} u0_a118@localhost\n" if script.startswith("cat /data/data/com.termux") else "ok")
 
             def fake_runner(argv, **kwargs):
                 self.assertFalse(kwargs.get("shell", False))
@@ -786,6 +793,7 @@ class TestFullOnboardPipelines(unittest.TestCase):
                 cmd_log.append(cmd)
                 # Simulate `03_sync_cluster.sh` pinning the worker's TLS cert into cluster.json
                 if len(cmd) >= 2 and cmd[0] == "bash" and cmd[1].endswith("03_sync_cluster.sh"):
+                    known_at_sync.append(read_known(root / "config" / "ssh_known_hosts"))
                     c = load_config(cfg_path)
                     c.get_node("usb1").tls_fingerprint = FAKE_FP
                     c.get_node("usb1").legacy_http = False
@@ -815,7 +823,7 @@ class TestFullOnboardPipelines(unittest.TestCase):
                  ), \
                  mock.patch("phonecluster.android_helpers.adb_has_root", return_value={"has_root": True, "uid": 0, "timed_out": False, "detail": "root"}), \
                  mock.patch("phonecluster.android_helpers.adb_install_root_file", return_value={"ok": True, "path": DEFAULT_MAGISK_USB_BOOT_PATH}) as mock_install, \
-                 mock.patch("phonecluster.android_helpers.adb_run_root", return_value=_cp(["adb"], 0, "ok")), \
+                 mock.patch("phonecluster.android_helpers.adb_run_root", side_effect=as_root), \
                  mock.patch("phonecluster.android_helpers.configure_acc_safely", return_value={"ok": True, "installed": True, "working_switch": "input_suspend 0 1"}) as mock_acc:
                 res = run_onboard(
                     mode="dual",
@@ -838,6 +846,8 @@ class TestFullOnboardPipelines(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["node_id"], "usb1")
             self.assertEqual(res["tier"], 1)
+            # Read over USB before `pc sync` trusts what comes over SSH
+            self.assertEqual(known_at_sync, [{"usb1.phonecluster": [key]}])
             self.assertEqual(res["transport_mode"], "rndis")
             self.assertTrue(udev_path.is_file())
             self.assertIn("udp dport 123", nft_path.read_text(encoding="utf-8"))

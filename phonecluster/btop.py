@@ -2352,6 +2352,8 @@ class BtopApp:
                 f"failover {st.get('failover_nodes', 0)}, offline {st.get('offline_nodes', 0)}"]
 
     def _ssh(self, focus: str) -> None:
+        from .ssh_host_keys import learned_ssh_options
+
         if not focus:
             self.ui.banner = ["Focus a phone first (Tab) to open SSH."]
             return
@@ -2365,7 +2367,7 @@ class BtopApp:
         target = f"{node_cfg.ssh_user}@{host}" if node_cfg.ssh_user else host
         self.term.leave()
         try:
-            rc = subprocess.call(["ssh", "-p", str(port), "--", target])
+            rc = subprocess.call(["ssh", "-p", str(port), *learned_ssh_options(self.controller, node_cfg), "--", target])
             if rc != 0:
                 self.ui.banner = [f"SSH to {node_cfg.id} exited with code {rc}"]
         except OSError as exc:

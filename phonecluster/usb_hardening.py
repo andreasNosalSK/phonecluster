@@ -36,6 +36,7 @@ from typing import Any, Callable
 
 from .auth import build_signed_auth_headers, safe_json_dumps
 from .config import ClusterConfig, NodeConfig
+from .ssh_host_keys import known_hosts_path, ssh_options
 from .usbhub import (
     DEFAULT_USB_SUBNET_PREFIX,
     SYS_NET_DIR,
@@ -2530,6 +2531,7 @@ def verify_node_reboot(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=8",
+                    *ssh_options(node.id, known_hosts_path(getattr(controller, "config", None))),
                     "-p",
                     str(ssh_port),
                     ssh_target,
@@ -2827,6 +2829,7 @@ def verify_node_reboot(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=8",
+                    *ssh_options(node.id, known_hosts_path(getattr(controller, "config", None))),
                     "-p",
                     str(ssh_port),
                     ssh_target,

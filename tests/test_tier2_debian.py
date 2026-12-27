@@ -26,6 +26,7 @@ from phonecluster.config import (
     save_config,
 )
 from phonecluster.gateway import derive_proxy_password
+from phonecluster.ssh_host_keys import read_known, set_known
 from phonecluster.tier2_debian import (
     DEBIAN_REQUIRED_PACKAGES,
     DEFAULT_DEBIAN_CHROOT_DIR,
@@ -44,6 +45,7 @@ from phonecluster.tier2_debian import (
 
 FAKE_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestMasterPublicKey1234567890 master@pi5"
 FAKE_FP = "ab" * 32
+HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "Ab" * 21 + "A"
 DEBIAN13_OS_RELEASE = (
     'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\n'
     'NAME="Debian GNU/Linux"\n'
@@ -905,6 +907,8 @@ class TestProvisionTier2Debian(unittest.TestCase):
                         dest, owner, mode, content = _decode_installed_root_file(inp)
                         installed_files[dest] = (owner, mode, content)
                         return _cp(argv, 0)
+                    if inp == "cat /data/local/debian/etc/ssh/ssh_host_*_key.pub\n":
+                        return _cp(argv, 0, stdout=f"{HOST_KEY} root@debian\n")
                     if "PROC|worker|" in inp:
                         return _cp(argv, 0, stdout=UID0_ONLY_PROCS)
                     return _cp(argv, 0)
@@ -937,6 +941,15 @@ class TestProvisionTier2Debian(unittest.TestCase):
             self.assertEqual(res["termux_apks_installed"], [])
             self.assertTrue(res["verification"]["verified"])
             self.assertTrue(res["airgap_apt"]["ok"])
+
+            # The phone's SSH key came over USB, and every ssh accepted only that one
+            self.assertEqual(read_known(root / "ssh_known_hosts"), {"usb2.phonecluster": [HOST_KEY]})
+            ssh_calls = [argv for argv, _ in calls if argv[0] == "ssh"]
+            self.assertGreaterEqual(len(ssh_calls), 2)
+            for argv in ssh_calls:
+                self.assertIn("HostKeyAlias=usb2.phonecluster", argv)
+                self.assertIn("StrictHostKeyChecking=yes", argv)
+                self.assertNotIn("StrictHostKeyChecking=accept-new", argv)
 
             # Verify ZERO Termux APKs installed & ZERO inline `adb shell "su -c '...'"` or `mv /sdcard/`
             boot_now_used_mm = False
@@ -1298,6 +1311,8 @@ class TestMigrateTermuxToDebian(unittest.TestCase):
             cache_file.write_bytes(b"cached-debian13")
             self._make_termux_worker_cfg(cfg_path)
             uninstall_calls: list[list[str]] = []
+            termux_key = HOST_KEY.replace("Ab", "Cd")
+            set_known(root / "ssh_known_hosts", "usb1", [termux_key])
 
             def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                 inp = str(kwargs.get("input") or "")
@@ -1322,6 +1337,8 @@ class TestMigrateTermuxToDebian(unittest.TestCase):
             self.assertFalse(res["verification"]["debian13_detected"])
             self.assertFalse(res["termux_uninstalled"])
             self.assertEqual(uninstall_calls, [])
+            # The phone goes on with Termux, so its key counts again
+            self.assertEqual(read_known(root / "ssh_known_hosts"), {"usb1.phonecluster": [termux_key]})
 
     def _run_migration_script(self, root: Path, procs: dict[int, tuple[int, str]]) -> None:
         """Run the script for the phone on folders under `root`, with `procs` as {pid: (uid, command line)}."""

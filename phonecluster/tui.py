@@ -1029,12 +1029,14 @@ def run_top_tui(
                     last_banner = f"SSH failed: {exc}"
                     continue
                 target_ssh = f"{sel_node.ssh_user}@{ssh_host}" if sel_node.ssh_user else ssh_host
+                from .ssh_host_keys import learned_ssh_options
+
                 # Temporarily exit alternate screen for clean interactive SSH session
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
                 sys.stdout.write("\033[?25h\033[?1049l")
                 sys.stdout.flush()
                 try:
-                    ssh_rc = subprocess.call(["ssh", "-p", str(ssh_port), "--", target_ssh])
+                    ssh_rc = subprocess.call(["ssh", "-p", str(ssh_port), *learned_ssh_options(controller, sel_node), "--", target_ssh])
                     if ssh_rc != 0:
                         last_banner = f"SSH to {sel_node.id} ({target_ssh}:{ssh_port}) exited with code {ssh_rc}"
                 except OSError as exc:

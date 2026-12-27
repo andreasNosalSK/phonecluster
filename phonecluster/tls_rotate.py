@@ -104,16 +104,17 @@ def _post_rotate(
     *,
     opener: Any,
     timeout_sec: float,
+    path: str = "/tls/rotate",
 ) -> tuple[int, dict[str, Any], str]:
-    """Send an authenticated POST /tls/rotate strictly over pinned TLS."""
+    """Send an authenticated POST strictly over pinned TLS."""
     body = safe_json_dumps(payload).encode("utf-8")
-    headers = controller._headers_for(node, "POST", "/tls/rotate", body)
+    headers = controller._headers_for(node, "POST", path, body)
     headers["Content-Type"] = "application/json"
     req = worker_request(
         node,
         host,
         port,
-        "/tls/rotate",
+        path,
         data=body,
         headers=headers,
         method="POST",

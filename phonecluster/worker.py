@@ -527,11 +527,14 @@ class WorkerState:
     def host_facts(self) -> dict[str, Any]:
         """Facts for `pc doctor` that hardly ever change, so not every health request reads them again."""
         from .host_tuning import read_host_facts
+        from .ssh_host_keys import ssh_key_facts
 
         now = time.monotonic()
         cached = self._host_facts
         if cached is None or now - cached[0] >= HOST_FACTS_MAX_AGE_SEC:
-            cached = self._host_facts = now, read_host_facts(self.supervisor.docker_data_root)
+            facts = read_host_facts(self.supervisor.docker_data_root)
+            facts.update(ssh_key_facts())
+            cached = self._host_facts = now, facts
         return dict(cached[1])
 
     def app_volume_roots(self) -> list[Path]:
@@ -3382,6 +3385,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     "detail": (proc.stdout or "Reconciled phone USB /30 IP").strip()[:300],
                 },
             )
+        elif path == "/ssh/host-keys":
+            if self.server.state._shutting_down:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "node_shutting_down"})
+                return
+            from .ssh_host_keys import handle
+
+            status, body = handle(payload.get("action"), payload.get("port"))
+            self.server.state._host_facts = None  # they name the keys
+            self._send_json(status, body)
         elif path == "/tls/rotate":
             if self.server.state._shutting_down:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "node_shutting_down"})

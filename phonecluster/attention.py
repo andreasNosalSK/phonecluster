@@ -15,6 +15,8 @@ import shlex
 import time
 from typing import Any, Callable
 
+from .ssh_host_keys import RENEW_COMMAND, SHARED_KEY_TEXT, UNFINISHED_TEXT, key_problems
+
 LOG = logging.getLogger("phonecluster.attention")
 
 _RANK = {"bad": 0, "warn": 1, "info": 2}  # "info" is good to know: listed last, and never counted or coloured as a problem
@@ -40,7 +42,8 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
             offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
-            volume_report: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+            volume_report: dict[str, Any] | None = None, ssh_keys: tuple[list[list[str]], list[str]] | None = None,
+            now: float | None = None) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
@@ -101,6 +104,15 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                ("; ".join(msgs)[:240] + ". " if msgs else "")
                                + "Unplug it from the charger and check the battery for swelling.",
                                tab="overview"))
+
+    groups, unfinished = ssh_keys or ([], [])
+    for group in groups:
+        names = f"{', '.join(group[:-1])} and {group[-1]}"
+        items.append(_item(f"ssh-keys:{group[0]}", "warn", f"{names} have the same SSH key", SHARED_KEY_TEXT,
+                           command=RENEW_COMMAND, tab="overview"))
+    if unfinished and not groups:
+        items.append(_item("ssh-keys-unfinished", "warn", f"New SSH keys for {', '.join(unfinished)} are not finished",
+                           UNFINISHED_TEXT, command=RENEW_COMMAND, tab="overview"))
 
     fo = failover or {}
     if fo.get("policy_error"):
@@ -302,6 +314,11 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
             LOG.debug("attention: %s unavailable", name, exc_info=True)
             return None
 
+    def ssh_keys() -> tuple[list[list[str]], list[str]]:
+        adb = {n.id: n.adb.serial for n in cfg.nodes if n.adb is not None}
+        return key_problems([{"id": n["id"], "host": n.get("host"), "adb": adb.get(n["id"], ""), "health": n.get("health")}
+                             for n in nodes or [] if n.get("id") and n.get("online")])
+
     if radios_view is None:
         from .serial_bridge import dashboard_view as radios_view
     if remote_view is None:
@@ -324,6 +341,7 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
                   if hasattr(controller, "app_upgrades") else None),
         volume_report=cached_volumes,
+        ssh_keys=safe("ssh keys", ssh_keys),
     )
 
 

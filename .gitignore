@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 config/cluster.json
 config/.cluster.json.lock
+config/ssh_known_hosts
+config/.ssh_known_hosts.lock
 logs/
 *.jsonl
 .venv/
