@@ -53,6 +53,10 @@ python3 tests/run_parallel.py
 bash scripts/build_deb.sh --out-dir /tmp/pc-deb-check
 ```
 
+If you changed the dashboard or the print lab page, also run `PYTHONPATH=. python3 tests/check_dashboard_controls.py` and
+`tests/check_print_page.py` (they need Playwright). `PC_BROWSER=firefox` or `PC_BROWSER=webkit` runs them in that browser; CI
+runs all three.
+
 All unit tests must be 100% offline-safe, keep modified files non-world-writable (`chmod go-w`, `0644` for `.py`/`.json`/`.md`, `0755` for `.sh`), and pass with zero warnings under `python3 -W error` on Python 3.9–3.13.
 
 ---
