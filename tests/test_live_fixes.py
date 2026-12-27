@@ -49,6 +49,9 @@ from phonecluster.usbhub import plan_rndis_usb_hub
 from phonecluster.wizard import run_setup_wizard
 from phonecluster.worker import BatteryGuardLoop, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from project_copy import copy_project  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -453,11 +456,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mock_repo = root / "repo"
-            shutil.copytree(
-                REPO_ROOT,
-                mock_repo,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "logs", "build", "*.egg-info"),
-            )
+            copy_project(mock_repo)
             (mock_repo / "logs").mkdir(exist_ok=True)
             (mock_repo / "logs" / "worker-node0.log").write_text("secret log\n", encoding="utf-8")
             (mock_repo / ".git").mkdir(exist_ok=True)
@@ -864,11 +863,7 @@ class TestDoctorAndContainerAuditFixes(unittest.TestCase):
 class TestInstallShMasterProtection(unittest.TestCase):
     def _make_checkout(self, root: Path, *, with_master_cfg: bool) -> Path:
         checkout = root / "phonecluster"
-        shutil.copytree(
-            REPO_ROOT,
-            checkout,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "logs", "build", "*.egg-info", "cluster.json"),
-        )
+        copy_project(checkout)
         if with_master_cfg:
             cfg = create_default_config(master_host="127.0.0.1", worker_hosts=["192.0.2.20"], master_has_battery=True)
             save_config(cfg, checkout / "config" / "cluster.json")

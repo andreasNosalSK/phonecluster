@@ -10,12 +10,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from phonecluster import cli
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from project_copy import copy_project  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -163,9 +167,7 @@ class InstallerNextStepsTests(unittest.TestCase):
     def test_master_install_ends_with_next_steps_and_puts_pc_on_the_path_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            shutil.copytree(REPO_ROOT, root / "phonecluster",
-                            ignore=shutil.ignore_patterns(".git", "__pycache__", "logs", "build", "*.egg-info",
-                                                          "cluster.json", "*.zip", "phonecluster-performance-kit-v2", "gh"))
+            copy_project(root / "phonecluster")
             home = root / "home"
             home.mkdir()
             (home / ".bashrc").write_text("# mine\n", encoding="utf-8")

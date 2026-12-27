@@ -12,6 +12,9 @@ import unittest
 from phonecluster.cli import build_parser
 from phonecluster.config import create_default_config, save_config
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from project_copy import copy_project  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -20,9 +23,7 @@ class MobileInstallationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             checkout = home / "cluster checkout"
-            shutil.copytree(REPO, checkout, ignore=shutil.ignore_patterns(
-                ".git", "__pycache__", "logs", "build", "*.egg-info", "cluster.json",
-            ))
+            copy_project(checkout)
             bin_dir = home / "bin"
             bin_dir.mkdir()
             # Simulate healthy phone services without touching the host's systemd or Docker.
@@ -66,7 +67,7 @@ class MobileInstallationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             origin = root / "origin"
-            shutil.copytree(REPO, origin, ignore=shutil.ignore_patterns(".git", ".claude", "__pycache__", "logs", "cluster.json"))
+            copy_project(origin)
             git = ["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
             for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "code"]):
                 subprocess.run([*git, *args], check=True, capture_output=True)
