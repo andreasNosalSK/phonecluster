@@ -53,7 +53,7 @@ class TestOpsDashboardApi(unittest.TestCase):
     def tearDown(self) -> None:
         self.dash.shutdown()
         self.dash.server_close()
-        self.thread.join(timeout=2.0)
+        self.thread.join(timeout=20.0)
 
     def _req(
         self,
@@ -84,7 +84,7 @@ class TestOpsDashboardApi(unittest.TestCase):
                 raw = exc.read().decode("utf-8", errors="replace")
                 return exc.code, json.loads(raw) if raw else {}
 
-    def _wait_until_done(self, path: str, *, timeout: float = 5.0) -> dict:
+    def _wait_until_done(self, path: str, *, timeout: float = 60.0) -> dict:
         deadline = time.monotonic() + timeout
         last: dict = {}
         while time.monotonic() < deadline:
@@ -225,7 +225,7 @@ class TestOpsDashboardApi(unittest.TestCase):
         def _blocking_selftest(_ctrl: object, *, dry_run: bool, node: str | None, config_path: object) -> dict:
             captured_calls.append({"dry_run": dry_run, "node": node})
             started_evt.set()
-            release_evt.wait(timeout=5.0)
+            release_evt.wait(timeout=60.0)
             return {
                 "ok": False,
                 "counts": {"PASS": 1, "FAIL": 1, "SKIP": 1},
@@ -249,7 +249,7 @@ class TestOpsDashboardApi(unittest.TestCase):
             self.assertTrue(d1["running"])
             self.assertTrue(d1["dry_run"])
             self.assertEqual(d1["node"], "node1")
-            self.assertTrue(started_evt.wait(timeout=3.0))
+            self.assertTrue(started_evt.wait(timeout=20.0))
 
             # Second concurrent POST -> 409
             code2, d2 = self._req("/api/selftest", body={"dry_run": False}, token=self.token)
@@ -428,7 +428,7 @@ class TestOpsDashboardApi(unittest.TestCase):
 
         def _fake_cpu(duration_sec: float = 0.5, *, workers: int = 1) -> dict:
             started_evt.set()
-            release_evt.wait(timeout=5.0)
+            release_evt.wait(timeout=60.0)
             return {
                 "ok": True,
                 "workers": workers,
@@ -444,7 +444,7 @@ class TestOpsDashboardApi(unittest.TestCase):
             code1, b1 = self._req("/api/bench", body={"mode": "cpu"}, token=self.token)
             self.assertEqual(code1, 202, b1)
             self.assertTrue(b1["running"])
-            self.assertTrue(started_evt.wait(timeout=3.0))
+            self.assertTrue(started_evt.wait(timeout=20.0))
 
             code2, _ = self._req("/api/bench", body={"mode": "ping"}, token=self.token)
             self.assertEqual(code2, 409)

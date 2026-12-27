@@ -186,7 +186,7 @@ class TestDashboardGzip(unittest.TestCase):
                 enable_ingress=False,
             )
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             def get(path: str, accept: str | None, method: str = "GET") -> tuple[dict[str, str], bytes]:
                 hdrs = build_auth_headers(token)

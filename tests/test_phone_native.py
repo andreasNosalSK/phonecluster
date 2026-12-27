@@ -645,7 +645,7 @@ class TestWanFailover(unittest.TestCase):
         script = generate_wan_failover_setup_script("phone-1", "pcusb1", "10.77.1.2", metric=600)
         self.assertTrue(script.startswith("#!/bin/sh\n"))
         self.assertNotIn("sudo", script)
-        res = subprocess.run(["sh", "-n"], input=script, shell=False, capture_output=True, text=True, timeout=5.0)
+        res = subprocess.run(["sh", "-n"], input=script, shell=False, capture_output=True, text=True, timeout=180)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         with self.assertRaises(ValueError):
             generate_wan_failover_setup_script("phone-1", "bad;iface", "10.77.1.2")
@@ -737,7 +737,7 @@ class TestPhoneSensors(unittest.TestCase):
             self.assertTrue(content.startswith("#!/bin/sh\n"))
             self.assertNotIn("curl | sh", content)
             self.assertNotIn("curl|sh", content)
-            chk = subprocess.run(["sh", "-n", str(sh_script)], shell=False, capture_output=True, text=True, timeout=5.0)
+            chk = subprocess.run(["sh", "-n", str(sh_script)], shell=False, capture_output=True, text=True, timeout=180)
             self.assertEqual(chk.returncode, 0, msg=chk.stderr)
 
         # Verify Python 3.9 AST compatibility on imu_bridge.py
@@ -749,7 +749,7 @@ class TestPhoneSensors(unittest.TestCase):
             shell=False,
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=180,
         )
         self.assertEqual(r_cam.returncode, 0, msg=r_cam.stderr)
         self.assertIn("camera_bridge: ok", r_cam.stdout)
@@ -760,7 +760,7 @@ class TestPhoneSensors(unittest.TestCase):
             shell=False,
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=180,
         )
         self.assertEqual(r_imu.returncode, 0, msg=r_imu.stderr)
         frame = json.loads(r_imu.stdout.strip())
@@ -779,7 +779,7 @@ class TestPhoneSensors(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=180,
             )
             self.assertEqual(r_iio.returncode, 0, msg=r_iio.stderr)
             iio_frame = json.loads(r_iio.stdout.strip())
@@ -798,14 +798,14 @@ class TestPhoneSensors(unittest.TestCase):
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=180,
             )
             r_o1 = subprocess.run(
                 ["/bin/sh", str(oled_sh), "--once", "--health-file", str(hfile), "--shift-step", "1"],
                 shell=False,
                 capture_output=True,
                 text=True,
-                timeout=5.0,
+                timeout=180,
             )
             self.assertEqual(r_o0.returncode, 0, msg=r_o0.stderr)
             self.assertEqual(r_o1.returncode, 0, msg=r_o1.stderr)
@@ -1006,7 +1006,7 @@ class TestWave1Integration(unittest.TestCase):
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
             try:
-                with opener.open(req, timeout=5.0) as resp:
+                with opener.open(req, timeout=20.0) as resp:
                     return int(resp.status), json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 with exc:
@@ -1179,7 +1179,7 @@ class TestWave1Integration(unittest.TestCase):
                     headers["Content-Type"] = "application/json"
                 req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
                 try:
-                    with opener.open(req, timeout=5.0) as resp:
+                    with opener.open(req, timeout=20.0) as resp:
                         return int(resp.status), json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as exc:
                     with exc:

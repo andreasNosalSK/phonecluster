@@ -56,7 +56,7 @@ class TestSyncConnections(unittest.TestCase):
         env = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(root / tmp_name),
                "PC_TEST_ROOT": str(root), "PC_TEST_FAIL": fail_at}
         res = subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
-                              "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+                              "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=180)
         calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
         self.assertEqual(list((root / tmp_name).iterdir()), [], "temporary files or sockets were left behind")
         return res.returncode, calls
@@ -157,7 +157,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
 
     def _sync(self, count: int, phones: dict[str, str] | None = None) -> tuple[int, list[str], str]:
         proc = self._start(count, phones or {})
-        out, err = proc.communicate(timeout=60)
+        out, err = proc.communicate(timeout=180)
         self.assertEqual(list((self.root / "t").iterdir()), [], "temporary files or sockets were left behind")
         return proc.returncode, [ln for ln in out.splitlines() if ln.startswith(("===", "restarted"))], err
 
@@ -215,7 +215,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         for count in (1, 2):
             with self.subTest(phones=count):
                 proc = self._start(count, {"192.0.2.20": "controls the terminal"})
-                out, err = proc.communicate(timeout=60)
+                out, err = proc.communicate(timeout=180)
                 for text in (out, err):
                     self.assertIn("before", text)
                     self.assertIn("after", text)
@@ -233,7 +233,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
                 time.sleep(0.02)
             for sock in socks:
                 sock.unlink()
-            proc.communicate(timeout=60)
+            proc.communicate(timeout=180)
 
     def test_an_interrupted_sync_closes_every_connection(self) -> None:
         proc = self._start(3, dict.fromkeys(("192.0.2.20", "192.0.2.21", "192.0.2.22"), "hang"))
@@ -241,7 +241,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         while len(list((self.root / "t").glob("pcs.*/[0-9]"))) < 3 and time.monotonic() < end:
             time.sleep(0.02)
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=30)
+        proc.communicate(timeout=180)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
         self.assertEqual(list((self.root / "t").iterdir()), [])
@@ -286,7 +286,7 @@ class TestPhoneWithAFullDisk(unittest.TestCase):
         env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                "TMPDIR": str(self.root / "t"), "PC_TEST_ROOT": str(self.root)}
         return subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
-                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=180)
 
     def test_the_running_version_stays_whole_when_the_new_one_does_not_fit(self) -> None:
         real_tar = shutil.which("tar")

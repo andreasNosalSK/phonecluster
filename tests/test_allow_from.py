@@ -65,7 +65,7 @@ from free_ports import free_port as _free_port  # noqa: E402
 TEST_NET = "192.0.2.10"  # RFC 5737 documentation address: never the test client
 
 
-def _tcp_roundtrip(port: int, payload: bytes = b"hello", timeout: float = 3.0) -> bytes:
+def _tcp_roundtrip(port: int, payload: bytes = b"hello", timeout: float = 20.0) -> bytes:
     """Send `payload`; return the reply, or b"" when the far end closes without answering."""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as cli:
         cli.sendall(payload)
@@ -75,7 +75,7 @@ def _tcp_roundtrip(port: int, payload: bytes = b"hello", timeout: float = 3.0) -
             return b""
 
 
-def _udp_roundtrip(port: int, payload: bytes, timeout: float = 1.0) -> bytes:
+def _udp_roundtrip(port: int, payload: bytes, timeout: float = 20.0) -> bytes:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
         cli.settimeout(timeout)
         cli.sendto(payload, ("127.0.0.1", port))
@@ -110,7 +110,7 @@ class _CountingTcpServer:
                 return
             self.accepted += 1
             try:
-                conn.settimeout(2.0)
+                conn.settimeout(20.0)
                 data = conn.recv(4096)
                 if data:
                     conn.sendall(b"ECHO:" + data)
@@ -121,8 +121,12 @@ class _CountingTcpServer:
 
     def close(self) -> None:
         self._stop.set()
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        except OSError:
+            pass
         self._sock.close()
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 class _CountingUdpServer:
@@ -152,8 +156,12 @@ class _CountingUdpServer:
 
     def close(self) -> None:
         self._stop.set()
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        except OSError:
+            pass
         self._sock.close()
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 _OK = types.SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -683,7 +691,7 @@ class TestWorkerGuard(unittest.TestCase):
             health_provider=lambda: {"temp_c": 30.0, "ready_for_jobs": True},
         )
         srv = WorkerHTTPServer(("127.0.0.1", 0), state)
-        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             import urllib.request
@@ -693,7 +701,7 @@ class TestWorkerGuard(unittest.TestCase):
                 f"http://127.0.0.1:{port}/health",
                 headers=build_signed_auth_headers(token, method="GET", path="/health"),
             )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
                 health = json.loads(resp.read().decode("utf-8"))
             self.assertIn("port_allow_from", health["service_features"])
         finally:

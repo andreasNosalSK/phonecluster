@@ -241,9 +241,9 @@ class TestDoctorAndScript(unittest.TestCase):
 
     def test_setup_script_syntax_and_argument_checks(self) -> None:
         self.assertEqual(subprocess.run(["bash", "-n", str(SETUP)]).returncode, 0)
-        res = subprocess.run(["bash", str(SETUP), "--dir", "relative"], capture_output=True, text=True, timeout=30)
+        res = subprocess.run(["bash", str(SETUP), "--dir", "relative"], capture_output=True, text=True, timeout=180)
         self.assertEqual(res.returncode, 2)
-        res = subprocess.run(["bash", str(SETUP), "--dir", "/data/$(id)"], capture_output=True, text=True, timeout=30)
+        res = subprocess.run(["bash", str(SETUP), "--dir", "/data/$(id)"], capture_output=True, text=True, timeout=180)
         self.assertEqual(res.returncode, 2)
         text = SETUP.read_text(encoding="utf-8")
         for needle in ("--memory 64m", "--pids-limit 64", "--cap-drop ALL", "write_marker true", 'cgroup_manager = \\"cgroupfs\\"',

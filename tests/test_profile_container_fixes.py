@@ -87,7 +87,7 @@ class TestCatalogRules(unittest.TestCase):
                     stub.chmod(0o755)
                     script = script.replace("/tmp/login", f"{td}/login").replace("/bin/ash", str(stub)).replace("cd /work", "cd /")
                     res = subprocess.run(["/bin/sh", "-c", script], env={"PATH": f"{td}:{os.environ['PATH']}", key: secret},
-                                         capture_output=True, text=True, timeout=30)
+                                         capture_output=True, text=True, timeout=180)
                     self.assertEqual(res.stdout.strip(), expected, res.stderr)
                     for file in Path(td).glob("login*"):
                         self.assertEqual(file.stat().st_mode & 0o777, 0o600)
@@ -108,7 +108,7 @@ class TestGeneratedLoginsAreUsed(unittest.TestCase):
                 stub.chmod(0o755)
                 script = script.replace(path, str(stub))
             return subprocess.run(["/bin/sh", "-c", script], env={"PATH": f"{td}:{os.environ['PATH']}", **env},
-                                  capture_output=True, text=True, timeout=30)
+                                  capture_output=True, text=True, timeout=180)
 
     def test_owncast_never_starts_with_its_public_default_login(self) -> None:
         stub = {"/app/owncast": 'echo "$@"'}

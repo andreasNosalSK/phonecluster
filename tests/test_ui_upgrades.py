@@ -231,7 +231,7 @@ class TestDashboardComposeAndCatalogApi(unittest.TestCase):
     def tearDown(self) -> None:
         self.dash.shutdown()
         self.dash.server_close()
-        self.thread.join(timeout=2.0)
+        self.thread.join(timeout=20.0)
 
     def _request(
         self,

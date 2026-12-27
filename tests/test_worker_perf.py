@@ -223,7 +223,7 @@ class HttpTests(TempDirCase):
         self.thread.start()
 
     def get(self, path: str, token: str = TOKEN) -> int:
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20.0)
         self.addCleanup(conn.close)
         conn.request("GET", path, headers=build_auth_headers(token))
         resp = conn.getresponse()

@@ -53,6 +53,11 @@ from phonecluster.supervisor import (
 )
 from phonecluster.worker import WorkerHTTPServer, WorkerState
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from calm_host import calm_host as setUpModule  # noqa: E402,F401
+from free_ports import free_port  # noqa: E402
+from waiting import wait_until  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -62,7 +67,7 @@ def _http_req(
     method: str = "GET",
     body: bytes | dict | None = None,
     headers: dict[str, str] | None = None,
-    timeout: float = 8.0,
+    timeout: float = 60.0,
 ) -> tuple[int, dict]:
     hdrs = dict(headers or {})
     raw_body: bytes | None = None
@@ -108,7 +113,7 @@ class _TcpEchoServer:
             except OSError:
                 return
             try:
-                conn.settimeout(2.0)
+                conn.settimeout(20.0)
                 data = conn.recv(4096)
                 if data:
                     conn.sendall(b"ECHO:" + data)
@@ -123,10 +128,14 @@ class _TcpEchoServer:
     def close(self) -> None:
         self._stop.set()
         try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        except OSError:
+            pass
+        try:
             self._sock.close()
         except OSError:
             pass
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 class _UdpEchoServer:
@@ -157,10 +166,14 @@ class _UdpEchoServer:
     def close(self) -> None:
         self._stop.set()
         try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        except OSError:
+            pass
+        try:
             self._sock.close()
         except OSError:
             pass
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 class TestAppsIngressThermal(unittest.TestCase):
@@ -408,7 +421,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             srv = WorkerHTTPServer(("127.0.0.1", 0), state)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -465,14 +478,15 @@ class TestAppsIngressThermal(unittest.TestCase):
                 self.assertEqual(code_st, 200, res_st)
                 self.assertEqual(res_st["service"]["status"], "stopped")
 
-                # Wait briefly for BOOT_OK log line
-                time.sleep(0.35)
-                code_l, res_l = _http_req(
-                    f"{base}/services/heavy-worker/logs?tail=50",
-                    headers=build_signed_auth_headers(token, method="GET", path="/services/heavy-worker/logs"),
-                )
-                self.assertEqual(code_l, 200, res_l)
-                self.assertIn("BOOT_OK", res_l.get("logs", ""))
+                def boot_logged() -> bool:
+                    code_l, res_l = _http_req(
+                        f"{base}/services/heavy-worker/logs?tail=50",
+                        headers=build_signed_auth_headers(token, method="GET", path="/services/heavy-worker/logs"),
+                    )
+                    self.assertEqual(code_l, 200, res_l)
+                    return "BOOT_OK" in res_l.get("logs", "")
+
+                wait_until(boot_logged, "BOOT_OK in the log")
 
                 # Verify GET /health reports managed_services_count & ram_reserved_mb
                 code_h, res_h = _http_req(
@@ -577,13 +591,8 @@ class TestAppsIngressThermal(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mgr_meta.expose(IngressRouteConfig(listen_port=29112, target_node="evil", target_port=80))
 
-                # Pick two free ephemeral ports for real TCP & UDP ingress binding
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tmp:
-                    s_tmp.bind(("127.0.0.1", 0))
-                    tcp_listen_port = int(s_tmp.getsockname()[1])
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u_tmp:
-                    u_tmp.bind(("127.0.0.1", 0))
-                    udp_listen_port = int(u_tmp.getsockname()[1])
+                # Pick two free ports for real TCP & UDP ingress binding
+                tcp_listen_port, udp_listen_port = free_port(), free_port()
 
                 # Real TCP Ingress end-to-end relay
                 tcp_info = mgr.expose(
@@ -597,7 +606,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                     )
                 )
                 self.assertTrue(tcp_info["running"])
-                with socket.create_connection(("127.0.0.1", tcp_listen_port), timeout=3.0) as cli:
+                with socket.create_connection(("127.0.0.1", tcp_listen_port), timeout=20.0) as cli:
                     cli.sendall(b"hello-phonecluster")
                     reply = cli.recv(1024)
                 self.assertEqual(reply, b"ECHO:hello-phonecluster")
@@ -621,7 +630,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 u3 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     for u_sock, msg in ((u1, b"pkt1"), (u2, b"pkt2")):
-                        u_sock.settimeout(2.0)
+                        u_sock.settimeout(20.0)
                         u_sock.sendto(msg, ("127.0.0.1", udp_listen_port))
                         resp, _ = u_sock.recvfrom(1024)
                         self.assertEqual(resp, b"UDPECHO:" + msg)
@@ -630,6 +639,8 @@ class TestAppsIngressThermal(unittest.TestCase):
                     u3.sendto(b"pkt3-overflow", ("127.0.0.1", udp_listen_port))
                     with self.assertRaises(socket.timeout):
                         u3.recvfrom(1024)
+                    wait_until(lambda: any(r["proto"] == "udp" and r["rejected_connections"] for r in mgr.list_routes()),
+                               "the refused session")
                 finally:
                     u1.close()
                     u2.close()
@@ -672,7 +683,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg_path = td_path / "cluster.json"
             cfg = ClusterConfig(
@@ -704,7 +715,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 enable_ingress=True,
             )
             d_port = d_srv.server_address[1]
-            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             try:
                 base = f"http://127.0.0.1:{d_port}"
@@ -775,14 +786,16 @@ class TestAppsIngressThermal(unittest.TestCase):
                 self.assertEqual(c_dep, 200, r_dep)
                 self.assertTrue(r_dep["ok"])
 
-                time.sleep(0.35)
                 c_ps, r_ps = _http_req(f"{base}/api/apps/deployed", headers=auth_hdrs)
                 self.assertEqual(c_ps, 200)
                 self.assertTrue(any(s["name"] == "smoke-daemon" for s in r_ps["services"]))
 
-                c_lg, r_lg = _http_req(f"{base}/api/apps/logs?name=smoke-daemon&node_id=node1&tail=50", headers=auth_hdrs)
-                self.assertEqual(c_lg, 200, r_lg)
-                self.assertIn("SMOKE_READY", r_lg["logs"])
+                def ready_logged() -> bool:
+                    c_lg, r_lg = _http_req(f"{base}/api/apps/logs?name=smoke-daemon&node_id=node1&tail=50", headers=auth_hdrs)
+                    self.assertEqual(c_lg, 200, r_lg)
+                    return "SMOKE_READY" in r_lg["logs"]
+
+                wait_until(ready_logged, "SMOKE_READY in the log")
 
                 c_rm, r_rm = _http_req(
                     f"{base}/api/apps/action",
@@ -802,9 +815,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 self.assertTrue(r_dp["deleted"])
 
                 # 4. Dynamic Ingress API + real TCP relay through Dashboard server
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_tmp:
-                    s_tmp.bind(("127.0.0.1", 0))
-                    ing_port = int(s_tmp.getsockname()[1])
+                ing_port = free_port()
 
                 c_ex, r_ex = _http_req(
                     f"{base}/api/ingress/expose",
@@ -820,7 +831,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                     headers=auth_hdrs,
                 )
                 self.assertEqual(c_ex, 200, r_ex)
-                with socket.create_connection(("127.0.0.1", ing_port), timeout=3.0) as cli:
+                with socket.create_connection(("127.0.0.1", ing_port), timeout=20.0) as cli:
                     cli.sendall(b"via-dashboard")
                     self.assertEqual(cli.recv(1024), b"ECHO:via-dashboard")
 
@@ -905,7 +916,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg_path = td_path / "cluster.json"
             cfg = ClusterConfig(
@@ -979,7 +990,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                     ["bash", str(hook_sh), "--node-id", "node2", "--dry-run"],
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=180,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("install_tier2_boot_hook.sh", proc.stdout)
@@ -1004,7 +1015,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg = ClusterConfig(
                 cluster_name="stack-test",
@@ -1025,7 +1036,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 enable_ingress=False,
             )
             d_port = d_srv.server_address[1]
-            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             try:
                 # 1. Invalid chroot_path rejected cleanly by worker POST /exec

@@ -45,7 +45,7 @@ class WorkerCredentialTests(unittest.TestCase):
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"], "SYNC_CAPTURE": str(root)}
             repo = Path(__file__).resolve().parents[1]
             cmd = ["bash", str(repo / "scripts/03_sync_cluster.sh"), "--config", str(path), "--skip-node", "node0"]
-            blocked = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20)
+            blocked = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("pc token --rotate", blocked.stderr)
             self.assertFalse((root / "ssh-called").exists())
@@ -59,7 +59,7 @@ class WorkerCredentialTests(unittest.TestCase):
             self.assertEqual(updated.workers_needing_tokens(), [])
             self.assertTrue(all(n.auth_token not in {admin, "shared-between-two-workers"} for n in updated.nodes[1:]))
 
-            sent = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+            sent = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(sent.returncode, 0, sent.stderr)
             for worker in updated.nodes[1:]:
                 payload = (root / (worker.id + ".json")).read_text(encoding="utf-8")

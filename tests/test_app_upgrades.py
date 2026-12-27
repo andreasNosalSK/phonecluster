@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,9 @@ from phonecluster.config import AutoUpdateConfig, ClusterConfig, IngressRouteCon
 from phonecluster.master import MasterController, NodeSnapshot
 from phonecluster.state_vault import create_worker_state_snapshot
 from phonecluster.supervisor import SERVICE_FEATURES, ServiceSupervisor
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 PASSWORD = "hunter2-only-on-the-phone"
 
@@ -198,7 +202,7 @@ class WorkerTests(unittest.TestCase):
             t.start()
             self.assertFalse(supervisor._answers(port, 2.0))
             self.assertTrue(supervisor._answers(port, 0.2))
-            t.join(5)
+            t.join(20.0)
             for s in held:
                 s.close()
         self.assertFalse(supervisor._answers(port))
@@ -220,7 +224,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(ask(0, "web:9"), {"state": "downloading"})
         pull = self.sup._pulls["web:9"]
         self.eng.gate.set()
-        self.assertTrue(pull.done.wait(5))
+        self.assertTrue(pull.done.wait(20.0))
         pulls = len(self.eng.calls)
         self.assertEqual((ask(image="web:9")["state"], len(self.eng.calls)), ("error", pulls))
         self.eng.pull_error = ""
@@ -843,10 +847,7 @@ class UpgradeTests(MasterFixture):
 
 
     def test_a_restricted_port_stays_restricted(self) -> None:
-        import socket
-
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            port = free.getsockname()[1]
+        port = free_port()
         self.profiles["web"]["ports"] = [{"proto": "tcp", "internal": 80, "expose": port}]
         self.addCleanup(self.sup.service_action, "web", {"action": "remove"})
         self.deploy("web", allow_from=["127.0.0.1"])
@@ -1097,7 +1098,7 @@ class ApiTests(MasterFixture):
                 return exc.code, json.loads(exc.read() or b"{}")
 
     def finished(self) -> dict:
-        end = time.monotonic() + 10
+        end = time.monotonic() + 60
         while True:
             job = self.req("/api/apps/upgrades")[1]["jobs"][0]
             if job["state"] != "running":

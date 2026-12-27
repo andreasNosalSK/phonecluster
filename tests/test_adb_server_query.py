@@ -56,7 +56,7 @@ class FakeAdbServer:
         self.patch.stop()
         self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
-        self.thread.join(timeout=5)
+        self.thread.join(timeout=20.0)
 
 
 class AdbServerQueryTests(unittest.TestCase):

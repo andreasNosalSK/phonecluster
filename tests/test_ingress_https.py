@@ -12,6 +12,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,14 +39,11 @@ from phonecluster.tls_ca import (
     validate_san,
 )
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 APPS_DIR = REPO_ROOT / "apps"
-
-
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 class _StreamingTcpEchoServer:
@@ -74,7 +72,7 @@ class _StreamingTcpEchoServer:
 
     def _handle(self, conn: socket.socket) -> None:
         try:
-            conn.settimeout(5.0)
+            conn.settimeout(20.0)
             while not self._stop.is_set():
                 chunk = conn.recv(16384)
                 if not chunk:
@@ -91,10 +89,14 @@ class _StreamingTcpEchoServer:
     def close(self) -> None:
         self._stop.set()
         try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        except OSError:
+            pass
+        try:
             self._sock.close()
         except OSError:
             pass
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -188,7 +190,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "verify", "-CAfile", res["ca_cert_path"], res["server_cert_path"]],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=False,
             )
             self.assertEqual(v_proc.returncode, 0, v_proc.stderr + v_proc.stdout)
@@ -198,7 +200,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "x509", "-in", res["ca_cert_path"], "-noout", "-text"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=True,
             ).stdout
             self.assertIn("CA:TRUE", ca_txt)
@@ -209,7 +211,7 @@ class TestLocalClusterCA(unittest.TestCase):
                 ["openssl", "x509", "-in", res["server_cert_path"], "-noout", "-text"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
                 check=True,
             ).stdout
             self.assertIn("CA:FALSE", srv_txt)
@@ -391,10 +393,10 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                 try:
                     # 1. UDP rejects tls=True
                     with self.assertRaises(ValueError):
-                        IngressRouteConfig(listen_port=_free_tcp_port(), target_node="node1", target_port=backend.port, proto="udp", tls=True)
+                        IngressRouteConfig(listen_port=free_port(), target_node="node1", target_port=backend.port, proto="udp", tls=True)
 
                     # 2. Exposing tls=True on an empty ca_dir auto-initializes Local Cluster CA cleanly
-                    tls_port = _free_tcp_port()
+                    tls_port = free_port()
                     info = mgr.expose(
                         IngressRouteConfig(
                             listen_port=tls_port,
@@ -416,7 +418,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
 
                     # 3. Trusted TLS client (hostname 'localhost') exchanges small + large (96 KiB) streams
                     trusted_ctx = ssl.create_default_context(cafile=str(ca_cert))
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with trusted_ctx.wrap_socket(raw, server_hostname="localhost") as tls_cli:
                             msg = b"GET /alive HTTP/1.1\r\nHost: localhost\r\n\r\n"
                             tls_cli.sendall(msg)
@@ -427,23 +429,23 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                             self.assertEqual(_recv_exact(tls_cli, len(large_payload)), large_payload)
 
                     # 4. Trusted TLS client verifying IP SAN '127.0.0.1'
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with trusted_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls_cli:
                             tls_cli.sendall(b"IP-SAN-OK")
                             self.assertEqual(_recv_exact(tls_cli, 9), b"IP-SAN-OK")
 
                     # 5. Untrusted client (without ca-cert.pem) MUST reject certificate!
                     untrusted_ctx = ssl.create_default_context()
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with self.assertRaises(ssl.SSLCertVerificationError):
                             with untrusted_ctx.wrap_socket(raw, server_hostname="localhost"):
                                 pass
 
                     # 6. Slowloris stalled client MUST NOT block accept loop and must time out cleanly
-                    slow_sock = socket.create_connection(("127.0.0.1", tls_port), timeout=3.0)
+                    slow_sock = socket.create_connection(("127.0.0.1", tls_port), timeout=20.0)
                     try:
                         # Immediately connect a legitimate TLS client while slow_sock holds handshake open
-                        with socket.create_connection(("127.0.0.1", tls_port), timeout=3.0) as raw_fast:
+                        with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw_fast:
                             with trusted_ctx.wrap_socket(raw_fast, server_hostname="localhost") as tls_fast:
                                 tls_fast.sendall(b"FAST-PATH")
                                 self.assertEqual(_recv_exact(tls_fast, 9), b"FAST-PATH")
@@ -457,7 +459,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                     plain_info = mgr.set_route_tls(tls_port, enabled=False)
                     self.assertFalse(plain_info["tls"])
                     self.assertTrue(plain_info["running"])
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=3.0) as cli:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as cli:
                         cli.sendall(b"PLAIN-AFTER-TOGGLE")
                         self.assertEqual(_recv_exact(cli, 18), b"PLAIN-AFTER-TOGGLE")
 
@@ -475,7 +477,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                         replace_for_app=True,
                     )
                     self.assertTrue(re_tls["tls"])
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with trusted_ctx.wrap_socket(raw, server_hostname="localhost") as tls_cli:
                             tls_cli.sendall(b"RE-ENABLED-TLS")
                             self.assertEqual(_recv_exact(tls_cli, 14), b"RE-ENABLED-TLS")
@@ -488,18 +490,18 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                     self.assertEqual(mgr.reload_tls_contexts(), 1)
 
                     old_ctx = ssl.create_default_context(cafile=str(old_ca_copy))
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with self.assertRaises(ssl.SSLCertVerificationError):
                             with old_ctx.wrap_socket(raw, server_hostname="localhost"):
                                 pass
                     new_ctx = ssl.create_default_context(cafile=str(ca_cert))
-                    with socket.create_connection(("127.0.0.1", tls_port), timeout=5.0) as raw:
+                    with socket.create_connection(("127.0.0.1", tls_port), timeout=20.0) as raw:
                         with new_ctx.wrap_socket(raw, server_hostname="localhost") as tls_cli:
                             tls_cli.sendall(b"ROTATED-OK")
                             self.assertEqual(_recv_exact(tls_cli, 10), b"ROTATED-OK")
 
                     # 10. Separate plaintext TCP route (tls=False) still works unchanged
-                    plain_port = _free_tcp_port()
+                    plain_port = free_port()
                     mgr.expose(
                         IngressRouteConfig(
                             listen_port=plain_port,
@@ -510,7 +512,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                             tls=False,
                         )
                     )
-                    with socket.create_connection(("127.0.0.1", plain_port), timeout=3.0) as cli:
+                    with socket.create_connection(("127.0.0.1", plain_port), timeout=20.0) as cli:
                         cli.sendall(b"STILL-PLAIN")
                         self.assertEqual(_recv_exact(cli, 11), b"STILL-PLAIN")
 
@@ -536,7 +538,7 @@ class TestLiveIngressHTTPS(unittest.TestCase):
                     with self.assertRaises(LocalCAError) as ctx:
                         mgr.expose(
                             IngressRouteConfig(
-                                listen_port=_free_tcp_port(),
+                                listen_port=free_port(),
                                 target_node="node1",
                                 target_port=9191,
                                 proto="tcp",

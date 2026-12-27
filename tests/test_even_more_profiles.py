@@ -122,7 +122,7 @@ class TestSteamcmdLauncher(unittest.TestCase):
     def _run(self, **env: str) -> subprocess.CompletedProcess[str]:
         base = {"PATH": "/usr/bin:/bin", "STEAM_DATA": "/nonexistent", "STEAM_APP_ID": "896660",
                 "STEAM_SERVER_BIN": "valheim_server.x86_64", "STEAM_SERVER_ARGS": "-port 2456"}
-        return subprocess.run(["sh", str(STEAMCMD)], env={**base, **env}, capture_output=True, text=True, timeout=30)
+        return subprocess.run(["sh", str(STEAMCMD)], env={**base, **env}, capture_output=True, text=True, timeout=180)
 
     def test_profile_pins_the_bootstrap_checksum(self) -> None:
         env = _raw("steam-valheim")["env_defaults"]

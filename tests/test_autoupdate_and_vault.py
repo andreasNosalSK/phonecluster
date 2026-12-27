@@ -130,7 +130,7 @@ class UpdateOperationLockTests(unittest.TestCase):
                     self.assertEqual(nested, marker)
                 self.assertEqual(json.loads(marker.read_text())["reason"], "rollout")
                 task = pool.submit(other_backup)
-                self.assertTrue(waiting.wait(5))
+                self.assertTrue(waiting.wait(20.0))
                 self.assertFalse(entered.wait(0.15), "backup overlapped an active rollout")
                 self.assertTrue(is_update_lock_held(state)[0])
             task.result(timeout=5)
@@ -174,7 +174,7 @@ with update_operation_lock(Path(sys.argv[1]), "interrupted"):
 """
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            result = subprocess.run([sys.executable, "-c", child, tmp], cwd=REPO_ROOT, timeout=10)
+            result = subprocess.run([sys.executable, "-c", child, tmp], cwd=REPO_ROOT, timeout=180)
             self.assertEqual(result.returncode, 7)
             self.assertFalse(is_update_lock_held(state)[0])
             with update_operation_lock(state, "retry") as marker:
@@ -642,7 +642,7 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
 
             srv, _guard, stop_ev = create_worker_server("127.0.0.1", 0, w_state_obj, tls_context=tls_ctx)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             self.workers[nid] = {
                 "server": srv,
@@ -772,7 +772,7 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
         opener = build_worker_opener(allow_plaintext=False)
         req_plain = worker_request(legacy_node, "127.0.0.1", 8765, "/health", require_tls=False)
         with self.assertRaises(urllib.error.URLError):
-            opener.open(req_plain, timeout=2.0)
+            opener.open(req_plain, timeout=20.0)
 
     def test_backup_targets_master_worker_both_storage_node_and_restore(self) -> None:
         # Test all 4 backup_target modes cleanly
@@ -923,7 +923,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
                 home_dir=root,
             )
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
             headers = {
@@ -934,7 +934,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
             try:
                 # 1. Read-only status & probe-path work with Bearer token even when --require-auth is OFF
                 req_st = urllib.request.Request(f"{base}/api/autoupdate/status", headers=build_auth_headers(cfg.auth_token))
-                with urllib.request.urlopen(req_st, timeout=5) as r:
+                with urllib.request.urlopen(req_st, timeout=20.0) as r:
                     self.assertEqual(r.status, 200)
                     st_data = json.loads(r.read().decode("utf-8"))
                     self.assertFalse(st_data["dashboard_require_auth"])
@@ -945,7 +945,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req_prb, timeout=5) as r:
+                with urllib.request.urlopen(req_prb, timeout=20.0) as r:
                     self.assertEqual(r.status, 200)
                     self.assertTrue(json.loads(r.read().decode("utf-8"))["valid"])
 
@@ -965,7 +965,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
                         method="POST",
                     )
                     with self.assertRaises(urllib.error.HTTPError, msg=f"{mpath} must 403 without --require-auth") as cm:
-                        urllib.request.urlopen(req, timeout=5)
+                        urllib.request.urlopen(req, timeout=20.0)
                     self.assertEqual(cm.exception.code, 403)
                     cm.exception.close()
 
@@ -977,7 +977,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req_cfg, timeout=5) as r:
+                with urllib.request.urlopen(req_cfg, timeout=20.0) as r:
                     self.assertEqual(r.status, 200)
                     body = json.loads(r.read().decode("utf-8"))
                     self.assertTrue(body["saved"])

@@ -1296,7 +1296,7 @@ class PinnedTlsEndToEnd(unittest.TestCase):
                              home_dir=home)
             st.supervisor.docker_data_root = (home / "docker-data").resolve()
             srv, _g, stop = create_worker_server("127.0.0.1", 0, st, tls_context=build_server_context(ident.cert_path, ident.key_path))
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             def _close(s=srv, e=stop):
                 e.set()

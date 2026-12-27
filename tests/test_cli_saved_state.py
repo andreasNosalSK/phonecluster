@@ -85,7 +85,7 @@ class TestSavedStateCommands(unittest.TestCase):
             "print(json.dumps([m for m in ('phonecluster.master', 'phonecluster.transport') if m in sys.modules]))\n"
         )
         res = subprocess.run([sys.executable, "-c", code, str(self.cfg_path), json.dumps(COMMANDS)],
-                             capture_output=True, text=True, cwd=REPO, timeout=60)
+                             capture_output=True, text=True, cwd=REPO, timeout=180)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout.splitlines()[-1]), [])
 

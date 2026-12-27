@@ -123,7 +123,7 @@ class TestRootInstallScriptsValidatePaths(unittest.TestCase):
     def _run(self, script: str, *args: str) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if k != "PHONECLUSTER_CONFIG"}
         return subprocess.run(
-            ["bash", str(SCRIPTS_DIR / script), *args], env=env, capture_output=True, text=True, timeout=30
+            ["bash", str(SCRIPTS_DIR / script), *args], env=env, capture_output=True, text=True, timeout=180
         )
 
     def test_apt_hook_rejects_paths_that_could_break_out_of_the_root_hook(self) -> None:

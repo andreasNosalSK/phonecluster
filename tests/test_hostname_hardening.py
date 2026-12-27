@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,9 @@ from phonecluster.config import ClusterConfig, NodeConfig
 from phonecluster.forward_auth import ForwardAuthManager
 from phonecluster.ingress import IngressManager
 from phonecluster.tls_ca import LocalCAError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 HOST = "app.home.arpa"
 
@@ -177,8 +181,7 @@ class ManagerTests(_NameCase):
         cfg = ClusterConfig(cluster_name="t", auth_token=self.OLD,
                             nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")])
         cfg.hostname_routes = [r.to_dict() for r in routes]
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            cfg.hostname_https_port = free.getsockname()[1]
+        cfg.hostname_https_port = free_port()
         manager = IngressManager(SimpleNamespace(config=cfg, config_lock=threading.RLock(), transport=None),
                                  ca_dir=self.ca)
         self.addCleanup(manager.stop_all)

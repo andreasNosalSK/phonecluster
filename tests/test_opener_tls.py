@@ -56,7 +56,7 @@ class TestLateCertificates(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as home:
             out = subprocess.run([sys.executable, "-c", code], cwd=_ROOT, env={**os.environ, "HOME": home},
-                                 capture_output=True, text=True, timeout=60)
+                                 capture_output=True, text=True, timeout=180)
         self.assertEqual((out.stdout.strip(), out.returncode), ("0", 0), out.stderr)
 
     def test_servers_are_still_verified(self) -> None:
@@ -77,7 +77,7 @@ class TestLateCertificates(unittest.TestCase):
                     opener = build()
                     for _ in range(2):
                         with self.assertRaises(urllib.error.URLError) as caught:
-                            opener.open(url, timeout=5.0)
+                            opener.open(url, timeout=20.0)
                         self.assertIsInstance(caught.exception.reason, ssl.SSLCertVerificationError)
                     with mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(info["ca_cert_path"])}):
                         trusting = build()

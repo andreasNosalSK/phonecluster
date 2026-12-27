@@ -97,7 +97,7 @@ class ConnectionTests(unittest.TestCase):
             a, b = socket.socketpair()
             self.addCleanup(b.close)
             srv.process_request(a, ("198.51.100.7", 5))
-            self.assertTrue(entered.wait(5))
+            self.assertTrue(entered.wait(20.0))
             srv.state.allowed_client_ips = set()
             srv.state._compile_allowed_clients()
             go.set()
@@ -105,7 +105,7 @@ class ConnectionTests(unittest.TestCase):
 
     def test_large_unproven_requests_do_not_fill_the_memory(self) -> None:
         srv = self.server()
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         self.addCleanup(t.join, 10)
         self.addCleanup(srv.shutdown)

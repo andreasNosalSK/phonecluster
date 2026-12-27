@@ -133,7 +133,7 @@ class InstallerNextStepsTests(unittest.TestCase):
         cmd = ["bash", str(root / "phonecluster" / "install.sh"), "--master", "--non-interactive"]
         if node_id:
             cmd.extend(["--node-id", node_id])
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, start_new_session=True, timeout=60)
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, start_new_session=True, timeout=180)
 
     def test_custom_master_id_and_token_survive_reinstall(self):
         with tempfile.TemporaryDirectory() as tmp:

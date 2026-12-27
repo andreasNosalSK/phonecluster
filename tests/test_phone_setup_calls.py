@@ -21,7 +21,7 @@ from phonecluster.onboard import apply_android_adb_hardening  # noqa: E402
 
 def _sh(script: str, path: str = "") -> subprocess.CompletedProcess:
     env = {**os.environ, "PATH": f"{path}:{os.environ['PATH']}"} if path else None
-    return subprocess.run(["sh", "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=20)
+    return subprocess.run(["sh", "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=180)
 
 
 class StepsInOneCallTest(unittest.TestCase):
@@ -110,7 +110,7 @@ class PhoneCallsTest(unittest.TestCase):
                 prelude = (f'CHANNEL=termux; UPGRADE={int(upgrade)}; pkg() {{ echo "$1" >> {log}; }}; fail() {{ exit 9; }}\n'
                            f'dpkg() {{ echo repair >> {log}; false; }}\n')
                 # No termux-wake-lock on this computer, so the packages count as missing.
-                res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=20)
+                res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=180)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 # An installation that was cut off has to be finished first, or apt refuses everything.
                 self.assertEqual(log.read_text().split(), ["repair", *wanted])
@@ -129,7 +129,7 @@ class PhoneCallsTest(unittest.TestCase):
                     f'apt-get() {{ echo "$1" >> {log}; [ "$1" != update ] || {str(update_works).lower()}; }}\n'
                     f'dpkg() {{ echo repair >> {log}; false; }}\n'
                 )
-                res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=20)
+                res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=180)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(log.read_text().split(), ["repair", "update", "install"])
 

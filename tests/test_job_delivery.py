@@ -166,7 +166,7 @@ class TestJobDelivery(unittest.TestCase):
 
         def execute(node, spec):
             if spec.job_id == "job-0":
-                self.assertTrue(other_started.wait(timeout=3), "compute work was starved")
+                self.assertTrue(other_started.wait(timeout=20.0), "compute work was starved")
             elif spec.job_id == "other":
                 other_started.set()
             return "ok", {"returncode": 0}

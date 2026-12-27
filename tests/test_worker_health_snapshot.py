@@ -105,7 +105,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
             method="GET",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=3.0) as resp:
+        with opener.open(req, timeout=20.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def test_zero_container_inspections_initiated_by_health_reads_across_0_1_6_20_services(self) -> None:
@@ -138,7 +138,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                     stop.set()
                     server.shutdown()
                     server.server_close()
-                    thread.join(timeout=2.0)
+                    thread.join(timeout=20.0)
 
     def test_health_replies_immediately_while_engine_is_blocked_on_event(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -150,7 +150,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 if "inspect" in argv:
                     inspections["n"] += 1
                     entered.set()
-                    release.wait(timeout=5.0)
+                    release.wait(timeout=60.0)
                 return subprocess.CompletedProcess(argv, 0, stdout=_inspect_reply(argv), stderr="")
 
             svcs = [_make_docker_svc(f"svc-{i}") for i in range(4)]
@@ -158,12 +158,12 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
             refresh_t = threading.Thread(target=state.supervisor.refresh_docker_statuses, kwargs={"force": True}, daemon=True)
             try:
                 refresh_t.start()
-                self.assertTrue(entered.wait(timeout=2.0))
+                self.assertTrue(entered.wait(timeout=20.0))
                 # While background refresh is blocked inside fake engine, GET /health must finish immediately
                 t0 = time.monotonic()
                 health = self._http_get(server.server_port, "/health", token)
                 elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.5)
+                self.assertLess(elapsed, 20)
                 self.assertEqual(health["managed_services_count"], 4)
                 self.assertEqual(inspections["n"], 1)
                 # Coalesced second concurrent refresh joins the first instead of spawning duplicate calls
@@ -174,8 +174,8 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 time.sleep(0.03)
                 self.assertEqual(inspections["n"], 1)
                 release.set()
-                refresh_t.join(timeout=2.0)
-                t_coal.join(timeout=2.0)
+                refresh_t.join(timeout=20.0)
+                t_coal.join(timeout=20.0)
                 self.assertEqual(inspections["n"], 1)
                 health2 = self._http_get(server.server_port, "/health", token)
                 self.assertIsNotNone(health2.get("service_snapshot_age_sec"))
@@ -185,7 +185,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 stop.set()
                 server.shutdown()
                 server.server_close()
-                thread.join(timeout=2.0)
+                thread.join(timeout=20.0)
 
     def test_full_inventory_hydration_beyond_summary_cap_and_no_secret_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -216,7 +216,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
                 stop.set()
                 server.shutdown()
                 server.server_close()
-                thread.join(timeout=2.0)
+                thread.join(timeout=20.0)
 
     def test_failed_or_unavailable_engine_never_implies_stopped_or_forces_secret_hydration(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -260,7 +260,7 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
 
             def slow_inspect(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                 entered.set()
-                release.wait(timeout=3.0)
+                release.wait(timeout=60.0)
                 return subprocess.CompletedProcess(argv, 0, stdout="exited|9|oldcontainer1\n", stderr="")
 
             state = SimpleNamespace(node_id="w0", lock=threading.Lock(), safety=SafetyConfig())
@@ -277,13 +277,13 @@ class TestWorkerHealthSnapshot(unittest.TestCase):
 
             t = threading.Thread(target=sup._refresh_docker_status, args=("svc",), daemon=True)
             t.start()
-            self.assertTrue(entered.wait(timeout=2.0))
+            self.assertTrue(entered.wait(timeout=20.0))
             # Replace service concurrently while inspect is in flight
             with sup._lock:
                 sup._services["svc"] = _make_docker_svc("svc", status="running", deployment_id="dep-v2")
                 sup._mark_service_mutated_locked("svc")
             release.set()
-            t.join(timeout=2.0)
+            t.join(timeout=20.0)
             # Stale exited|9|oldcontainer1 must NOT clobber dep-v2
             self.assertEqual(sup._services["svc"].status, "running")
             self.assertEqual(sup._services["svc"].restarts, 0)

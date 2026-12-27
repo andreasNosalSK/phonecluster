@@ -70,7 +70,7 @@ class TestServicesSleepAndStop(unittest.TestCase):
                 for name, proc in procs.items():
                     with self.subTest(service=name):
                         # -15 would mean the default action, which process 1 of a container does not get.
-                        self.assertEqual(proc.wait(timeout=10), 0)
+                        self.assertEqual(proc.wait(timeout=60), 0)
             finally:
                 for proc in procs.values():
                     if proc.poll() is None:
@@ -81,7 +81,7 @@ class TestServicesSleepAndStop(unittest.TestCase):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and proc.poll() is None:
             try:
-                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                socket.create_connection(("127.0.0.1", port), timeout=20.0).close()
                 return
             except OSError:
                 time.sleep(0.05)

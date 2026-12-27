@@ -65,12 +65,15 @@ class RunParallelTests(unittest.TestCase):
             self.assertIn(needle, out)
 
     def test_a_hung_file_is_stopped_and_shows_its_output(self) -> None:
-        self.add("test_hangs.py", "    def test_one(self):\n        print('got here', flush=True)\n        __import__('time').sleep(60)\n")
-        with mock.patch.object(run_parallel, "FILE_TIMEOUT_SEC", 1.5):
-            code, out = self.run_all()
-        self.assertEqual(code, 1)
+        self.add("test_hangs.py", "    def test_one(self):\n        print('got here', flush=True)\n        __import__('time').sleep(600)\n")
+        for limit in (1.5, 15, 120):  # a busy computer needs longer to start the test
+            with mock.patch.object(run_parallel, "FILE_TIMEOUT_SEC", limit):
+                code, out = self.run_all()
+            self.assertEqual(code, 1)
+            self.assertIn(f"stopped after {limit:g}s", out)
+            if "got here" in out:
+                break
         self.assertIn("got here", out)
-        self.assertIn("stopped after 1.5s", out)
 
     def test_a_pattern_without_files_is_an_error(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no test file matches"):

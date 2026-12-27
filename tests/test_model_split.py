@@ -454,7 +454,7 @@ class StartScriptTests(unittest.TestCase):
             done = Path(tmp) / f"llama-{self._build()}"  # counts as installed, so nothing is downloaded
             done.mkdir()
             (done / ".complete").touch()
-            return subprocess.run(["sh", str(self.SCRIPT), *args], capture_output=True, text=True, timeout=30,
+            return subprocess.run(["sh", str(self.SCRIPT), *args], capture_output=True, text=True, timeout=180,
                                   env={"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "SPLIT_DATA_DIR": tmp, **env})
 
     def _build(self) -> str:

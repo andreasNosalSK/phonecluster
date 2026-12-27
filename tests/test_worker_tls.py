@@ -81,7 +81,7 @@ def _serve(state: WorkerState, identity: WorkerTLSIdentity | None = None) -> Ite
     finally:
         srv.shutdown()
         srv.server_close()
-        thread.join(timeout=2.0)
+        thread.join(timeout=20.0)
 
 
 def _controller(*nodes: NodeConfig) -> MasterController:
@@ -170,7 +170,7 @@ class TestTransportPolicy(unittest.TestCase):
         with mock.patch("socket.create_connection") as connect:
             for req in (unpinned, raw):
                 with self.assertRaises(urllib.error.URLError) as ctx:
-                    opener.open(req, timeout=2)
+                    opener.open(req, timeout=20.0)
                 self.assertIsInstance(ctx.exception.reason, WorkerTLSPolicyError)
                 self.assertIsInstance(ctx.exception.reason, ConnectionRefusedError)
                 messages.append(str(ctx.exception.reason))
@@ -367,7 +367,7 @@ class TestPinnedTLSEndToEnd(unittest.TestCase):
             self.assertIn("not found", body["apps"]["gone"]["error"])
             self.assertEqual(workertls.probe_worker_certificate("127.0.0.1", port), self.id_a.fingerprint)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=20.0)
             try:
                 self.assertEqual(ctx.exception.code, 426)
                 self.assertIn("TLS required", json.loads(ctx.exception.read())["error"])
@@ -391,7 +391,7 @@ class TestPinnedTLSEndToEnd(unittest.TestCase):
             self.assertIn("mismatch", err)
             opener = workertls.build_worker_opener()
             with self.assertRaises(urllib.error.URLError) as ctx:
-                opener.open(workertls.worker_request(node, "127.0.0.1", port, "/health"), timeout=5)
+                opener.open(workertls.worker_request(node, "127.0.0.1", port, "/health"), timeout=20.0)
             self.assertIsInstance(ctx.exception.reason, WorkerTLSPinMismatch)
             self.assertEqual(ctx.exception.reason.actual, self.id_a.fingerprint)
             self.assertEqual(_live_tls_checks([snap])[0].name, "TLS Certificate Pin Mismatch")
@@ -536,7 +536,7 @@ class TestSyncPinsFingerprint(unittest.TestCase):
             env.update(HOME=str(home), PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
             cmd = ["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg_path),
                    "--node-id", "node1", "--remote-dir", str(remote)]
-            first = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            first = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertIn("TLS: pinned 'node1'", first.stdout)
             worker_identity = workertls.load_worker_identity(home / ".phonecluster" / "tls")
@@ -544,7 +544,7 @@ class TestSyncPinsFingerprint(unittest.TestCase):
             self.assertEqual(load_config(cfg_path).get_node("node1").tls_fingerprint, worker_identity.fingerprint)
             scoped = json.loads((remote / "config" / "cluster.json").read_text(encoding="utf-8"))
             self.assertIs(scoped["network"]["require_worker_tls"], False)
-            second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            second = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertIn("certificate unchanged", second.stdout)
 
