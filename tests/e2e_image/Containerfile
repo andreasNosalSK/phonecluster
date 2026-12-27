@@ -32,9 +32,10 @@ RUN apk add --no-cache openrc openssh doas bash python3 openssl tar ca-certifica
  && rm -f /etc/ssh/ssh_host_* \
  && adduser -D -s /bin/ash pi && echo 'pi:raspberry' | chpasswd && addgroup pi wheel \
  && echo 'permit persist :wheel' > /etc/doas.d/wheel.conf \
- && printf 'rc_sys=""\nrc_provide="net"\nrc_cgroup_mode="unified"\n' >> /etc/rc.conf \
+ && printf 'rc_sys=""\nrc_cgroup_mode="unified"\n' >> /etc/rc.conf \
  && printf '::sysinit:/sbin/openrc sysinit\n::sysinit:/sbin/openrc boot\n::wait:/sbin/openrc default\n' > /etc/inittab \
- && rc-update add sshd default
+ && printf '#!/sbin/openrc-run\n# The container engine has set up the network already.\ndepend() { provide net; }\nstart() { :; }\n' > /etc/init.d/cable \
+ && chmod 755 /etc/init.d/cable && rc-update add cable boot && rc-update add sshd default
 COPY machine-init /usr/local/sbin/machine-init
 CMD ["/usr/local/sbin/machine-init"]
 
