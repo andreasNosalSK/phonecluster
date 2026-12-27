@@ -225,13 +225,19 @@ class Mastership:
 
 def align_apps(controller: Any, config_path: Path) -> list[str]:
     """The copy may be older than the last move of an app. What the phones say counts, else the app that runs would be
-    taken for a leftover and stopped. Returns what was corrected."""
+    taken for a leftover and stopped. Returns what was corrected, and what is stopped."""
     from .failover import FailoverManager
+
+    stopped: list[str] = []
 
     def running(node: NodeConfig) -> dict[str, str] | None:
         """The apps on one phone with their deployment IDs. None if it does not say."""
         code, answer = controller.apps._worker_request(node, "GET", "/services", timeout_sec=5.0)
         rows = answer.get("services") if code == 200 else None
+        for r in rows if isinstance(rows, list) else ():
+            if isinstance(r, dict) and r.get("status") == "stopped":  # perhaps by the old Master in a power cut
+                stopped.append(f"{r.get('name')} is stopped. Start it, unless that is on purpose: "
+                               f"pc apps start {r.get('name')} --node {node.id}")
         return {str(r.get("name")): str(r.get("deployment_id") or "") for r in rows if isinstance(r, dict)} \
             if isinstance(rows, list) else None
 
@@ -255,7 +261,7 @@ def align_apps(controller: Any, config_path: Path) -> list[str]:
         with FailoverManager(controller, config_path=config_path).store().edit() as st:
             for name, _old, new in moved:
                 st["stale_copies"][name] = [c for c in st["stale_copies"].get(name, []) if c.get("node_id") != new]
-    return [f"{name} runs on {new}, not on {old} as in the copy. Corrected" for name, old, new in moved]
+    return [f"{name} runs on {new}, not on {old} as in the copy. Corrected" for name, old, new in moved] + sorted(stopped)
 
 
 def _own_ssh_pubkey() -> str:

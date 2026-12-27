@@ -403,6 +403,15 @@ class RestoreTests(PhoneFixture):
         self.assertEqual(load_config(self.root / "new" / "cluster.json").auth_token, TOKEN)
         self.assertFalse((self.root / "home2" / ".phonecluster" / "secrets.vault").exists())
 
+    def test_apps_that_the_old_master_had_paused_are_named(self) -> None:
+        self.store()
+        rows = {"services": [{"name": "notes", "status": "stopped"}, {"name": "web", "status": "running"}]}
+        with mock.patch("phonecluster.apps.AppManager._worker_request", return_value=(200, rows)):
+            code, out = self.restore()
+        self.assertEqual(code, 0, out)
+        self.assertIn("notes is stopped. Start it, unless that is on purpose: pc apps start notes --node a", out)
+        self.assertNotIn("web is stopped", out)
+
     def test_phones_with_an_older_program_are_named(self) -> None:
         self.store()
         with mock.patch("phonecluster.master_recovery.Mastership._post", return_value=(404, {"error": "not found"})):
