@@ -26,6 +26,7 @@ import base64
 import collections
 import csv
 import errno
+import fcntl
 import ftplib
 import functools
 import glob
@@ -575,6 +576,13 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
                 out[k] = _merge_preserved_secrets(v, old_obj.get(k))
         return out
     return new_obj
+
+
+def _error_text(exc: BaseException) -> str:
+    """What went wrong, for the person who asked."""
+    if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT, errno.EFBIG}:
+        return "Nothing was changed: the phone or computer that the hub runs on has no free space left. Delete something there and try again."
+    return redact_url(str(exc))[:240]
 
 
 def _keep_damaged(path: Path, why: object) -> None:
@@ -4978,11 +4986,11 @@ class _UploadToDisk:
 
     def discard(self) -> None:
         """Nothing is left behind, unless the file was moved to its place."""
-        self._out.close()
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        for step in (self._out.close, self.path.unlink):  # closing writes the rest, which fails again on a full disk
+            try:
+                step()
+            except OSError:
+                pass
 
 
 def _file_for_details(filename: str, path: Path) -> bytes | _StoredFile:
@@ -5266,15 +5274,27 @@ class PrintFarmHub:
             except (OSError, ValueError, TypeError) as exc:
                 _keep_damaged(s_file, exc)
 
-    def _save_printers_locked(self) -> None:
+    def _save_printers_locked(self, without: str = "") -> None:
         if self.data_dir is None:
             return
-        _atomic_write_json(self.data_dir / "printers.json", self.printers, mode=0o600)
+        _atomic_write_json(self.data_dir / "printers.json", {k: v for k, v in self.printers.items() if k != without}, mode=0o600)
 
     def _save_queue_locked(self) -> None:
         if self.data_dir is None:
             return
         _atomic_write_json(self.data_dir / "queue.json", self.queue, mode=0o644)
+
+    def _change_queue_locked(self, new: list[dict[str, Any]]) -> None:
+        """What could not be saved did not happen: else a job would be there although an error was answered."""
+        old, self.queue = self.queue, new
+        try:
+            self._save_queue_locked()
+        except OSError:
+            self.queue = old
+            raise
+
+    def _add_job_locked(self, job: dict[str, Any]) -> None:
+        self._change_queue_locked([*self._queue_with_room_locked(), job])
 
     def _save_workers_locked(self) -> None:
         if self.data_dir is None:
@@ -6006,8 +6026,16 @@ class PrintFarmHub:
             record["telemetry"]["online"] = record["state"] != "offline"
 
         with self._lock:
+            before = self.printers.get(pid)
             self.printers[pid] = record
-            self._save_printers_locked()
+            try:
+                self._save_printers_locked()
+            except OSError:
+                if before is None:
+                    del self.printers[pid]
+                else:
+                    self.printers[pid] = before
+                raise
             if bool(existing.get("auto_next")) != record["auto_next"]:
                 # Nobody has said yet that the bed is free. While something prints, its end will ask for that.
                 self._printer_state_locked(pid)["bed_clear"] = not record["auto_next"] or pid in self.prints
@@ -6029,6 +6057,7 @@ class PrintFarmHub:
         with self._lock:
             if pid not in self.printers:
                 return False
+            self._save_printers_locked(without=pid)
             if pid in self.prints:
                 self._end_print_locked(pid, "unknown")
             del self.printers[pid]
@@ -6039,7 +6068,6 @@ class PrintFarmHub:
             self._picture_watch.forget(pid)
             self._snapshot_cache.pop(pid, None)
             self._snapshot_turns.pop(pid, None)
-            self._save_printers_locked()
         self._forget_connections(pid)
         self._sync_fleet_transitions()
         return True
@@ -6674,10 +6702,7 @@ class PrintFarmHub:
 
         if enqueue:
             with self._lock:
-                if not self._room_in_queue_locked():
-                    raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-                self.queue.append(job_rec)
-                self._save_queue_locked()
+                self._add_job_locked(job_rec)
             if waits:
                 name = printer.get("name") or printer["id"]
                 self._emit_alert(
@@ -6712,11 +6737,7 @@ class PrintFarmHub:
         job_rec["status"] = "printing" if driver_res.get("print_started") else ("uploaded" if driver_res.get("ok") else "upload_failed")
         job_rec["driver_result"] = driver_res
 
-        if meta.get("filament_type"):
-            with self._lock:
-                if printer["id"] in self.printers:
-                    self.printers[printer["id"]]["material"] = normalize_material(str(meta["filament_type"]))
-                    self._save_printers_locked()
+        self._note_material(printer["id"], meta)
 
         return {
             "ok": bool(driver_res.get("ok")),
@@ -6822,16 +6843,17 @@ class PrintFarmHub:
             if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
                 return
 
-    def _room_in_queue_locked(self) -> bool:
+    def _queue_with_room_locked(self) -> list[dict[str, Any]]:
         """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""
-        while len(self.queue) >= MAX_QUEUE_ITEMS:
-            done = next((item for item in self.queue if item.get("status") in _DONE_JOBS), None) or next(
-                (item for item in self.queue if item.get("status") == "printing"), None
+        queue = list(self.queue)
+        while len(queue) >= MAX_QUEUE_ITEMS:
+            done = next((item for item in queue if item.get("status") in _DONE_JOBS), None) or next(
+                (item for item in queue if item.get("status") == "printing"), None
             )
             if done is None:
-                return False
-            self.queue.remove(done)
-        return True
+                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
+            queue.remove(done)
+        return queue
 
     def enqueue_job(self, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
@@ -6882,10 +6904,7 @@ class PrintFarmHub:
         if anywhere:
             job_rec["needs"] = self._clean_needs(raw.get("needs"), meta)
         with self._lock:
-            if not self._room_in_queue_locked():
-                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-            self.queue.append(job_rec)
-            self._save_queue_locked()
+            self._add_job_locked(job_rec)
         return {"ok": True, "job": self._job_view(job_rec)}
 
     @staticmethod
@@ -6915,9 +6934,9 @@ class PrintFarmHub:
             raise ValueError("Provide the new place in the queue as the whole number 'to'")
         with self._lock:
             job = self._find_job_locked(job_id)
-            self.queue.remove(job)
-            self.queue.insert(max(0, min(to, len(self.queue))), job)
-            self._save_queue_locked()
+            queue = [item for item in self.queue if item is not job]
+            queue.insert(max(0, min(to, len(queue))), job)
+            self._change_queue_locked(queue)
             return {"ok": True, "queue": self.list_queue()}
 
     def repeat_job(self, job_id: str) -> dict[str, Any]:
@@ -6930,10 +6949,7 @@ class PrintFarmHub:
             job.update({"id": f"job-{secrets.token_hex(6)}", "status": "queued", "start_print": False, "created_at": int(time.time())})
             if "needs" in job:
                 job["printer_id"] = "any"
-            if not self._room_in_queue_locked():
-                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-            self.queue.append(job)
-            self._save_queue_locked()
+            self._add_job_locked(job)
             return {"ok": True, "job": self._job_view(job)}
 
     def _find_job_locked(self, job_id: str) -> dict[str, Any]:
@@ -7144,6 +7160,16 @@ class PrintFarmHub:
             raise ValueError(f"Choose a printer for this job: {', '.join(free)}" if free else "No free printer fits this job")
         return free[0]
 
+    def _note_material(self, pid: str, meta: dict[str, Any]) -> None:
+        """What was sent last is what the printer is loaded with. The print is under way: a full disk must not turn it into an error."""
+        with self._lock:
+            if meta.get("filament_type") and pid in self.printers:
+                self.printers[pid]["material"] = normalize_material(str(meta["filament_type"]))
+                try:
+                    self._save_printers_locked()
+                except OSError as exc:
+                    print(f"WARN: the printers could not be saved: {exc}", flush=True)
+
     def _start_queued_job(self, jid: str, pid: str) -> dict[str, Any]:
         """Send a job to a printer that is reserved for it, and start it."""
         with self._lock:
@@ -7170,11 +7196,8 @@ class PrintFarmHub:
             new_status = "failed"
 
         meta = job_copy.get("metadata") if isinstance(job_copy.get("metadata"), dict) else {}
-        if meta.get("filament_type") and dres.get("ok"):
-            with self._lock:
-                if pid in self.printers:
-                    self.printers[pid]["material"] = normalize_material(str(meta["filament_type"]))
-                    self._save_printers_locked()
+        if dres.get("ok"):
+            self._note_material(pid, meta)
         with self._lock:
             if dres.get("ok"):
                 target["printer_id"] = pid
@@ -7185,7 +7208,7 @@ class PrintFarmHub:
                 self._print_was_started(printer, target, queued=True)
             elif target["status"] == "queued":
                 target["status"] = new_status
-            self._save_queue_locked()
+            self._save_tracking_locked(queue=True)
         return {
             "ok": bool(dres.get("ok")),
             "status": new_status,
@@ -7298,11 +7321,10 @@ class PrintFarmHub:
     def delete_queued_job(self, job_id: str) -> bool:
         jid = str(job_id or "").strip()
         with self._lock:
-            before = len(self.queue)
-            self.queue = [item for item in self.queue if item.get("id") != jid]
-            if len(self.queue) == before:
+            queue = [item for item in self.queue if item.get("id") != jid]
+            if len(queue) == len(self.queue):
                 return False
-            self._save_queue_locked()
+            self._change_queue_locked(queue)
             return True
 
     # ------------------------------------------------------------------
@@ -11016,8 +11038,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
-            except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            except (ValueError, TypeError, OSError, RecursionError, http.client.HTTPException) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
             finally:
                 self._look_again(path)
 
@@ -11075,7 +11097,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
             except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                 self.close_connection = True
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
             finally:
                 if incoming is not None:
                     incoming.discard()
@@ -11110,13 +11132,19 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 view = hub.upsert_printer(obj, explicit_id=m_pr.group(1))
                 self._look_again(path)
                 self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
-            except (ValueError, TypeError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            except (ValueError, TypeError, OSError, RecursionError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
 
         def do_DELETE(self) -> None:  # noqa: N802
             path, _qs = self._parse_path_and_query()
             if not self._require_write_auth(allow_api_key=path.startswith("/slicer/")):
                 return
+            try:
+                self._delete(path)
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
+
+        def _delete(self, path: str) -> None:
             m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
             if m_pr:
                 if hub.delete_printer(m_pr.group(1)):
@@ -11144,6 +11172,27 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
     return Handler
 
 
+def _claim_folder(data_dir: Path, patience: float = 20.0) -> Any:
+    """Two hubs with the same files would start the same jobs. Returns what must stay open as long as this one runs."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(data_dir / ".hub.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    until = time.monotonic() + patience  # during an update, the old hub may still be stopping
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                os.close(fd)
+                raise SystemExit(
+                    f"Another PrintFarm Hub already uses the folder {data_dir}. Stop that one first, or give this one a folder of its own (DATA_DIR)."
+                ) from None
+            time.sleep(0.25)
+        except OSError as exc:  # some shared folders of Android know no locks
+            print(f"WARN: cannot check whether another hub uses {data_dir}: {exc}", flush=True)
+            return fd
+
+
 def main() -> None:
     # Blocked in every thread, and awaited below. With a handler, a signal that another thread happened to get
     # did not wake the main thread, which waits for connections: now and then stopping took 10 seconds.
@@ -11151,6 +11200,7 @@ def main() -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
+    folder = _claim_folder(data_dir)
     hub = PrintFarmHub(
         data_dir=data_dir,
         auto_pause=_truthy_flag(os.environ.get("AUTO_PAUSE", "FALSE")),
@@ -11192,6 +11242,7 @@ def main() -> None:
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 3600}, name="printfarm-hub-http", daemon=True).start()
     signal.sigwait(stop_signals)
     hub.stop_background_threads()
+    os.close(folder)
 
 
 if __name__ == "__main__":

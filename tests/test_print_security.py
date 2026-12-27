@@ -5,9 +5,14 @@ Everything runs on loopback; the simulated printers are those of test_print_driv
 
 from __future__ import annotations
 
+import errno
 import io
+import json
 import os
+import resource
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,7 +23,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from tests import test_print_drivers as drivers, test_print_jobs as jobs
+from tests import test_print_drivers as drivers, test_print_jobs as jobs, test_print_server as server_tests
 
 hub_mod = drivers.hub_mod
 MB = 1024 * 1024
@@ -268,6 +273,92 @@ class TestMemory(drivers.DriverTest):
                 self.assertLess(len(packed.getvalue()), MB)
                 self.assertLess(self.peak(lambda: hub_mod.parse_gcode_metadata("a.3mf", packed.getvalue())), 4 * MB)
                 self.assertLess(self.peak(lambda: hub_mod.extract_thumbnail("a.3mf", packed.getvalue())), 4 * MB)
+
+
+class TestFullDisk(server_tests.ServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.hub = self.make_hub()
+        self.add_printer(self.hub)
+        self.serve(self.hub)
+
+    def send(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        code, _headers, raw = self.ask(method, path, body, Authorization="Bearer test-token")
+        return code, json.loads(raw)
+
+    def test_an_upload_that_does_not_fit_leaves_nothing_and_says_why(self) -> None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (300_000, hard))  # as if the disk ended here
+        try:
+            code, answer = self.send("POST", "/api/printers/a/upload?queue=1&filename=a.gcode", b"G" * 330_000)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertEqual(code, 400)
+        self.assertIn("no free space", answer["error"])
+        self.assertTrue(drivers.wait_until(lambda: not [p for p in (self.data_dir / "uploads").rglob("*") if p.is_file()]))
+        self.assertEqual(self.hub.list_queue(), [])
+
+    def test_what_could_not_be_saved_did_not_happen(self) -> None:
+        for name in ("a", "b"):
+            self.send("POST", f"/api/printers/a/upload?queue=1&filename={name}.gcode", b"G28")
+        first, second = [job["id"] for job in self.hub.list_queue()]
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with unittest.mock.patch.object(server_tests.hub_mod, "_atomic_write_json", side_effect=full):
+            for method, path, body in (
+                ("POST", "/api/printers/a/upload?queue=1&filename=a.gcode", b"G28"),
+                ("POST", "/api/queue", b'{"printer_id": "a", "filename": "a.gcode"}'),
+                ("POST", f"/api/queue/{first}/again", b""),
+                ("POST", f"/api/queue/{second}/move", b'{"to": 0}'),
+                ("DELETE", f"/api/queue/{first}", None),
+                ("PUT", "/api/printers/a", b'{"host": "127.0.0.1", "name": "New"}'),
+                ("DELETE", "/api/printers/a", None),
+            ):
+                with self.subTest(method=method, path=path):
+                    code, answer = self.send(method, path, body)
+                    self.assertEqual(code, 400)
+                    self.assertIn("no free space", answer["error"])
+                    self.assertEqual([job["id"] for job in self.hub.list_queue()], [first, second])
+        self.assertNotEqual(self.hub.get_printer("a")["name"], "New")
+
+    def test_a_print_that_began_is_no_error_because_the_disk_is_full(self) -> None:
+        self.send("POST", "/api/printers/a/upload?queue=1&filename=a.gcode", b"; filament_type = PETG")
+        self.hub.drivers["moonraker"] = printer = jobs.FakePrinter()
+        real, full = printer.upload, OSError(errno.ENOSPC, "No space left on device")
+
+        def upload(*args: Any, **more: Any) -> Any:
+            patch = unittest.mock.patch.object(server_tests.hub_mod, "_atomic_write_json", side_effect=full)
+            patch.start()
+            self.addCleanup(patch.stop)
+            return real(*args, **more)
+
+        printer.upload = upload  # type: ignore[method-assign]
+        job = self.hub.list_queue()[0]["id"]
+        code, answer = self.send("POST", f"/api/queue/{job}/start")
+        self.assertEqual((code, answer.get("print_started")), (200, True))
+        self.assertEqual(self.hub.list_queue()[0]["status"], "printing")
+
+    def test_a_body_that_is_nested_without_end_gets_an_answer(self) -> None:
+        self.assertEqual(self.send("POST", "/api/queue", b"[" * 200_000)[0], 400)
+
+
+class TestTwoHubs(unittest.TestCase):
+    def test_a_second_hub_with_the_same_files_does_not_start(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            claim = hub_mod._claim_folder(Path(folder))
+            code = (
+                "import importlib.util, pathlib, sys\n"
+                "spec = importlib.util.spec_from_file_location('hub', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec); sys.modules['hub'] = mod; spec.loader.exec_module(mod)\n"
+                "mod._claim_folder(pathlib.Path(sys.argv[2]), float(sys.argv[3])); print('free')\n"
+            )
+            command = [sys.executable, "-c", code, hub_mod.__file__, folder]
+            second = subprocess.run([*command, "0"], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("Another PrintFarm Hub already uses", second.stderr)
+            waits = subprocess.Popen([*command, "60"], stdout=subprocess.PIPE, text=True)  # an update: the old one is still stopping
+            self.addCleanup(waits.kill)
+            os.close(claim)
+            self.assertEqual(waits.communicate(timeout=60)[0].strip(), "free")
 
 
 if __name__ == "__main__":
