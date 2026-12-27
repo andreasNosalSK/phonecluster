@@ -24,6 +24,7 @@ from http import HTTPStatus
 from typing import Any, Mapping
 
 HMAC_AUTH_SCHEME = "PC-HMAC-SHA256"
+MASTER_TERM_HEADER = "X-PhoneCluster-Term"  # which Master is speaking, see WorkerState.claim_master
 MAX_EXEC_RESPONSE_BYTES = 4 * 1024 * 1024
 _NONCE_RE = re.compile(r"^[A-Fa-f0-9]{16,64}$")
 _SIG_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
@@ -826,6 +827,7 @@ def build_signed_auth_headers(
     *,
     ts: int | None = None,
     nonce: str | None = None,
+    term: int = 0,
 ) -> dict[str, str]:
     """Return replay-resistant HMAC-SHA256 Authorization headers without putting the raw token on the wire."""
     ts_str = str(int(time.time()) if ts is None else int(ts))
@@ -835,6 +837,7 @@ def build_signed_auth_headers(
     return {
         "Authorization": f"{HMAC_AUTH_SCHEME} ts={ts_str},nonce={nonce_str},sig={sig}",
         "Content-Type": "application/json",
+        **({MASTER_TERM_HEADER: str(term)} if term else {}),
     }
 
 

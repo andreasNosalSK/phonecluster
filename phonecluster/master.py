@@ -34,6 +34,7 @@ from .ups_guard import ClusterUpsGuard, MainsProbe
 from .wan_failover import WanFailoverController
 from .app_backups import AppBackupManager
 from .backup_offsite import OffsiteManager
+from .master_recovery import Mastership
 from .app_upgrades import AppUpgradeManager
 from .failover import FailoverManager, source_unreachable
 from .auth import (
@@ -478,6 +479,7 @@ class MasterController:
         self.offsite = OffsiteManager(self)
         self.failover = FailoverManager(self, backups=self.app_backups)
         self.app_upgrades = AppUpgradeManager(self)
+        self.mastership = Mastership(self)
         # Only the long-running Master daemon (the dashboard) acts on failover and backup schedules;
         # short-lived CLI processes that also poll health must never start moving apps.
         self.reliability_daemon = False
@@ -506,7 +508,8 @@ class MasterController:
         """Build replay-proof HMAC-SHA256 signed headers for Master -> Worker calls (never sends raw token on wire)."""
         with self.config_lock:
             tok = self.config.token_for_node(node)
-        return build_signed_auth_headers(tok, method=method, path=path, body=body)
+            term = self.config.master_term
+        return build_signed_auth_headers(tok, method=method, path=path, body=body, term=term)
 
     def _quarantined_ids(self) -> set[str]:
         with self.config_lock:
@@ -640,8 +643,8 @@ class MasterController:
                     self._note_reachability(node.id, True)
                     return self._online_snapshot(node, ctl_host, ctl_port, latency_ms, data)
             except urllib.error.HTTPError as exc:
-                err_body = _read_http_error_body(exc, 4096)[:200]
-                last_err = f"HTTP {exc.code}: {err_body}"
+                err_body = _read_http_error_body(exc, 4096)
+                last_err = self.mastership.refused(exc.code, err_body) or f"HTTP {exc.code}: {err_body[:200]}"
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
                 self._note_reachability(node.id, True)  # it answered, so it is not down
                 return NodeSnapshot(
@@ -738,7 +741,7 @@ class MasterController:
                         "recent": [],
                     }
             except urllib.error.HTTPError as exc:
-                err_body = _read_http_error_body(exc, 4096)[:200]
+                err_body = _read_http_error_body(exc, 4096)
                 if exc.code in (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED):
                     # Worker downgraded or lacks /health-jobs: disable combined mode cleanly
                     # without recording a transport failure, then fall back to legacy endpoints.
@@ -758,7 +761,7 @@ class MasterController:
                         }
                     return snap, self.get_node_jobs(node)
                 # Auth / permission / server errors must NOT silently fall back or count twice
-                last_err = f"HTTP {exc.code}: {err_body}"
+                last_err = self.mastership.refused(exc.code, err_body) or f"HTTP {exc.code}: {err_body[:200]}"
                 self.transport.record_probe(node.id, ctl_plane, False, error=last_err)
                 self._note_reachability(node.id, True)  # it answered, so it is not down
                 return NodeSnapshot(node=node, online=False, error=last_err, unreachable=False), {
@@ -2305,12 +2308,8 @@ class MasterController:
         snapshots, all_jobs = self.poll_health_and_jobs()
         return self._build_cluster_summary(snapshots, record_history=record_history), all_jobs
 
-    def _build_cluster_summary(
-        self, snapshots: list[NodeSnapshot], *, record_history: bool = True
-    ) -> dict[str, Any]:
-        with self.config_lock:
-            quarantined = set(self.config.gateway.quarantined_nodes)
-            s_cfg = replace(self.config.safety)
+    def _run_automation(self, snapshots: list[NodeSnapshot]) -> dict[str, Any]:
+        """Everything that acts by itself after a health poll. Returns the battery reports."""
         # Evaluate Master-side battery swell-risk guard & opt-in Wave 1 power/UPS/WAN hooks
         try:
             bat_reports = self.battery_guard.process_snapshots(
@@ -2406,6 +2405,17 @@ class MasterController:
                         severity="warning",
                         node_id=nid,
                     )
+        return bat_reports
+
+    def _build_cluster_summary(
+        self, snapshots: list[NodeSnapshot], *, record_history: bool = True
+    ) -> dict[str, Any]:
+        with self.config_lock:
+            quarantined = set(self.config.gateway.quarantined_nodes)
+            s_cfg = replace(self.config.safety)
+        # A Master that another one has replaced keeps still: both would move the same apps.
+        replaced = self.reliability_daemon and self.mastership.observe(snapshots)
+        bat_reports = {} if replaced else self._run_automation(snapshots)
         total_cores = 0
         cpu_weight_total = 0
         total_ram_mb = 0

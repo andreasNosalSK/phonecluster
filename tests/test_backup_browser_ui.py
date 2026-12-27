@@ -325,7 +325,8 @@ class BackupScreens(fixtures.DashboardActionTests):
             self.assertEqual((row["state"], bool(row["offsite_synced_at"])), ("ready", True))
             shown = self.req("/api/reliability")[1]["offsite"]
             self.assertEqual((shown["apps"]["db"]["copies"], shown["last_error"], shown["key_saved"]), (1, "", False))
-            stored, = drive.iterdir()
+            stored, = drive.glob("pcbackup1.db.*")
+            self.assertEqual(shown["settings"]["copies"], 1)  # the Master's own settings go along
             self.assertNotIn(b"precious", stored.read_bytes())
             self.assertNotIn(key.read_bytes().hex(), json.dumps(shown))
 

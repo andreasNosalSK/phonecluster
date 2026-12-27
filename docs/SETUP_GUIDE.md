@@ -580,48 +580,12 @@ pc backup offsite push
   `pc backup offsite status` and **Needs attention** show errors and copies that are more than a day behind.
 - `pc backup sync` is the older command. It copies a folder as it is, without encrypting or checking it.
 
-**Copy the settings too (recommended, off by default):** `pc backup offsite config --include-settings on` adds
-`cluster.json`, the list of apps, the routes and your custom profiles, encrypted like the rest. They contain the phones'
-credentials and `app_secret_key`, from which the generated logins are made. **A restored database only accepts its old
-password, so without that key the app cannot log in to its own data.** If you leave this off, keep a copy of
-`cluster.json` in a safe place yourself. Secrets stored with `pc secrets set` are not included.
-
-##### Recovery on a new Master
-
-Give the new Pi the address of the old one if you can, and never let both run at once.
-
-```bash
-pc init-config                                                   # an empty cluster, if there is none yet
-pc backup offsite key --enter ~/.phonecluster/backup.key         # type in the key you saved
-pc backup offsite config --type ...                              # the same place as before
-pc backup offsite list                                           # what is stored there
-pc backup offsite pull --settings                                # phones, apps, logins and routes (dashboard stopped)
-```
-
-Then start the dashboard. Phones that survived answer again, with their apps and data, and need nothing more. `pc sync` works
-again once you have added the new Pi's SSH key to the phones. For an app whose phone is gone as well:
-
-```bash
-pc backup offsite pull homeassistant <snapshot id from the list> # fetched, decrypted, test-restored
-pc failover restore homeassistant --to node2 --snapshot <snapshot id>
-```
-
-The usual rules for a restore apply: the old phone must be off, and the new one must not have data of that app yet.
-The new Master does not delete the copies the old one made. Remove them yourself once you no longer need them.
-
-**Without the settings copy** the new Master cannot tell which installation a backup belongs to, so it does not restore
-it by itself. Add your phones again. If you saved the old `cluster.json`, put its `app_secret_key` into the new one
-*before* you deploy anything. Then restore by hand, with the app from the same template and on the same kind of phone:
-
-```bash
-pc apps deploy homeassistant --node node2 && pc apps stop homeassistant --node node2
-pc backup offsite pull homeassistant <snapshot id> --extract-to ~/restore-ha
-# Empty ~/phonecluster/docker-data/homeassistant on the phone, copy the contents of ~/restore-ha/docker-data
-# into it, and check who owns the files (see "Moving Home Assistant or another app" above). Then:
-pc apps start homeassistant --node node2
-```
-
-Try the recovery once while everything still works: `pull ... --extract-to` changes nothing in the cluster.
+**The Master's own settings go along.** Phones, apps, logins, routes, custom profiles, scheduled jobs, alerts, stored
+secrets, the certificate authority and the phones' certificates are stored with the backups, always encrypted, a few
+minutes after you change something. With them and the backup key a new machine becomes the Master again: see
+[The Master broke](#the-master-broke). `pc doctor` and **Needs attention** tell you when there is no usable copy, when it
+is only on the Master's own disk, or when you have not saved the key yet. Whoever has a copy **and** the key controls your
+cluster, so keep them apart. To leave the settings out: `pc backup offsite config --include-settings off`.
 
 **Upgrading an existing cluster.** Preserve an independent tested copy first. Upgrade the
 workers and Master together, then run `pc backup run <app>` and `pc backup verify <app>`
@@ -641,6 +605,75 @@ record with only one verified ID can vouch for that ID alone. Verification check
 and snapshot metadata must match the current installation. Preserve old volumes
 before restoring. A restore refuses to merge files with a nonempty directory or a
 volume used by another app. Allow enough space for a complete staged copy.
+
+#### The Master broke
+
+The SD card died, or the Pi did. The phones and their apps keep running meanwhile. You need the place with the
+[offsite copies](#offsite-copies-pc-backup-offsite) and the backup key you saved. The new machine may have another name
+and address. Leave the old Master turned off.
+
+```bash
+# 1. Install PhoneCluster on the new machine
+curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --master --non-interactive --service
+
+# 2. Open a new terminal, plug in and mount the drive with the copies, then type the key when asked
+pc master restore --from /mnt/usb-backup/phonecluster
+
+# 3. Look whether all is well
+pc doctor
+```
+
+If the copies are not on a drive or in a folder, name the place in step 2 instead:
+
+```bash
+pc master restore --type sftp --host u12345.your-storagebox.de --port 23 --user u12345 \
+  --path phonecluster --ssh-key ~/.ssh/storagebox
+pc master restore --type s3 --endpoint https://s3.eu-central-003.backblazeb2.com \
+  --region eu-central-003 --bucket my-backups --access-key-id 0031234   # asks for the secret
+```
+
+For SFTP the new machine needs an SSH key that the server accepts, and one login by hand first, as described above.
+A WebDAV share works like a drive once it is mounted.
+
+The command prints what is left to do, for example `pc sync --node node0` if the Master should run apps itself.
+
+- **Phones that are off** are told as soon as they return. Nothing to do on them.
+- **The key is wrong or the copy is damaged:** nothing is changed. A damaged copy is passed over for the one before it.
+- **It was interrupted:** run the same command again, and type `replace` if it asks.
+- **This machine already has a cluster:** the command shows it and asks. The replaced files stay in
+  `config/before-settings-...`.
+- **The old Master comes back to life:** the phones refuse it, and it stops its schedules, alerts and backups by itself.
+  Turn it off. If you want it back in charge after all, run `pc master takeover` on it.
+- **Phones with an older PhoneCluster** cannot refuse the old Master. Never let both run, and update them with
+  `pc sync --setup-keys`.
+- **Apps that ran on the old Master itself** are listed with the command that brings each one back from its backup.
+
+##### An app whose phone is gone as well
+
+```bash
+pc backup offsite list                                           # what is stored
+pc backup offsite pull homeassistant <snapshot id from the list> # fetched, decrypted, test-restored
+pc failover restore homeassistant --to node2 --snapshot <snapshot id>
+```
+
+The usual rules for a restore apply: the old phone must be off, and the new one must not have data of that app yet.
+
+##### Without a copy of the settings
+
+Then the new Master cannot tell which installation a backup belongs to, so it does not restore it by itself. Add your
+phones again. The generated logins depend on `app_secret_key`: if you saved the old `cluster.json`, put that key into the
+new one *before* you deploy anything, or the apps cannot log in to their own data. Then restore by hand, with the app from
+the same template and on the same kind of phone:
+
+```bash
+pc backup offsite key --enter ~/.phonecluster/backup.key         # type in the key you saved
+pc backup offsite config --type ...                              # the same place as before
+pc apps deploy homeassistant --node node2 && pc apps stop homeassistant --node node2
+pc backup offsite pull homeassistant <snapshot id> --extract-to ~/restore-ha
+# Empty ~/phonecluster/docker-data/homeassistant on the phone, copy the contents of ~/restore-ha/docker-data
+# into it, and check who owns the files (see "Moving Home Assistant or another app" above). Then:
+pc apps start homeassistant --node node2
+```
 
 #### Automatic failover
 

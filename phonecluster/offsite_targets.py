@@ -104,6 +104,21 @@ def mount_problem(path: Path, own_dir: Path) -> str:
     return ""
 
 
+def _disk(path: Path) -> str:
+    """The physical disk below `path`, or '' if the system does not say."""
+    dev = os.stat(_nearest_existing_dir(path)).st_dev
+    node = os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    return os.path.dirname(node) if os.path.exists(f"{node}/partition") else node if os.path.exists(node) else ""
+
+
+def same_disk(path: Path, own_dir: Path) -> bool:
+    """Whether both are on one disk, such as two partitions of the same SD card. They then die together."""
+    try:
+        return bool(_disk(path)) and _disk(path) == _disk(own_dir)
+    except OSError:
+        return False
+
+
 class LocalDirTarget:
     def __init__(self, path: Path, *, own_dir: Path, mount_check: Callable[[Path, Path], str] = mount_problem) -> None:
         self.path = path
