@@ -622,6 +622,8 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
                 repo_root=w_repo,
                 home_dir=w_home,
             )
+            # No container engine: a real Docker on this computer would say that this app's container is gone.
+            w_state_obj.supervisor._container_engine = lambda: None  # type: ignore[method-assign]
             # Point supervisor docker_data_root inside isolated worker home & seed running `homestack`
             w_state_obj.supervisor.docker_data_root = (w_home / "phonecluster" / "docker-data").resolve()
             hs_data = w_state_obj.supervisor.docker_data_root / "homestack"

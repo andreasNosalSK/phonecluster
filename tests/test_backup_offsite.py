@@ -419,6 +419,10 @@ class OffsiteFixture(ClusterFixture):
         self.ctrl.config.auto_update.backup_key_file = str(self.key_file)
         self.usb = self.root / "usb"
         self.mounted = True
+        # The "drive" is a folder: on a computer without a separate /tmp it is on the same disk as the settings.
+        other_disk = mock.patch("phonecluster.backup_offsite.same_disk", return_value=False)
+        other_disk.start()
+        self.addCleanup(other_disk.stop)
         self.off = self.manager(self.ctrl)
         self.ctrl.offsite = self.off
         self.use({"type": "local_dir", "path": str(self.usb), "retention": 2})

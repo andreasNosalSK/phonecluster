@@ -244,7 +244,8 @@ class HttpTests(TempDirCase):
 
     def test_host_facts_are_not_read_for_every_request(self) -> None:
         self.addCleanup(self.srv.shutdown)
-        with mock.patch("phonecluster.host_tuning.read_host_facts", return_value={"page_kb": 4}) as read:
+        with mock.patch("phonecluster.host_tuning.read_host_facts", return_value={"page_kb": 4}) as read, \
+                mock.patch("phonecluster.ssh_host_keys.ssh_key_facts", return_value={}):  # this computer may run sshd
             self.get("/health")
             self.get("/health")
             self.assertEqual(read.call_count, 1)

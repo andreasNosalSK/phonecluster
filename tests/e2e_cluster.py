@@ -130,7 +130,7 @@ class Lab:
     def prepare(self) -> None:
         """Images and network. The app images come from their registries once; the machines get them from `internet`."""
         for target in sorted({m.image for m in MACHINES.values()}):
-            self.sh("build", "-q", "--target", target, "-t", f"localhost/{self.prefix}-{target}", str(IMAGE_DIR), timeout=900)
+            self.sh("build", "-q", "-f", str(IMAGE_DIR / "Containerfile"), "--target", target, "-t", f"localhost/{self.prefix}-{target}", str(IMAGE_DIR), timeout=900)
         have = self.sh("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").split()
         for image in APP_IMAGES:
             if not {image, f"docker.io/{image}", f"docker.io/library/{image}"} & set(have):
