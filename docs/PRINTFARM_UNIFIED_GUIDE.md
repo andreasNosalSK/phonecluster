@@ -124,6 +124,13 @@ You can use **desktop OrcaSlicer** (Windows/Linux/macOS) **OR** PhoneCluster's b
 3. Click **Test** -> **OK**, then slice and hit **Print Plate** (or **Upload**)!
    - `printfarm-hub` archives the `.gcode` / `.bgcode` / `.3mf`, parses OrcaSlicer filament grams / material / ETA metadata, pushes the file to that printer using its **native brand driver** (Moonraker, PrusaLink, Bambu FTPS+MQTT, Elegoo SDCP chunked upload, OctoPrint, Snapmaker, FlashForge, Duet), follows the print to its end, and begins AI camera monitoring!
 
+**File names** may contain letters of every language. A printer gets a name in plain letters (`Würfel.gcode` becomes
+`Wurfel.gcode`), because many firmwares cannot show or open others; the hub goes on showing yours.
+
+**Who can see and do what.** Everyone in your network can look at the page and the cameras; every change needs the token. If you
+open the hub under an internet name of your own (a reverse proxy), it shows nothing without the token, because foreign web pages
+could read along. Allow your name with `--env ALLOWED_HOSTS=prints.example.org`.
+
 ---
 
 ## What the Camera Check Can Do

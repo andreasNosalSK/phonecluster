@@ -434,5 +434,69 @@ class TestForeignPages(server_tests.ServerCase):
         self.assertEqual(self.hub.list_queue()[0]["status"], "queued")
 
 
+class TestFileNames(jobs.HubCase):
+    NAMES = (
+        ("Würfel groß.gcode", "Wurfel gross.gcode"), ("Çalışma-Øre.3mf", "Calisma-Ore.3mf"), ("Ladder, 2 pieces & hook.bgcode", "Ladder_ 2 pieces _ hook.bgcode"),
+        ("#3 [final].gcode.3mf", "3 _final.gcode.3mf"), ("plain (1).gcode", "plain (1).gcode"),
+    )
+
+    def test_names_of_every_language(self) -> None:
+        for name, plain in self.NAMES:
+            self.assertEqual((hub_mod.validate_upload_filename(name), hub_mod.printer_filename(name)), (name, plain))
+        for name in ("кубик.gcode", "立方体 v2.gcode", "مكعب.gcode", "🐉.gcode", "Кубик №2.3mf"):
+            self.assertEqual(hub_mod.validate_upload_filename(name), name)
+            self.assertRegex(hub_mod.printer_filename(name), r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\.(gcode|3mf)$")
+            self.assertEqual(hub_mod.printer_filename(hub_mod.printer_filename(name)), hub_mod.printer_filename(name))
+        self.assertNotEqual(hub_mod.printer_filename("кубик.gcode"), hub_mod.printer_filename("шарик.gcode"))
+        self.assertEqual(hub_mod.validate_upload_filename("Wu\u0308rfel\u202e.gcode"), "Würfel.gcode")  # as macOS writes it; no text direction tricks
+
+    def test_names_that_stay_refused(self) -> None:
+        for name in ("../a.gcode", "a/b.gcode", "a\\b.gcode", "a\nb.gcode", "a\x00.gcode", ".hidden.gcode", "-rf.gcode", 'a"b.gcode', "a|b.gcode", "a`b.gcode",
+                     "a<b>.gcode", "a.exe", "", "é" * 200 + ".gcode", "立" * 90 + ".gcode", "a\u2028b.gcode", "a\ud800.gcode"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "filename|extension"):
+                hub_mod.validate_upload_filename(name)
+
+    def test_a_print_with_such_a_name_is_followed(self) -> None:
+        for name in ("Würfel groß.gcode", "кубик.gcode"):
+            on_printer = hub_mod.printer_filename(name)
+            job = self.queue(name)
+            self.hub.start_queued_job(job)
+            self.says("printing", 50, on_printer)
+            self.assertEqual(self.hub.get_printer("a")["current_print"]["filename"], name)
+            self.says("complete", 100, on_printer)
+            self.assertEqual((self.status_of(job), self.results()[-1]), ("finished", (name, "finished")))
+            self.hub.handle_upload("a", name, jobs.PLA_100G)  # sent only, and started at the printer
+            self.says("printing", 5, "/sd/" + on_printer)
+            self.assertEqual(self.hub.prints["a"]["grams"], 100.0)
+            self.says("complete", 100, on_printer)
+
+
+class TestFileNamesOverTheNetwork(drivers.DriverTest):
+    def test_every_way_in_and_out(self) -> None:
+        for kind in (drivers.FakeMoonraker, drivers.FakeOctoPrint, drivers.FakePrusaLink, drivers.FakeDuet, drivers.FakeSnapmaker, drivers.FakeElegoo):
+            with self.subTest(kind.__name__):
+                fake = self.start(kind, api_key=drivers.FakePrusaLink.password)
+                self.assertTrue(self.upload("Würfel 立.gcode", b"G28", start_print=True)["ok"])
+                self.assertNotIn(b"\xc3", fake.body)
+                self.assertTrue(b"Wurfel" in fake.body or any("Wurfel" in path for path in fake.paths()), fake.paths())
+        with tempfile.TemporaryDirectory() as folder:
+            hub = hub_mod.PrintFarmHub(data_dir=Path(folder), allow_loopback_urls=True)
+            self.addCleanup(hub.stop_background_threads)
+            hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9})
+            server = server_tests.ServerCase()
+            self.addCleanup(server.doCleanups)
+            with unittest.mock.patch.object(server_tests, "hub_mod", hub_mod):
+                server.serve(hub)
+            login = {"Authorization": "Bearer test-token"}
+            form = b'--B\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n\r\nG28\r\n--B--\r\n' % "Würfel.gcode".encode()
+            for path, body, more in (
+                ("/api/printers/a/upload?queue=1", form, {"Content_Type": "multipart/form-data; boundary=B"}),
+                ("/api/printers/a/upload?queue=1&filename=W%C3%BCrfel.gcode", b"G28", {}),
+                ("/api/printers/a/upload?queue=1", b"G28", {"X_Filename": "Würfel.gcode".encode().decode("latin-1")}),
+            ):
+                code, _headers, raw = server.ask("POST", path, body, **login, **more)
+                self.assertEqual((code, json.loads(raw).get("filename")), (201, "Würfel.gcode"))
+
+
 if __name__ == "__main__":
     unittest.main()

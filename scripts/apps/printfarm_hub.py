@@ -52,6 +52,7 @@ import tempfile
 import threading
 import time
 import types
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -759,23 +760,58 @@ def normalize_material(raw: str) -> str:
     return "OTHER"
 
 
+_NAME_PUNCTUATION = frozenset("._ ()+-,'&[]#@!=~%$")
+# Letters that Unicode does not take apart into a plain one and an accent
+_PLAIN_LETTERS = str.maketrans({
+    "ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
+    "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i",
+})
+
+
 def validate_upload_filename(raw_name: str) -> str:
-    """Strictly validate an uploaded G-code / 3MF filename (no traversal, NUL, slashes, or unsafe extension)."""
-    name = str(raw_name or "").strip()
+    """Strictly validate an uploaded G-code / 3MF filename (no traversal, NUL, slashes, or unsafe extension).
+
+    Letters of every script are fine here; what a printer gets is `printer_filename`.
+    """
+    name = "".join(c for c in unicodedata.normalize("NFC", str(raw_name or "")) if unicodedata.category(c) != "Cf").strip()
     if not name:
         raise ValueError("Missing upload filename")
     if "\x00" in name or "/" in name or "\\" in name or ".." in name:
         raise ValueError("Invalid filename: path traversal, slashes, and NUL bytes are forbidden")
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError("Invalid filename: control characters are forbidden")
-    if not _SAFE_FILENAME_RE.fullmatch(name):
-        raise ValueError("Invalid filename: use alphanumeric, dot, space, underscore, hyphen, or parentheses (max 180 chars)")
+    strange = sorted({c for c in name if c not in _NAME_PUNCTUATION and unicodedata.category(c)[0] not in "LMN" and unicodedata.category(c) != "So"})
+    if strange:
+        raise ValueError(f"Invalid filename: rename the file without {' '.join(strange[:5])}")
+    if name[0] in ".-":
+        raise ValueError("Invalid filename: it must not begin with a dot or a hyphen")
+    if len(name) > 180 or len(name.encode("utf-8", errors="replace")) > 230:
+        raise ValueError("Invalid filename: it is too long (max 180 characters, fewer with other than Latin letters)")
     low = name.lower()
     if not any(low.endswith(ext) for ext in ALLOWED_UPLOAD_EXTENSIONS):
         raise ValueError(
             f"Unsupported file extension; allowed: {', '.join(ALLOWED_UPLOAD_EXTENSIONS)}"
         )
     return name
+
+
+def printer_filename(filename: str) -> str:
+    """The name of a file on a printer: many firmwares garble or refuse anything but plain Latin letters."""
+    return _plain_name(validate_upload_filename(filename))
+
+
+def _plain_name(name: str) -> str:
+    if _SAFE_FILENAME_RE.fullmatch(name):
+        return name
+    ending = next((ext for ext in ALLOWED_UPLOAD_EXTENSIONS if name.lower().endswith(ext)), "")
+    stem = unicodedata.normalize("NFC", name[: len(name) - len(ending)])
+    letters = [c for c in unicodedata.normalize("NFKD", stem.translate(_PLAIN_LETTERS)) if not unicodedata.combining(c)]
+    plain = re.sub(r"_{2,}", "_", "".join(c if re.fullmatch(r"[A-Za-z0-9._ ()+-]", c) else "_" for c in letters)).strip("_ ")
+    if any(c.isalpha() and not c.isascii() for c in letters):  # two names must not become the same because their letters are gone
+        plain = f"{plain or 'print'}-{hashlib.sha256(stem.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+    if not re.match(r"[A-Za-z0-9]", plain):
+        plain = f"print {plain}".rstrip()
+    return plain[:150] + name[len(name) - len(ending) :]
 
 
 def validate_gcode_line(raw_line: str) -> str:
@@ -805,6 +841,14 @@ def _validate_temp(val: Any, *, name: str, max_c: float) -> int:
 # ---------------------------------------------------------------------------
 # Pure-Python Multipart Form-Data Parser/Builder & G-code / .3mf Metadata
 # ---------------------------------------------------------------------------
+
+
+def _utf8_or_latin1(raw: bytes) -> str:
+    """Browsers and slicers write file names in UTF-8, though headers were once Latin-1."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
 
 
 def _parse_header_params(header_val: str) -> tuple[str, dict[str, str]]:
@@ -860,7 +904,7 @@ def parse_multipart_form_data(
         if sep_idx == -1:
             continue
 
-        raw_hdrs = chunk[:sep_idx].decode("latin-1", errors="replace")
+        raw_hdrs = _utf8_or_latin1(chunk[:sep_idx])
         part_data = chunk[sep_idx + sep_len :]
         part_headers: dict[str, str] = {}
         for line in raw_hdrs.splitlines():
@@ -3233,7 +3277,7 @@ class MoonrakerDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         ctype, body = _multipart_body(
             {"print": "true" if start_print else "false"},
@@ -3418,7 +3462,7 @@ class OctoPrintDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         ctype, body = _multipart_body(
             {"select": "true", "print": "true" if start_print else "false"},
@@ -3614,7 +3658,7 @@ class PrusaLinkDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         d_user, d_pass = self._digest_creds(printer)
         storage = str(printer.get("storage") or "usb").strip().strip("/") or "usb"
@@ -3723,7 +3767,7 @@ class BambuLanDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         host, _mqtt_port, serial, access_code = self._validate_target(printer)
         ftps_port = int(printer.get("ftps_port") or 990)
         ok_f, err_f = is_host_safe(host, ftps_port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
@@ -3853,7 +3897,7 @@ class ElegooSdcpDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         file_md5 = _digest_of("md5", data)
         file_uuid = uuid.uuid4().hex
@@ -3998,7 +4042,7 @@ class SnapmakerV1Driver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         tok = self._token(printer)
         q = f"?token={urllib.parse.quote(tok)}" if tok else ""
@@ -4119,7 +4163,7 @@ class FlashForgeDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         host, _tcp_port = _printer_host_port(printer, self.default_port)
         up_port = int(printer.get("upload_port") or 8898)
         url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
@@ -4376,7 +4420,7 @@ class DuetRrfDriver(BaseDriver):
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         dest = urllib.parse.quote(f"0:/gcodes/{safe_fn}", safe="/:")
         ok, code, txt = self._rrf_http(
@@ -4849,13 +4893,15 @@ def _print_name(raw: Any) -> str:
     return str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()[:180]
 
 
+def _name_stem(raw: Any) -> str:
+    """The name as a printer has it, without the ending."""
+    name = _plain_name(_print_name(raw))
+    return next((name[: -len(ext)] for ext in ALLOWED_UPLOAD_EXTENSIONS if name.lower().endswith(ext)), name)
+
+
 def _name_key(raw: Any) -> str:
     """To compare names: printers leave out the ending, or change its case."""
-    name = _print_name(raw).lower()
-    for ext in ALLOWED_UPLOAD_EXTENSIONS:
-        if name.endswith(ext):
-            return name[: -len(ext)]
-    return name
+    return _name_stem(raw).lower()
 
 
 def _first_num(telem: dict[str, Any], *keys: str) -> float | None:
@@ -6520,6 +6566,7 @@ class PrintFarmHub:
                 item["status"] = "printing"
                 item["started_at"] = int(job["started_at"])
                 job["job_id"] = str(item["id"])
+                job["filename"] = str(item["filename"])
                 job["source"] = str(item.get("source") or "")
                 self._describe_print_locked(job, item.get("metadata") or {}, str(item.get("thumb") or ""))
                 return
@@ -6533,21 +6580,20 @@ class PrintFarmHub:
             name = job["filename"]
         if self.data_dir is None or not name:
             return
-        for ext in ("",) + ALLOWED_UPLOAD_EXTENSIONS:
-            if _SAFE_FILENAME_RE.fullmatch(name + ext) and ".." not in name:
-                path = self.data_dir / "uploads" / pid / (name + ext)
-                try:
-                    data = _file_for_details(path.name, path) if path.is_file() else b""
-                except OSError:
-                    data = b""
-                if data:
-                    meta = parse_gcode_metadata(name + ext, data)
-                    thumb = self._keep_thumbnail(name + ext, data)
-                    with self._lock:
-                        if self.prints.get(pid) is job:
-                            self._describe_print_locked(job, meta, thumb)
-                            self._save_tracking_locked()
-                    return
+        try:
+            stored = [path for path in (self.data_dir / "uploads" / pid).glob("*") if _name_stem(path.name) == _name_stem(name) and path.is_file()]
+            path = max(stored, key=lambda x: (x.name == name, x.stat().st_mtime), default=None)
+            data = _file_for_details(path.name, path) if path is not None else b""
+        except OSError:
+            return
+        if path is None or not data:
+            return
+        meta = parse_gcode_metadata(path.name, data)
+        thumb = self._keep_thumbnail(path.name, data)
+        with self._lock:
+            if self.prints.get(pid) is job:
+                self._describe_print_locked(job, meta, thumb)
+                self._save_tracking_locked()
 
     # ------------------------------------------------------------------
     # Print History & Settings for Its Costs
@@ -11117,7 +11163,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     self.close_connection = True
                     return
                 incoming.finish()
-                fn = str(self.headers.get("X-Filename") or qs.get("filename") or "") if plain else incoming.filename
+                given_name = _utf8_or_latin1(str(self.headers.get("X-Filename") or "").encode("latin-1", errors="replace"))
+                fn = (given_name or qs.get("filename") or "") if plain else incoming.filename
                 start_p = _truthy_flag(incoming.fields.get("print") or qs.get("print"))
                 enq = _truthy_flag(incoming.fields.get("queue") or qs.get("queue"))
                 given = {k: str(incoming.fields.get(k) or qs.get(k) or "") for k in ("material", "model") if k in incoming.fields or k in qs}
