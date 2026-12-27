@@ -2940,7 +2940,7 @@ class ServiceSupervisor:
         return f"Could not download {image}: {pull.error.rstrip('.')}." if pull.error else ""
 
     def _newer_than(self, old: ManagedService, image: str) -> str:
-        """Why `old`, deployed from a moving tag such as `latest`, must not be replaced by `image` ('' = it may be).
+        """Why `old`, deployed from a moving tag (`latest`, `16`), must not be replaced by `image` ('' = it may be).
 
         `latest` can be newer than the version the catalog names, and an app's older version often cannot read
         files that the newer one already converted. Both images are on this phone, so ask them: the version they
@@ -2954,8 +2954,11 @@ class ServiceSupervisor:
             return ""
         try:
             ran, wanted = parse_image_reference(old.image), parse_image_reference(image)
-            target = parse_version(wanted.tag)
-            if ran.digest or parse_version(ran.tag) is not None or target is None:
+            known, target = parse_version(ran.tag), parse_version(wanted.tag)
+            # `16` moves too, within its line: it can be newer than 16.4
+            line = known is not None and target is not None and known.precision < target.precision and (
+                target.nums[:known.precision] == known.nums)
+            if ran.digest or target is None or not (known is None or line):
                 return ""
             res = self._cmd_runner(eng.argv(["image", "inspect", old.image, image]), stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, timeout=20.0)

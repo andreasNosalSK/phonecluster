@@ -149,8 +149,8 @@ class WorkerTests(unittest.TestCase):
 
     def replace_latest(self, image: str, **kw) -> tuple[int, dict, str]:
         """Deploy web:latest with data, then `image` over it: (code, answer, the image that runs afterwards)."""
-        docker = {"mounts": [{"subpath": "data", "container": "/data"}]}
-        code, reply = self.sup.deploy_service(payload("web:latest", adapters={"tier3_docker": {"image": "web:latest", **docker}}))
+        docker, first = {"mounts": [{"subpath": "data", "container": "/data"}]}, kw.pop("first", "web:latest")
+        code, reply = self.sup.deploy_service(payload(first, adapters={"tier3_docker": {"image": first, **docker}}))
         self.assertEqual(code, 200, reply)
         if kw.pop("upgrade", False):
             kw["upgrade"] = {"from_deployment_id": reply["service"]["deployment_id"], "deployment_id": "b" * 32, "keep_env": []}
@@ -176,6 +176,15 @@ class WorkerTests(unittest.TestCase):
             code, reply, runs = self.replace_latest(f"web:{version}")
             self.assertEqual((code, runs), (200, f"web:{version}"), reply)
             self.assertNotIn("image_kept", reply["service"])
+
+    def test_a_tag_for_a_whole_line_moves_too(self) -> None:
+        for tag, version, runs in (("web:2", "2.6.0", "web:2"), ("web:2.5", "2.5.0", "web:2.5.1"), ("web:3", "3.0.0", "web:2.5.1"),
+                                   ("web:2.6.0", "2.6.0", "web:2.5.1")):  # a fixed version is the Master's to judge
+            with self.subTest(tag=tag):
+                self.sup.service_action("web", {"action": "remove"})
+                self.told(tag, version)
+                self.told("web:2.5.1", "2.5.1")
+                self.assertEqual(self.replace_latest("web:2.5.1", first=tag)[2], runs)
 
     def test_without_a_version_on_the_image_the_newer_build_counts_as_newer(self) -> None:
         for latest, label, built, kept in (
