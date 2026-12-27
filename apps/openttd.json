@@ -10,7 +10,7 @@
     "multiplayer",
     "gaming"
   ],
-  "hardware_notes": "OpenTTD dedicated server (3979 tcp+udp). Light: fits 2 GB phones. Resumes the exit save, else starts a new game. Config and saves persist in config/. Not listed publicly by default.",
+  "hardware_notes": "OpenTTD dedicated server (3979 tcp+udp). Light: fits 2 GB phones. Goes on with the newest save in config/save/autosave; delete those files for a new game. Settings: config/openttd.cfg. Not listed publicly by default.",
   "description": "OpenTTD Dedicated Multiplayer Server (3979 tcp+udp)",
   "arch": "any",
   "arches": [
@@ -61,7 +61,12 @@
         "ALL"
       ],
       "no_new_privileges": true,
-      "pids_limit": 128
+      "pids_limit": 128,
+      "entrypoint": "/bin/sh",
+      "command": [
+        "-c",
+        "# It only saves when it stops with this setting on (off by default)\nC=/config/openttd.cfg\n[ -s $C ] || printf '[gui]\\nautosave_on_exit = true\\n' > $C\nsed -i 's/^autosave_on_exit = false/autosave_on_exit = true/' $C\n# After a power cut the newest save is an autosave, not exit.sav\nif [ \"$loadgame\" = exit ] && ls /config/save/autosave/*.sav >/dev/null 2>&1; then export loadgame=last-autosave; fi\nexec /usr/local/bin/entrypoint"
+      ]
     }
   }
 }
