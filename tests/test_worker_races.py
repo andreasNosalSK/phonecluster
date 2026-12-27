@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -207,6 +208,25 @@ class ProcessTests(unittest.TestCase):
         with mock.patch.object(supervisor, "GROUP_STOP_SEC", 0.2):
             self.sup.service_action("web", {"action": "stop"})
         self.assertEqual(supervisor._process_start(pid), "", "stopped, but still running")
+
+    def test_an_app_that_runs_without_a_shell_gets_the_same_time_to_save(self) -> None:
+        self.deploy("trap '' TERM; echo $$ > pid; while :; do sleep 0.2; done")
+        pid = self.child()
+        waited = {}
+        for category, name, seconds in (("tools", "GROUP_STOP_SEC", 0.3), ("gaming", "GAME_STOP_SEC", 0.9)):
+            self.sup._services["web"].manifest["category"] = category
+            with mock.patch.object(supervisor, name, seconds):
+                began = time.monotonic()
+                self.sup.service_action("web", {"action": "stop"})
+                waited[category] = time.monotonic() - began
+            self.assertEqual(supervisor._process_start(pid), "")
+            if category == "tools":
+                (self.dir / "services" / "web" / "pid").unlink()
+                self.sup.service_action("web", {"action": "start"})
+                pid = self.child()
+        self.assertGreaterEqual(waited["tools"], 0.3)
+        self.assertLess(waited["tools"], 2.5)  # it had a fixed 3 seconds, whatever the limit was
+        self.assertGreaterEqual(waited["gaming"], 0.9)
 
     def test_an_app_comes_back_after_the_phone_was_short_of_memory(self) -> None:
         real, failed = subprocess.Popen, []

@@ -158,6 +158,33 @@ class ActionTests(EngineCase):
         self.assertTrue(self.sup._docker_action("web", "stop"))
         self.assertEqual(self.cli.call_args.args[0], ["docker", "stop", "pc-app-web"])
 
+    def test_a_running_app_that_keeps_its_data_may_save_before_it_is_removed(self) -> None:
+        for status, purge, wanted in (("running", False, ["stop", "rm"]), ("running", True, ["rm"]), ("stopped", False, ["rm"])):
+            with self.subTest(status=status, purge=purge):
+                self.sup._services["web"] = ManagedService(name="web", adapter="tier3_docker", manifest={"adapters": {}}, status=status)
+                with mock.patch.object(self.sup, "_docker_action", return_value=True) as docker:
+                    code, _ = self.sup.service_action("web", {"action": "remove", "purge_data": purge})
+                self.assertEqual((code, [c.args[1] for c in docker.call_args_list]), (200, wanted))
+
+    def test_start_replaces_a_running_app_only_after_it_has_stopped(self) -> None:
+        self.sup._services["web"] = ManagedService(name="web", adapter="tier3_docker", manifest={"adapters": {}}, status="running")
+        with mock.patch.object(self.sup, "_docker_action", return_value=True) as docker, \
+                mock.patch.object(self.sup, "_start_service_internal", return_value=(True, "")):
+            self.sup.service_action("web", {"action": "start"})
+        self.assertEqual([c.args[1] for c in docker.call_args_list], ["stop"])
+
+    def test_a_game_server_gets_time_to_save_its_world(self) -> None:
+        for category, option, limit in (("gaming", ["--stop-timeout", "30"], 40.0), ("tools", [], 20.0)):
+            with self.subTest(category=category):
+                svc = ManagedService(name="web", adapter="tier3_docker", manifest={"category": category, "adapters": {}})
+                self.sup._services["web"] = svc
+                cmd = self.sup._container_options(svc, {"network_mode": "host"}, [], {}, [])
+                at = cmd.index("--stop-timeout") if "--stop-timeout" in cmd else len(cmd)
+                self.assertEqual(cmd[at:at + 2], option)
+                with mock.patch.object(self.sup, "_ask_engine", return_value=204) as ask:
+                    self.sup._docker_action("web", "stop")
+                self.assertEqual(ask.call_args.args[3], limit)
+
     def test_a_hanging_engine_did_not_confirm(self) -> None:
         with mock.patch.object(self.sup, "_ask_engine", side_effect=TimeoutError()):
             self.assertFalse(self.sup._docker_action("web", "stop"))

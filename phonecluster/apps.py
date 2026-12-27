@@ -2555,7 +2555,7 @@ class AppManager:
             "POST",
             f"/services/{clean_name}/" + ("action-if-current" if if_deployment_id is not None else "action"),
             payload=payload,
-            timeout_sec=320.0 if action in {"start", "restart", "power_resume"} else 30.0,
+            timeout_sec=320.0 if action in {"start", "restart", "power_resume"} else 75.0,  # a game may need 30 s to save
         )
         if tracked_copy and action == "remove" and code in {404, 409}:
             # A repeated removal, or a reservation which never reached this worker. Retire only
