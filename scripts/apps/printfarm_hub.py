@@ -855,6 +855,34 @@ def parse_multipart_form_data(
     return fields, files
 
 
+class _StoredFile(io.FileIO):
+    """A file on the disk that can be used like its bytes but is read piece by piece: phones have little memory."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(str(path), "r")
+        self._size = os.fstat(self.fileno()).st_size
+
+    def __len__(self) -> int:
+        return self._size
+
+    def __getitem__(self, part: slice) -> bytes:
+        start, stop, _step = part.indices(self._size)
+        pieces = []
+        while start < stop:
+            piece = os.pread(self.fileno(), stop - start, start)
+            if not piece:
+                raise OSError("the stored file is shorter than it was")
+            pieces.append(piece)
+            start += len(piece)
+        return b"".join(pieces)
+
+    def __bytes__(self) -> bytes:
+        return self[:]
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class _UploadBody:
     """A request body made of parts that stay where they are: a 60 MB file is not copied to be sent.
 
@@ -862,13 +890,13 @@ class _UploadBody:
     """
 
     def __init__(self, parts: list[Any], check: Callable[[], None] | None = None) -> None:
-        self._parts = [memoryview(part) for part in parts]
+        self._parts = [part if isinstance(part, _StoredFile) else memoryview(part) for part in parts]
         self.check = check  # asked before each piece; it raises when the rest is not wanted any more
 
     def __len__(self) -> int:
         return sum(len(part) for part in self._parts)
 
-    def __iter__(self) -> Iterator[memoryview]:
+    def __iter__(self) -> Iterator[Any]:
         for part in self._parts:
             for start in range(0, len(part), UPLOAD_PIECE_BYTES):
                 if self.check is not None:
@@ -876,7 +904,7 @@ class _UploadBody:
                 yield part[start : start + UPLOAD_PIECE_BYTES]
 
     def __bytes__(self) -> bytes:
-        return b"".join(self._parts)
+        return b"".join(bytes(part) for part in self._parts)
 
 
 def build_multipart_form_data(
@@ -1030,12 +1058,21 @@ def _read_notes(text: str, notes: dict[str, str], *, ini: bool = False) -> None:
                 break
 
 
-def _open_3mf(data: bytes) -> zipfile.ZipFile | None:
+def _open_3mf(data: bytes | _StoredFile) -> zipfile.ZipFile | None:
     """The archive, unless its list of files alone would fill the memory: a project has some dozens."""
-    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
-    if end < 0 or len(data) < end + 22 or struct.unpack_from("<I", data, end + 12)[0] > 1024 * 1024:
+    tail = data[-65557:]
+    end = tail.rfind(b"PK\x05\x06")
+    if end < 0 or len(tail) < end + 22 or struct.unpack_from("<I", tail, end + 12)[0] > 1024 * 1024:
         return None
-    return zipfile.ZipFile(io.BytesIO(data), "r")
+    return zipfile.ZipFile(data if isinstance(data, _StoredFile) else io.BytesIO(data), "r")
+
+
+def _in_3mf(archive: zipfile.ZipFile, name: str) -> bool:
+    """Slicers store or deflate. Unpacking the other kinds takes much more memory, in older versions of Python without a limit."""
+    try:
+        return archive.getinfo(name).compress_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+    except KeyError:
+        return False
 
 
 def _bgcode_blocks(data: bytes) -> Iterator[tuple[int, int, bytes, memoryview]]:
@@ -1075,14 +1112,14 @@ def _one_of(raw: str, index: int) -> str:
     return values[index] if index < len(values) else values[0]
 
 
-def _read_3mf_notes(data: bytes, notes: dict[str, str]) -> int | None:
+def _read_3mf_notes(data: bytes | _StoredFile, notes: dict[str, str]) -> int | None:
     """Collect what a sliced .3mf says about its first plate. Returns the number of the filament used most, if it is said."""
     main: int | None = None
     archive = _open_3mf(data)
     if archive is None:
         return None
     with archive as zf:
-        names = set(zf.namelist())
+        names = {name for name in zf.namelist() if _in_3mf(zf, name)}
 
         def config(name: str) -> str:
             if name not in names or zf.getinfo(name).file_size > _MAX_CONFIG_BYTES:
@@ -1133,7 +1170,7 @@ def _read_3mf_notes(data: bytes, notes: dict[str, str]) -> int | None:
     return main
 
 
-def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
+def parse_gcode_metadata(filename: str, raw_bytes: bytes | _StoredFile) -> dict[str, Any]:
     """Extract slicer metadata from `.gcode`, `.gco`, `.bgcode`, or `.3mf`/`.gcode.3mf` archives."""
     notes: dict[str, str] = {}
     main: int | None = None
@@ -1197,7 +1234,7 @@ def _picture(data: bytes) -> tuple[bytes, str] | None:
     return (data, "image/jpeg") if data[:3] == b"\xff\xd8\xff" else None
 
 
-def extract_thumbnail(filename: str, data: bytes) -> tuple[bytes, str] | None:
+def extract_thumbnail(filename: str, data: bytes | _StoredFile) -> tuple[bytes, str] | None:
     """The slicer's preview picture out of a sliced file, and its type: PNG or JPEG of at most 512 KB."""
     found: list[tuple[int, Callable[[], bytes]]] = []  # size in pixels, and how to get it
     if str(filename or "").lower().endswith(".3mf") or data[:4] == b"PK\x03\x04":
@@ -1206,7 +1243,7 @@ def extract_thumbnail(filename: str, data: bytes) -> tuple[bytes, str] | None:
             if archive is None:
                 return None
             with archive as zf:
-                names = set(zf.namelist())
+                names = {name for name in zf.namelist() if _in_3mf(zf, name)}
                 plates = sorted(n[: -len(".gcode")] for n in names if n.startswith("Metadata/") and n.endswith(".gcode"))
                 for stem in [*plates[:1], "Metadata/plate_1"]:
                     for name in (f"{stem}.png", f"{stem}_small.png"):
@@ -2948,7 +2985,7 @@ class BaseDriver:
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -3153,7 +3190,7 @@ class MoonrakerDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -3338,7 +3375,7 @@ class OctoPrintDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -3534,7 +3571,7 @@ class PrusaLinkDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -3643,7 +3680,7 @@ class BambuLanDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -3773,20 +3810,20 @@ class ElegooSdcpDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
         safe_fn = validate_upload_filename(filename)
         base = _printer_base_url(printer, self.default_port)
-        file_md5 = hashlib.md5(data).hexdigest()
+        file_md5 = _digest_of("md5", data)
         file_uuid = uuid.uuid4().hex
         total_size = len(data)
         chunks_sent = 0
 
         offset = 0
         while offset < total_size or (total_size == 0 and chunks_sent == 0):
-            chunk = memoryview(data)[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
+            chunk = data[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
             ctype, body = _multipart_body(
                 {
                     "S-File-MD5": file_md5,
@@ -3918,7 +3955,7 @@ class SnapmakerV1Driver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -4039,7 +4076,7 @@ class FlashForgeDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -4296,7 +4333,7 @@ class DuetRrfDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -4948,23 +4985,20 @@ class _UploadToDisk:
             pass
 
 
-def _file_for_details(filename: str, path: Path) -> bytes:
+def _file_for_details(filename: str, path: Path) -> bytes | _StoredFile:
     """As much of a sliced file as its details need: the start and the end, but all of an archive."""
-    size = path.stat().st_size
-    with path.open("rb") as fh:
-        head = fh.read(UPLOAD_HEAD_BYTES)
-        if filename.lower().endswith(".3mf") or head[:4] == b"PK\x03\x04" or size <= UPLOAD_HEAD_BYTES + UPLOAD_TAIL_BYTES:
-            fh.seek(0)
-            return fh.read()
-        fh.seek(-UPLOAD_TAIL_BYTES, os.SEEK_END)
-        return head + fh.read()
+    stored = _StoredFile(path)
+    if len(stored) <= UPLOAD_HEAD_BYTES + UPLOAD_TAIL_BYTES:
+        return stored[:]
+    if filename.lower().endswith(".3mf") or stored[:4] == b"PK\x03\x04":
+        return stored
+    return stored[:UPLOAD_HEAD_BYTES] + stored[-UPLOAD_TAIL_BYTES:]
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for piece in iter(lambda: fh.read(ARRIVING_PIECE_BYTES), b""):
-            digest.update(piece)
+def _digest_of(kind: str, data: bytes | _StoredFile) -> str:
+    digest = hashlib.new(kind)
+    for start in range(0, len(data), UPLOAD_PIECE_BYTES):
+        digest.update(data[start : start + UPLOAD_PIECE_BYTES])
     return digest.hexdigest()
 
 
@@ -6598,8 +6632,6 @@ class PrintFarmHub:
         details = _file_for_details(safe_fn, on_disk.path) if on_disk is not None else data
         meta = parse_gcode_metadata(safe_fn, details)
         thumb = self._keep_thumbnail(safe_fn, details)
-        if on_disk is not None:
-            data = details if len(details) == size else b""  # read again only if a printer gets it now
         del details
 
         archived_path = ""
@@ -6666,8 +6698,8 @@ class PrintFarmHub:
         busy = self._claim_printer(printer["id"]) if start_print else ""
         claimed = start_print and not busy
         try:
-            if not data and on_disk is not None:
-                data = Path(archived_path or on_disk.path).read_bytes()
+            if on_disk is not None:
+                data = _StoredFile(Path(archived_path or on_disk.path))
             driver_res = self._send_and_start(printer, safe_fn, data) if claimed else driver.upload(printer, safe_fn, data, start_print=False)
             driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
             if claimed and driver_res.get("ok") and driver_res.get("print_started"):
@@ -6713,7 +6745,7 @@ class PrintFarmHub:
     # Pictures of the Sliced Files
     # ------------------------------------------------------------------
 
-    def _keep_thumbnail(self, filename: str, data: bytes) -> str:
+    def _keep_thumbnail(self, filename: str, data: bytes | _StoredFile) -> str:
         """Store the picture that the slicer put into a file. Returns its name, or "" if there is none."""
         extract = globals().get("extract_thumbnail")
         if self.data_dir is None or extract is None:
@@ -6827,7 +6859,7 @@ class PrintFarmHub:
                 candidate = max(found, key=lambda p: p.stat().st_mtime)
                 archived_path = str(candidate)
                 size_bytes = candidate.stat().st_size
-                sha256 = _file_sha256(candidate)
+                sha256 = _digest_of("sha256", _StoredFile(candidate))
                 details = _file_for_details(safe_fn, candidate)
                 meta = parse_gcode_metadata(safe_fn, details)
                 thumb = self._keep_thumbnail(safe_fn, details)
@@ -7121,7 +7153,7 @@ class PrintFarmHub:
         arch = str(job_copy.get("archived_path") or "")
         if not arch or not Path(arch).is_file():
             raise ValueError("Queued job file is not archived on disk")
-        data = Path(arch).read_bytes()
+        data = _StoredFile(Path(arch))
         printer = self._get_printer_internal(pid)
         with self._lock:
             # Kept on the disk first: if the hub stops now, it knows this print again and does not start it twice.

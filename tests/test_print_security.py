@@ -5,11 +5,17 @@ Everything runs on loopback; the simulated printers are those of test_print_driv
 
 from __future__ import annotations
 
+import io
+import os
 import socket
+import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import unittest.mock
+import zipfile
+from pathlib import Path
 from typing import Any
 
 from tests import test_print_drivers as drivers, test_print_jobs as jobs
@@ -206,6 +212,62 @@ class TestBedAndDoubt(jobs.HubCase):
         self.says("printing", 50, "b.gcode")
         self.says("complete", 100, "b.gcode")
         self.assertTrue(self.hub.handle_upload("a", "c.gcode", jobs.PLA_100G, start_print=True, bed_clear=True)["print_started"])
+
+
+class TestMemory(drivers.DriverTest):
+    """Phones have little of it."""
+
+    def peak(self, work: Any) -> int:
+        tracemalloc.start()
+        try:
+            work()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_a_file_is_not_read_as_a_whole_to_be_printed(self) -> None:
+        noise = os.urandom(MB) * 24
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("Metadata/plate_1.gcode", noise)
+            archive.writestr("Metadata/slice_info.config", '<plate><metadata key="weight" value="12.5"/></plate>')
+        fake = self.start(drivers.FakeMoonraker)
+        fake.objects["print_stats"]["state"] = "standby"
+        with tempfile.TemporaryDirectory() as folder:
+            self.hub.data_dir = Path(folder)
+            for name, data in (("big.gcode", noise), ("big.gcode.3mf", packed.getvalue())):
+                with self.subTest(name):
+                    def arrive(**how: Any) -> Any:
+                        incoming = self.hub.receive_upload("application/octet-stream", len(data))
+                        for at in range(0, len(data), 65536):
+                            incoming.write(data[at:at + 65536])
+                        incoming.finish()
+                        return self.hub.handle_upload("p1", name, incoming, **how)
+
+                    answers: list[Any] = []
+                    self.assertLess(self.peak(lambda: answers.append(arrive(start_print=True))), 12 * MB)
+                    self.assertTrue(answers[0]["print_started"], answers)
+                    self.assertGreater(fake.body_size, len(data))
+                    self.hub._end_print_locked("p1", "finished")
+                    job = arrive(enqueue=True)["job"]
+                    if name.endswith(".3mf"):
+                        self.assertEqual(job["metadata"]["filament_grams"], 12.5)
+                    fake.body_size = 0
+                    self.assertLess(self.peak(lambda: self.hub.start_queued_job(job["id"])), 2 * MB)
+                    self.assertGreater(fake.body_size, len(data))
+                    self.hub._end_print_locked("p1", "finished")
+
+    def test_an_archive_with_an_unusual_compression_is_not_unpacked(self) -> None:
+        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with self.subTest(method):
+                packed = io.BytesIO()
+                with zipfile.ZipFile(packed, "w", method) as archive:
+                    with archive.open("Metadata/plate_1.gcode", "w") as out:
+                        for _ in range(100):
+                            out.write(bytes(MB))
+                self.assertLess(len(packed.getvalue()), MB)
+                self.assertLess(self.peak(lambda: hub_mod.parse_gcode_metadata("a.3mf", packed.getvalue())), 4 * MB)
+                self.assertLess(self.peak(lambda: hub_mod.extract_thumbnail("a.3mf", packed.getvalue())), 4 * MB)
 
 
 if __name__ == "__main__":

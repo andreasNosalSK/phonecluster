@@ -637,8 +637,7 @@ class TestUploads(ServerCase):
         self.serve(self.hub)
 
     def take(self, _printer: Any, filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
-        self.assertIsInstance(data, bytes)
-        self.sent.append((filename, data, start_print))
+        self.sent.append((filename, data[:], start_print))
         return {"ok": True, "print_started": False, "detail": ""}  # else the hub would not start the next one on top of it
 
     def files(self) -> list[str]:
