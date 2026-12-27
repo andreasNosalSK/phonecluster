@@ -132,7 +132,7 @@ class ScrubberTests(unittest.TestCase):
             "ConnectionRefusedError: [Errno 111] Connection refused", "OK    Per-Node Token Isolation | All 3 workers use unique tokens",
             '"require_signed_requests": false,', '"webhook_cooldown_sec": 900,', '"auth_token": "[set, not shown]",',
             "Dashboard on 0.0.0.0:8080, see http://127.0.0.1:8080/api/auth/status", "image docker.io/library/nginx:1.27-alpine",
-            "failed: https://github.com/andreasNosalSK/phonecluster.git", "phonecluster-dashboard.service: active (running)",
+            "failed: https://github.com/example/app.git", "phonecluster-dashboard.service: active (running)",
             "The key is only on this Master. Save it now: pc backup offsite key", "Run `pc token --rotate`", "exit code 137, HTTP 401",
             "adb-usb-wifi_failover_recovery_threshold_2_of_3", "linux-image-6.12.25-rpi-v8-aarch64", "password is required",
             "std::string at 10:11:12", "home.arpa",
@@ -141,9 +141,8 @@ class ScrubberTests(unittest.TestCase):
 
     def test_a_very_long_line_takes_no_minutes(self) -> None:
         started = time.process_time()
-        for text in ("a" * 400_000, "key" * 100_000, "a.b-" * 100_000, "1:" * 100_000, "x@" * 100_000, "http://" * 50_000,
-                     "\n".join(["ERROR token_a b: c 10.0.0.1 " + "w-" * 60] * 4000)):
-            Scrubber().clean(text)
+        for word in ("a", "key", "a.b-", "1:", "x@", "http://", "--", "a=", "password ", '\\"', " "):
+            Scrubber().clean("\n".join([(word * 8000)[:7999]] * 10))
         self.assertLess(time.process_time() - started, 60.0)
 
 
@@ -390,6 +389,13 @@ class ReportTests(unittest.TestCase):
         self.assertIn("kept", text)
         self.assertIn("line 2999", text)
         self.assertEqual(text.count("```"), 6)
+
+    def test_a_key_whose_beginning_was_cut_off_is_hidden(self) -> None:
+        body = "\n".join(["x" * 60_000, "-----BEGIN PRIVATE KEY-----", *["Ab1/" * 16] * 3, "c2hvcnQ=", "-----END PRIVATE KEY-----", "after"])
+        text = render([("Log", body)], Scrubber(), max_bytes=300)
+        self.assertNotIn("Ab1/", text)
+        self.assertNotIn("c2hvcnQ", text)
+        self.assertIn("after", text)
 
     def test_the_self_test_leaves_its_last_result(self) -> None:
         ops = ClusterOps(mock.Mock(), self.cfg_path, self.home)

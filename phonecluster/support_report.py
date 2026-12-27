@@ -39,6 +39,7 @@ MAX_LINE_CHARS = 2_000
 TOTAL_SEC = 120.0
 COMMAND_SEC = 60.0
 HIDDEN = "<hidden>"
+CUT = "[... the beginning was left out]\n"
 SET, NOT_SET = "[set, not shown]", "[not set]"
 
 # --------------------------------------------------------------------------- what must not be in the file
@@ -54,11 +55,11 @@ _NAMED_SECRET = re.compile(
     rf"(?i)(?P<key>(?:{_SECRET_WORD}|authorization|(?<![a-z])(?:key|pin|otp|auth|pass)(?![a-z]))[\w.-]{{0,60}})"
     r"(?P<sep>\\?[\"']?(?P<gap>[ \t]*)(?:=>|:=|[=:])[ \t]*)"
     r"(?P<value>\\\"(?:(?!\\\").)*\\\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|-?\d+(?=[ \t]*[,}\]])|[^\n]+)")
-_SECRET_OPTION = re.compile(rf"(?i)(--?[\w-]{{0,40}}(?:{_SECRET_WORD}|key|pin)[\w-]{{0,40}}[ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|\S+)")
+_SECRET_OPTION = re.compile(rf"(?i)((?<![\w-])--?[\w-]{{0,40}}(?:{_SECRET_WORD}|key|pin)[\w-]{{0,40}}[ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|\S+)")
 _USER_OPTION = re.compile(r"((?:^|\s)(?:-u|--user)[ =])\S+:\S+")
 # "password is hunter2", "PIN 123456", "token 'abc'": words follow each other without a sign between them
 _SPOKEN_SECRET = re.compile(
-    r"(?i)\b(?P<key>passwords?|passwort|passphrase|passcode|pin|token|secret|(?:unlock|login|pairing|access) code)"
+    r"(?i)\b(?P<key>passwords?|passwort|passphrase|passcode|pin|token|secret|(?:api|access|secret|private)[ _-]?key|(?:unlock|login|pairing|access) code)"
     r"(?P<sep>[ \t]+(?:(?P<verb>is|was|to|set to)[ \t]+)?)(?P<value>\"[^\"\n]+\"|'[^'\n]+'|`[^`\n]+`|[^\s,;]+)")
 _NO_SECRET_WORDS = frozenset((
     "a an and are as at be been being but by can cannot changed copied correct created deleted different does empty "
@@ -72,7 +73,7 @@ _HARMLESS_VALUES = frozenset(("", "true", "false", "yes", "no", "on", "off", "no
 _HEADER_LINE = re.compile(r"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie|x-[\w-]*(?:auth|token|key|signature)[\w-]*)"
                           r"(\\?[\"']?[ \t]*[:=][ \t]*)[^\n]+")
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)[ \t]+(?=\S*[\d=._+/-]|\S{16})[^\s\"',;]+")
-_PEM = re.compile(r"-----BEGIN [^-\n]+-----.*?(?:-----END [^-\n]+-----|\Z)", re.S)
+_PEM = re.compile(r"-----BEGIN [^-\n]+-----.*?(?:-----END [^-\n]+-----|\Z)|^[A-Za-z0-9+/=\n]+\n-----END [^-\n]+-----", re.S | re.M)
 _BASE64_LINE = re.compile(r"(?m)^[ \t]*[A-Za-z0-9+/]{40,}={0,2}[ \t]*$")
 _BASE64_WORD = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42,}={0,2}(?![A-Za-z0-9+/=])")
 _BASE64_PADDED = re.compile(r"(?<![A-Za-z0-9+/])(?=[A-Za-z+/]*\d|[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{14,}={1,2}(?![A-Za-z0-9=])")
@@ -965,6 +966,8 @@ def pick_errors(text: str, limit: int = 250, tail: int = 15) -> str:
 
 def render(parts: Iterable[tuple[str, str]], scrub: Scrubber, max_bytes: int = MAX_REPORT_BYTES) -> str:
     """The only place where text for the file is made: everything passes `scrub` here, then it is shortened."""
+    # Cleaning a megabyte takes a small Master many seconds. A cut key is still hidden: only whole lines are left out.
+    parts = [(title, body if len(body) <= max_bytes // 2 else CUT + body[-max_bytes // 2:].split("\n", 1)[-1]) for title, body in parts]
     clean = [(scrub.clean(title), scrub.clean(body).replace("```", "'''").strip("\n")) for title, body in parts]
     limit = max_bytes
     while True:
@@ -978,7 +981,7 @@ def render(parts: Iterable[tuple[str, str]], scrub: Scrubber, max_bytes: int = M
         for title, body in clean:
             raw = body.encode("utf-8", "replace")
             if len(raw) > limit:  # the end of a log is the newest
-                body = "[... the beginning was left out]\n" + raw[-limit:].decode("utf-8", "ignore").split("\n", 1)[-1]
+                body = CUT + raw[-limit:].decode("utf-8", "ignore").split("\n", 1)[-1]
             out += ["", f"## {title}", "", "```text", body or "(nothing)", "```"]
         text = "\n".join(out) + "\n"
         if len(text.encode("utf-8", "replace")) <= max_bytes or limit < 200:
