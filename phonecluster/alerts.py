@@ -377,7 +377,9 @@ class AlertManager:
         while not self._stop_event.is_set():
             _cluster_cfg, acfg = self._cfg()
             iv = max(30, int(acfg.deadman_interval_sec or 300))
-            if acfg.enabled and acfg.deadman_ping_url:
+            mastership = getattr(self.controller, "mastership", None)
+            # An old Master beside the new one must not report that all is well when the new one dies.
+            if acfg.enabled and acfg.deadman_ping_url and not (mastership and mastership.superseded()):
                 if self._deadman_due(iv):
                     try:
                         self.ping_deadman_once()

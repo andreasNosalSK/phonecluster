@@ -58,7 +58,6 @@ from .config import (
     NetworkHardeningConfig,
     SafetyConfig,
     format_host_port,
-    is_loopback_or_unspecified_host,
     load_config,
     normalize_host,
     save_config,
@@ -276,7 +275,7 @@ class WorkerState:
         self._volume_thread: threading.Thread | None = None
         self._platform_info = detect_platform_info()
         self._claim_lock = threading.Lock()
-        self.master_term, self._recovery_hash = self._load_master_claim()
+        self.master_term, self._recovery_hash, self._term_seal = self._load_master_claim()
         self._code_version = ""
         self._code_sha = ""
         # Changes on every daemon start, so `pc selftest --reboot-test` can tell that a worker restarted.
@@ -409,23 +408,23 @@ class WorkerState:
     def _credential_id(self) -> str:
         return hashlib.sha256(b"phonecluster-claim" + self.auth_token.encode("utf-8")).hexdigest()[:16]
 
-    def _load_master_claim(self) -> tuple[int, str]:
+    def _load_master_claim(self) -> tuple[int, str, str]:
         path = self._master_claim_path()
         try:
             if path.is_symlink():
                 raise ValueError("it is a symlink")
             raw = json.loads(path.read_text(encoding="utf-8"))
-            term, known = raw.get("term"), raw.get("recovery_hash")
-            if type(term) is not int or term < 0 or not isinstance(known, str):
+            term, known, seal = raw.get("term"), raw.get("recovery_hash"), raw.get("seal")
+            if type(term) is not int or term < 0 or not isinstance(known, str) or not isinstance(seal, str):
                 raise ValueError("unknown contents")
             if raw.get("credential") != self._credential_id():  # the phone has joined another cluster since
-                return 0, ""
-            return term, known
+                return 0, "", ""
+            return term, known, seal
         except FileNotFoundError:
-            return 0, ""
+            return 0, "", ""
         except (OSError, ValueError, AttributeError) as exc:
             LOG.warning("[%s] Cannot read %s (%s). The Master will set it again.", self.node_id, path, exc)
-            return 0, ""
+            return 0, "", ""
 
     def proves_recovery(self, payload: dict[str, Any]) -> bool:
         """Whether the sender holds the settings of this cluster's Master, which no phone and no request contains."""
@@ -437,22 +436,22 @@ class WorkerState:
         """`POST /master/claim`: remember the Master's term, let its address in, and accept its SSH key."""
         if payload.get("node_id") != self.node_id:
             return HTTPStatus.CONFLICT, {"error": f"this phone is '{self.node_id}'"}
-        term, known = payload.get("term"), payload.get("recovery_hash")
-        if type(term) is not int or not 0 <= term < 2**53 or not isinstance(known, str) or \
-                not re.fullmatch(r"[0-9a-f]{64}", known):
-            return HTTPStatus.BAD_REQUEST, {"error": "invalid term or recovery_hash"}
+        term, known, seal = payload.get("term"), payload.get("recovery_hash"), payload.get("seal")
+        if type(term) is not int or not 0 <= term < 2**53 or any(
+                not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{32,64}", v) for v in (known, seal)):
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid term, recovery_hash or seal"}
         with self._claim_lock:
             if term < self.master_term:
                 return HTTPStatus.CONFLICT, self.superseded_reply()
-            if (term, known) != (self.master_term, self._recovery_hash):
+            if (term, known, seal) != (self.master_term, self._recovery_hash, self._term_seal):
                 try:
                     self.supervisor._atomic_write_json(self._master_claim_path(), {
-                        "term": term, "recovery_hash": known, "credential": self._credential_id()})
+                        "term": term, "recovery_hash": known, "seal": seal, "credential": self._credential_id()})
                 except OSError as exc:  # after a restart the old Master would be let in again
                     return HTTPStatus.INSUFFICIENT_STORAGE, {"error": f"cannot save which Master is in charge: {exc}"}
                 if term > self.master_term:
                     LOG.warning("[%s] The Master at %s is in charge from now on", self.node_id, requester_ip)
-                self.master_term, self._recovery_hash = term, known
+                self.master_term, self._recovery_hash, self._term_seal = term, known, seal
         out: dict[str, Any] = {"ok": True, "node_id": self.node_id, "term": term, "ssh_key": False}
         if not self.is_client_ip_allowed(requester_ip):
             with self.lock:
@@ -472,7 +471,7 @@ class WorkerState:
 
     def superseded_reply(self) -> dict[str, Any]:
         return {"error": "another Master has taken over this phone. Turn the old one off, or run on it: pc master takeover",
-                "superseded_by_term": self.master_term}
+                "superseded_by_term": self.master_term, "seal": self._term_seal}
 
     def sweep_leftovers(self) -> int:
         """Remove files that an earlier run of this worker had not finished writing, its job scripts, and the
@@ -2757,8 +2756,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
         term = self.server.state.master_term
         if term:
             sent = (self.headers.get(MASTER_TERM_HEADER) or "0").strip()
-            local = method == "GET" and is_loopback_or_unspecified_host(normalize_host(str(self.client_address[0])))
-            if not local and int(sent if sent.isascii() and sent.isdigit() and len(sent) < 17 else 0) < term:
+            if int(sent if sent.isascii() and sent.isdigit() and len(sent) < 17 else 0) < term:
                 self._send_json(HTTPStatus.CONFLICT, self.server.state.superseded_reply())
                 return False, b""
         return ok, raw_body

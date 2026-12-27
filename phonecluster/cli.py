@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import atexit
 import errno
 import functools
@@ -6926,9 +6927,8 @@ def _print_offsite_line(st: dict[str, Any]) -> None:
               "Save it now: pc backup offsite key")
 
 
-def _offsite_config(args: argparse.Namespace, mgr: Any) -> int:
-    import getpass
-
+def _offsite_place(args: argparse.Namespace) -> dict[str, Any]:
+    """Where the copies are, as far as the options say it."""
     changes: dict[str, Any] = {}
     kind = {"local": "local_dir"}.get(args.type or "", args.type)
     if kind:
@@ -6938,13 +6938,22 @@ def _offsite_config(args: argparse.Namespace, mgr: Any) -> int:
             changes[key] = getattr(args, key)
     if args.ssh_key is not None:
         changes["key_file"] = args.ssh_key
-    if args.keep is not None:
-        changes["retention"] = args.keep
     if args.address_style:
         changes["path_style"] = args.address_style == "path"
-    for key in ("include_settings", "allow_http"):
-        if getattr(args, key):
-            changes[key] = getattr(args, key) == "on"
+    if args.allow_http:
+        changes["allow_http"] = args.allow_http == "on"
+    return changes
+
+
+def _offsite_config(args: argparse.Namespace, mgr: Any) -> int:
+    import getpass
+
+    changes = _offsite_place(args)
+    kind = changes.get("type")
+    if args.keep is not None:
+        changes["retention"] = args.keep
+    if args.include_settings:
+        changes["include_settings"] = args.include_settings == "on"
     if args.enable or args.disable:
         changes["enabled"] = bool(args.enable)
     secret = ""
@@ -6955,7 +6964,8 @@ def _offsite_config(args: argparse.Namespace, mgr: Any) -> int:
     if changes or secret:
         pol = mgr.configure(changes, s3_secret=secret)
         print(f"Saved. Copies go to {pol.label}, {pol.retention} per app"
-              + (", with the cluster settings." if pol.include_settings else "."))
+              + (", with this Master itself (pc master restore)." if pol.include_settings else
+                 ". This Master itself is NOT copied (--include-settings on)."))
     _print_offsite_line(mgr.status())
     if changes or secret:
         print("Next: pc backup offsite test, then: pc backup offsite push\n"
@@ -7016,28 +7026,7 @@ def _offsite_key(args: argparse.Namespace, mgr: Any, cfg_path: Path) -> int:
                                    if answer else "The reminder stays until you run this again."))
         return 1
     mgr.mark_key_saved()
-    print("Confirmed. On a new Master you type it in with: pc backup offsite key --enter ~/.phonecluster/backup.key")
-    return 0
-
-
-def _offsite_pull_settings(args: argparse.Namespace, mgr: Any) -> int:
-    found = mgr.fetch_settings(str(args.app or ""))
-    if not found["ok"]:
-        print(f"Error: {found['error']}", file=sys.stderr)
-        return 1
-    print(f"Settings from {_ts_text(found['created_at'], time.time())}: {found['phones']} phones, {found['apps']} apps.")
-    print("They replace cluster.json, apps_state.json and the routes of this Master. Stop its dashboard first, and never\n"
-          "let the old Master run again beside it: both would control the same phones.")
-    if not args.yes:
-        if not sys.stdin.isatty():
-            print("Re-run with --yes to confirm.", file=sys.stderr)
-            return 1
-        if input("Type 'yes' to replace them: ").strip().lower() != "yes":
-            print("Cancelled.")
-            return 1
-    done = mgr.apply_settings(found)
-    print(f"Done: {len(done['files'])} files restored. The previous ones are in {done['previous']}.\n"
-          "Check the Master's address in cluster.json, then start the dashboard and run: pc doctor")
+    print("Confirmed. If this Master ever breaks, a new one asks for it: pc master restore")
     return 0
 
 
@@ -7054,8 +7043,12 @@ def _cmd_backup_offsite(args: argparse.Namespace) -> int:
             return _offsite_config(args, mgr)
         if action == "key":
             return _offsite_key(args, mgr, cfg_path)
-        if action == "pull" and args.settings:
-            return _offsite_pull_settings(args, mgr)
+        if action == "pull" and args.settings:  # the older way to say it, with the place and key set up before
+            return _master_restore(argparse.Namespace(**{
+                **dict.fromkeys(("type", "path", "host", "port", "user", "ssh_key", "endpoint", "region", "bucket", "prefix",
+                                 "access_key_id", "address_style", "allow_http")),
+                "config": args.config, "folder": "", "secret_stdin": False, "key_file": "", "address": "",
+                "snapshot": app, "replace_cluster": args.yes}))
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -7115,7 +7108,7 @@ def _cmd_backup_offsite(args: argparse.Namespace) -> int:
                   f"pc failover restore {res['app']} --to <phone> --snapshot {res['snapshot_id']}")
         else:
             print(f"  Saved as {res['path']}.\n  This Master does not know the installation it belongs to, so it cannot be "
-                  "restored automatically.\n  Get the old settings back first (pc backup offsite pull --settings), or "
+                  "restored automatically.\n  Get the old settings back first (pc master restore), or "
                   "unpack it with --extract-to <new folder>.")
     if not ok:
         print(f"Error: {res['error']}", file=sys.stderr)
@@ -7664,6 +7657,262 @@ def _cmd_cron(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_claims(rows: list[dict[str, Any]]) -> bool:
+    """What each phone said to its new Master. Returns whether every one that is on accepted it."""
+    said = {
+        "ok": "OK", "off": "OFF. It is told by the running dashboard when it returns",
+        "old": "OK, but its PhoneCluster is too old to refuse the old Master. Update it: pc sync",
+    }
+    for r in rows:
+        print(f"  {r['node_id']}: {said.get(r['state']) or 'REFUSED - ' + r['error']}")
+    return all(r["state"] in said for r in rows)
+
+
+def _dashboard_service(action: str) -> bool:
+    """Stop or start the dashboard service, if there is one. Returns whether nothing is left to do."""
+    unit = "phonecluster-dashboard.service"
+    if not shutil.which("systemctl"):
+        return True
+
+    def run(*argv: str, quiet: bool = True) -> bool:
+        try:
+            return subprocess.run(argv, shell=False, timeout=90, **(
+                {"stdin": subprocess.DEVNULL, "capture_output": True} if quiet else {})).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if not run("systemctl", "is-active" if action == "stop" else "is-enabled", "--quiet", unit):
+        return True
+    if os.geteuid() == 0:
+        return run("systemctl", action, unit)
+    return run("sudo", "-n", "systemctl", action, unit) or (
+        sys.stdin.isatty() and run("sudo", "systemctl", action, unit, quiet=False))
+
+
+def _restore_source(args: argparse.Namespace, mgr: Any, secret: str) -> tuple[Any, dict[str, Any] | None, Any]:
+    """Where to read from: its policy, the settings to keep using it for new copies (None: as in the copy), the target."""
+    from .backup_offsite import S3_SECRET_NAME, OffsitePolicy
+    from .offsite_targets import mount_problem
+
+    place = _offsite_place(args)
+    if args.folder:
+        if place.get("type") not in (None, "local_dir") or "path" in place:
+            raise ValueError("Use either --from or --type")
+        place = {"type": "local_dir", "path": os.path.abspath(os.path.expanduser(args.folder))}
+    if not place:
+        pol = mgr.policy()
+        if not pol.configured:
+            raise ValueError("Say where the copies are, for example: pc master restore --from /mnt/usb-backup/phonecluster\n"
+                             "More examples: pc master restore --help")
+        return pol, None, mgr.open_target(pol, reading=True)
+    if place.get("type") == "s3":
+        place["secret_access_key"] = f"secret://{S3_SECRET_NAME}"
+    if place.get("type") == "local_dir":
+        folder = Path(place.get("path") or "")
+        if not folder.is_dir():
+            raise ValueError(f"There is no folder {folder}. Is the drive plugged in and mounted?")
+        # The owner may name the drive instead of the folder on it.
+        inside = [folder, *sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink())]
+        folder = next((p for p in inside if any(p.glob("pcbackup1.*.pcenc")) or any(p.glob("pcbackup1_settings.*.pcenc"))), folder)
+        place["path"] = str(folder)
+    pol = OffsitePolicy.from_dict(place)
+    target = mgr.open_target(pol, s3_secret=secret, reading=True)
+    keep: dict[str, Any] | None = place
+    if pol.type == "local_dir":
+        try:
+            mgr.open_target(pol)
+            keep = None if mount_problem(Path(pol.path), mgr.config_path().parent) else place
+        except ValueError:
+            keep = None  # fine for reading, but no place for copies
+    return pol, keep, target
+
+
+def _restore_find(args: argparse.Namespace, mgr: Any, target: Any) -> dict[str, Any]:
+    """The newest usable copy, opened with the key from a file, from this Master, or typed in."""
+    from .backup_offsite import key_from_text
+    from .state_vault import validate_vault_keyfile
+
+    def fetch(key: bytes) -> dict[str, Any]:
+        found = mgr.fetch_settings(args.snapshot, source=(key, target))
+        if not found["ok"]:
+            raise ValueError(found["error"])
+        return found
+
+    if args.key_file:
+        raw = Path(args.key_file).expanduser().read_bytes()
+        try:
+            return fetch(key_from_text(raw.decode("ascii")))  # written down as text
+        except (UnicodeDecodeError, ValueError) as exc:
+            if "typing mistake" not in str(exc) and not isinstance(exc, UnicodeDecodeError):
+                raise
+        return fetch(raw)
+    own = str(mgr.controller.config.auto_update.backup_key_file or "")
+    if own:
+        with contextlib.suppress(ValueError, OSError):
+            return {**fetch(validate_vault_keyfile(own, repo_root=REPO_ROOT).read_bytes()), "own_key": True}
+    if not sys.stdin.isatty():
+        return fetch(key_from_text(sys.stdin.read()))
+    print("Type the backup key as you wrote it down. Spaces and small letters do not matter.")
+    for left in (2, 1, 0):
+        try:
+            return fetch(key_from_text(input("Key: ")))
+        except ValueError as exc:
+            if not left:
+                raise
+            print(f"  {exc}")
+    raise AssertionError
+
+
+@_needs("discovery")
+def _master_restore(args: argparse.Namespace) -> int:
+    import getpass
+
+    from .app_backups import describe_age
+    from .backup_offsite import S3_SECRET_NAME, key_id
+    from .master_recovery import align_apps
+    from .onboard import ensure_master_ssh_key
+    from .state_vault import init_vault_keyfile, validate_vault_keyfile
+
+    if not resolve_config_path(args.config).exists():
+        print("Error: PhoneCluster is not set up here yet. Install it as a Master first, then run this again.", file=sys.stderr)
+        return 1
+    ctrl, cfg_path = _reliability_ctrl(args, saved_state_only=True)
+    mgr = ctrl.offsite
+    secret = ""
+    if args.type == "s3":
+        secret = (sys.stdin.readline() if args.secret_stdin or not sys.stdin.isatty()
+                  else getpass.getpass("Secret access key of the storage (not shown): ")).strip()
+    pol, place, target = _restore_source(args, mgr, secret)
+    found = _restore_find(args, mgr, target)
+    cfg = found["_config"]
+    print(f"Found the Master of '{cfg.cluster_name}' in {pol.label}, copied {describe_age(found['created_at'], time.time())}: "
+          f"{found['phones']} phones, {found['apps']} apps.")
+    if found["skipped"]:
+        print(f"  {found['skipped']} newer copies are damaged. This is the newest one that is whole.")
+    if not found["complete"]:
+        print("  It was made by an older PhoneCluster. Scheduled jobs, stored secrets and the certificate authority are not in it.")
+
+    phones = [n.id for n in ctrl.config.nodes if n.role == "worker"]
+    here = list(mgr.backups.deployed_apps())
+    if (phones or here) and not args.replace_cluster:
+        same = ctrl.config.auth_token == cfg.auth_token
+        print(f"\nWARNING: this machine is already the Master of {'this cluster' if same else 'ANOTHER cluster'}: "
+              f"{len(phones)} phones ({', '.join(phones[:8])}), {len(here)} apps.\n"
+              "Its settings, app list, secrets and certificate authority are replaced by the copy.")
+        if not sys.stdin.isatty():
+            print("Nothing was changed. To replace them, run this again with --replace-cluster", file=sys.stderr)
+            return 1
+        if input("Type 'replace' to go on: ").strip().lower() != "replace":
+            print("Nothing was changed.")
+            return 1
+
+    address = args.address.strip() or detect_local_ip()
+    if not args.address and is_loopback_or_unspecified_host(address):
+        address = ""
+        print("  This machine has no network address yet. The one of the old Master stays in the settings.")
+    elif args.address:
+        validate_host(address)
+    if not _dashboard_service("stop"):
+        print("Error: the dashboard is still running. Stop it, then run this again: sudo systemctl stop phonecluster-dashboard",
+              file=sys.stderr)
+        return 1
+
+    key = found["_key"]
+    key_path = Path.home() / ".phonecluster" / "backup.key"
+    if key_path.exists() and validate_vault_keyfile(str(key_path), repo_root=REPO_ROOT).read_bytes() != key:
+        key_path = key_path.with_name(f"backup-{key_id(key)[:8]}.key")
+    if not key_path.exists():
+        init_vault_keyfile(str(key_path), repo_root=REPO_ROOT, key_bytes=key)
+    done = mgr.apply_settings(found, place=place, key_file=str(key_path), address=address)
+
+    ctrl, cfg_path = _reliability_ctrl(args)  # from here on as the new Master
+    cfg, mgr = ctrl.config, ctrl.offsite
+    if secret:
+        ctrl.secrets_store.set_secret(S3_SECRET_NAME, secret)
+    print("Settings restored. " + (f"The previous ones are in {done['previous']}." if phones or here else ""))
+    try:
+        pubkey = str(ensure_master_ssh_key()["public_key"])
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        pubkey = ""
+        print(f"  No SSH key could be made ({exc}). pc sync needs one: pc sync --setup-keys")
+    print("Telling the phones:")
+    rows = ctrl.mastership.take_over(ssh_pubkey=pubkey, raise_term=False)
+    workers = {n.id for n in cfg.nodes if n.role == "worker"}
+    accepted = _print_claims([r for r in rows if r["node_id"] in workers])
+    for line in align_apps(ctrl, cfg_path):
+        print(f"  {line}")
+    problem = ""
+    try:
+        mgr.adopt_copies()
+        if not found.get("own_key"):
+            mgr.mark_key_saved()  # it was just read from outside this Master
+    except (OSError, ValueError, RuntimeError) as exc:
+        problem = str(exc)
+    started = _dashboard_service("start")
+    return _restore_next_steps(ctrl, mgr, done, accepted=accepted, started=started, problem=problem, address=address)
+
+
+def _restore_next_steps(ctrl: Any, mgr: Any, done: dict[str, Any], *, accepted: bool, started: bool, problem: str,
+                        address: str) -> int:
+    """What the program cannot do itself. Printed as a numbered list with exact commands."""
+    cfg = ctrl.config
+    steps: list[str] = []
+    if not started:
+        steps.append("Start the dashboard: sudo systemctl start phonecluster-dashboard")
+    if not accepted:
+        steps.append("A phone refused this Master. Set only that one up again: pc pair")
+    if done["old_address"]:
+        steps.append(f"The old Master had the address {done['old_address']}, this one has {address}. Change it wherever you entered "
+                     "it: DNS names, port forwarding in the router, bookmarks, apps on your computers")
+    if problem:
+        steps.append(f"New offsite copies do not work yet: {problem}. Check with: pc backup offsite test")
+    elif not mgr.policy().configured:
+        steps.append("Set up offsite copies again: pc backup offsite config --help")
+    master = next((n.id for n in cfg.nodes if n.role == "master"), "")
+    lost = [name for name, rec in sorted(mgr.backups.deployed_apps().items()) if rec.get("node_id") == master]
+    if lost:
+        stored = mgr.list_remote()["copies"]
+        for app in lost:
+            snap = next((c["snapshot_id"] for c in stored if c["app"] == app), "")
+            steps.append(f"{app} ran on the old Master itself. Bring it back on a phone: " + (
+                f"pc backup offsite pull {app} {snap} && " if snap else "") + f"pc failover restore {app} --to <phone>")
+    if master:
+        steps.append(f"{'After that, let' if lost else 'Let'} this machine run jobs and apps itself, if the old one did: "
+                     f"pc sync --node {master}")
+    home = Path.home() / ".phonecluster"
+    mode = _json_mode(home / "remote_access.json") if "state/remote_access.json" in done["files"] else ""
+    if mode:
+        steps.append(f"Turn remote access on again: pc remote setup {mode} --apply")
+    if "state/serial_bridges.json" in done["files"]:
+        steps.append("Plug the USB radios in and run: pc serial-bridge service --apply")
+    steps.append("Check everything: pc doctor")
+    print("\nThis machine is the Master now. Keep the old one turned off; the phones refuse it if it comes back.\nWhat is left:")
+    for i, step in enumerate(steps, 1):
+        print(f"  {i}. {step}")
+    return 0 if accepted and started and not problem else 1
+
+
+def _json_mode(path: Path) -> str:
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("mode") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _master_takeover(args: argparse.Namespace) -> int:
+    ctrl, _cfg_path = _reliability_ctrl(args)
+    if not args.yes:
+        print("This Master takes charge of all phones in its list. Any other Master of this cluster is refused from then on.")
+        if not sys.stdin.isatty():
+            print("Re-run with --yes to confirm.", file=sys.stderr)
+            return 1
+        if input("Type 'yes' to go on: ").strip().lower() != "yes":
+            print("Cancelled.")
+            return 1
+    phones = {n.id for n in ctrl.config.nodes if n.role == "worker"}
+    return 0 if _print_claims([r for r in ctrl.mastership.take_over() if r["node_id"] in phones]) else 1
+
+
 def _cmd_master(args: argparse.Namespace) -> int:
     from .master_standby import StandbyConfig, init_standby_key, load_standby_key, promote_standby, standby_status, sync_to_standby
     from .tls_ca import resolve_ca_dir
@@ -7689,6 +7938,14 @@ def _cmd_master(args: argparse.Namespace) -> int:
                 print(f"  WARN: {w}", file=sys.stderr)
         return 0
 
+    if action == "takeover":
+        return _master_takeover(args)
+    if action == "restore":
+        try:
+            return _master_restore(args)
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     sb_action = getattr(args, "standby_action", None) or "status"
     if sb_action == "init":
         res = init_standby_key(Path(args.key_file))
@@ -7921,6 +8178,25 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         return build_parser(_subcommand_from_argv(argv) or ("menu",) * (not argv)).parse_args(argv)
     except _NeedFullParser:  # argparse chose a different subcommand than predicted: be exact
         return build_parser().parse_args(argv)
+
+
+def _add_offsite_place(p: argparse.ArgumentParser) -> None:
+    """The options that say where offsite copies are."""
+    p.add_argument("--type", choices=["local", "sftp", "s3"], default=None, help="A mounted drive, SFTP, or S3 storage")
+    p.add_argument("--path", default=None, help="local: folder on the mounted drive; sftp: folder on the server")
+    p.add_argument("--host", default=None, help="sftp: server name")
+    p.add_argument("--port", type=int, default=None, help="sftp: port (default 22)")
+    p.add_argument("--user", default=None, help="sftp: login name")
+    p.add_argument("--ssh-key", default=None, help="sftp: private key file, mode 0600, without a passphrase")
+    p.add_argument("--endpoint", default=None, help="s3: address of the storage, https://...")
+    p.add_argument("--region", default=None, help="s3: region (default us-east-1; Cloudflare R2: auto)")
+    p.add_argument("--bucket", default=None, help="s3: bucket name")
+    p.add_argument("--prefix", default=None, help="s3: folder in the bucket (default: phonecluster)")
+    p.add_argument("--access-key-id", default=None, help="s3: access key ID. The secret is asked for, never an argument")
+    p.add_argument("--secret-stdin", action="store_true", help="s3: read the secret access key from standard input")
+    p.add_argument("--address-style", choices=["path", "host"], default=None,
+                   help="s3: bucket in the path (default, works almost everywhere) or in the host name")
+    p.add_argument("--allow-http", choices=["on", "off"], default=None, help="s3: http for storage in your own network")
 
 
 def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentParser:
@@ -9274,24 +9550,11 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
       --bucket my-backups --access-key-id 0031234
 
 A backup key is needed first: pc auto-update backups init-key ~/.phonecluster/backup.key --enable-encryption""")
-    p_off.add_argument("--type", choices=["local", "sftp", "s3"], default=None, help="A mounted drive, SFTP, or S3 storage")
-    p_off.add_argument("--path", default=None, help="local: folder on the mounted drive; sftp: folder on the server")
-    p_off.add_argument("--host", default=None, help="sftp: server name")
-    p_off.add_argument("--port", type=int, default=None, help="sftp: port (default 22)")
-    p_off.add_argument("--user", default=None, help="sftp: login name")
-    p_off.add_argument("--ssh-key", default=None, help="sftp: private key file, mode 0600, without a passphrase")
-    p_off.add_argument("--endpoint", default=None, help="s3: address of the storage, https://...")
-    p_off.add_argument("--region", default=None, help="s3: region (default us-east-1; Cloudflare R2: auto)")
-    p_off.add_argument("--bucket", default=None, help="s3: bucket name")
-    p_off.add_argument("--prefix", default=None, help="s3: folder in the bucket (default: phonecluster)")
-    p_off.add_argument("--access-key-id", default=None, help="s3: access key ID. The secret is asked for, never an argument")
-    p_off.add_argument("--secret-stdin", action="store_true", help="s3: read the secret access key from standard input")
-    p_off.add_argument("--address-style", choices=["path", "host"], default=None,
-                       help="s3: bucket in the path (default, works almost everywhere) or in the host name")
-    p_off.add_argument("--allow-http", choices=["on", "off"], default=None, help="s3: http for storage in your own network")
+    _add_offsite_place(p_off)
     p_off.add_argument("--keep", type=int, default=None, help="Copies to keep per app (default 7)")
     p_off.add_argument("--include-settings", choices=["on", "off"], default=None,
-                       help="Also store cluster.json, the app list, routes and custom profiles, encrypted (default off)")
+                       help="Also store this Master itself, encrypted, for `pc master restore`: settings, app list, secrets, "
+                            "certificate authority, schedules (default on)")
     on_off = p_off.add_mutually_exclusive_group()
     on_off.add_argument("--enable", action="store_true", help="Copy after each backup")
     on_off.add_argument("--disable", action="store_true", help="Stop copying; keeps the settings and the copies")
@@ -9479,6 +9742,26 @@ A backup key is needed first: pc auto-update backups init-key ~/.phonecluster/ba
     p_sb_sync.add_argument("--json", action="store_true")
     p_sb_st = sb_sub.add_parser("status", help="Show Master Warm Standby configuration & status")
     p_sb_st.add_argument("--json", action="store_true")
+    p_ms_rs = ms_sub.add_parser(
+        "restore", help="The old Master broke: make this machine the Master, from an offsite copy and the backup key",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""examples:
+  pc master restore --from /mnt/usb-backup/phonecluster
+  pc master restore --type sftp --host u12345.your-storagebox.de --port 23 --user u12345 --path phonecluster
+  pc master restore --type s3 --endpoint https://s3.eu-central-003.backblazeb2.com --region eu-central-003 \\
+      --bucket my-backups --access-key-id 0031234
+
+It asks for the backup key. Phones, apps, logins, secrets, certificates and schedules come back, and the phones refuse
+the old Master from then on. It can be repeated if it was interrupted.""")
+    p_ms_rs.add_argument("--from", dest="folder", default="", help="Folder with the copies, on any drive (same as --type local --path)")
+    _add_offsite_place(p_ms_rs)
+    p_ms_rs.add_argument("--key-file", default="", help="Read the backup key from this file instead of asking")
+    p_ms_rs.add_argument("--snapshot", default="", help="Use this copy (ID from `pc backup offsite list`) instead of the newest")
+    p_ms_rs.add_argument("--address", default="", help="Address of this machine in your network (default: found by itself)")
+    p_ms_rs.add_argument("--replace-cluster", action="store_true",
+                         help="Do not ask, even if this machine already is the Master of other phones")
+    p_ms_to = ms_sub.add_parser(
+        "takeover", help="Put this Master in charge of its phones again, after another one had taken them over")
+    p_ms_to.add_argument("--yes", action="store_true", help="Do not ask")
     p_ms_pr = ms_sub.add_parser("promote", help="Explicitly promote passive Standby snapshot to active Master")
     p_ms_pr.add_argument("--bundle", required=True, help="Path to standby-latest.pcenc bundle")
     p_ms_pr.add_argument("--key-file", required=True, help="Path to pre-shared 0600 standby keyfile")
