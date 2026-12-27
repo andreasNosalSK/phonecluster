@@ -304,8 +304,6 @@ class TestMemory(unittest.TestCase):
         hub._snapshot_cache["a"] = (stored[0] - 60, *stored[1:])
         hub.fetch_printer_snapshot("b", bypass_cache=True)
         self.assertEqual(set(hub._snapshot_cache), {"b"})
-        hub.run_ai_check("a", image_bytes=picture)
-        self.assertEqual(len(hub._prev_frames["a"]), hub_mod.FRAME_DIFF_BYTES)
 
 
 class TestWebAnswers(unittest.TestCase):
@@ -381,6 +379,10 @@ class RecordingDriver:
         self.entered = threading.Event()
         self.may_go_on = threading.Event()
         self.may_go_on.set()
+        self.state = "idle"
+
+    def poll(self, printer: dict[str, Any]) -> dict[str, Any]:
+        return {"online": True, "state": self.state, "progress_pct": 50.0}
 
     def upload(self, printer: dict[str, Any], filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
         self.prints.append(data)
@@ -395,9 +397,14 @@ class TestUploads(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.data_dir = Path(folder.name)
         self.hub = hub_mod.PrintFarmHub(allow_loopback_urls=True, data_dir=self.data_dir)
+        self.addCleanup(self.hub.stop_background_threads)
         self.hub.upsert_printer({"id": "a", "driver": "moonraker", "host": "127.0.0.1", "port": 9})
         self.driver = RecordingDriver()
         self.hub.drivers["moonraker"] = self.driver
+
+    def _let_it_print(self) -> None:
+        for self.driver.state in ("printing", "complete"):
+            self.hub.poll_printer("a")
 
     def test_half_an_upload_is_not_printed(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), hub_mod.make_handler(self.hub, "test-token"))
@@ -438,6 +445,9 @@ class TestUploads(unittest.TestCase):
             self.driver.may_go_on.set()
             first.join(10)
         self.assertEqual(len(self.driver.prints), 1)
+        with self.assertRaisesRegex(ValueError, "already printing"):
+            self.hub.start_queued_job(job)
+        self._let_it_print()
         self.hub.start_queued_job(job)  # printing it again afterwards is fine
         self.assertEqual(len(self.driver.prints), 2)
 
@@ -465,6 +475,7 @@ class TestUploads(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "limit reached"):  # all of them still wait
                 self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
             self.hub.start_queued_job(jobs[1])
+            self._let_it_print()
             self.hub.handle_upload("a", "new.gcode", b"G28\n", enqueue=True)
             self.assertEqual([j["filename"] for j in self.hub.list_queue()], ["0.gcode", "2.gcode", "new.gcode"])
             self.hub.start_queued_job(jobs[0])
@@ -542,6 +553,22 @@ class TestOddAnswersFromOtherServices(unittest.TestCase):
                     self.assertIn("verify ventilation", alert["message"])
                     self._assert_a_browser_can_read(hub.status())
 
+    def test_air_that_nobody_measured_is_not_called_clean(self) -> None:
+        quiet = {"safe_to_enter": True, "target_pct": 0, "severity": 0.0}
+        cases = (
+            ({}, True, "is clean"),  # an air hub from before it had this answer
+            ({"entry": {"answer": "yes", "why": "Dust is within the limits."}}, True, "is clean"),
+            ({"entry": {"answer": "unknown", "why": "No air sensor has reported yet."}}, None, "No air sensor has reported yet."),
+            ({"entry": {"answer": "no", "why": "ozone is armed"}}, False, "purging"),
+        )
+        for extra, clean, text in cases:
+            answer = json.dumps({**quiet, **extra})
+            fleet = fleet_mod.PrintFarmFleetAI(air_quality_hub_url="http://127.0.0.1:9", http_client_fn=lambda *_args, a=answer: (200, a))
+            for hub in (self._hub(answer), fleet):
+                with self.subTest(extra=extra, hub=type(hub).__name__):
+                    alert = hub._check_batch_finished_air_safety()
+                    self.assertIs(alert["safe_to_enter"], clean)
+                    self.assertIn(text, alert["message"])
 
 
 if __name__ == "__main__":

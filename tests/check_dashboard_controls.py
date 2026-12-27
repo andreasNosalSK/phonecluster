@@ -2142,6 +2142,7 @@ class DashboardControls(unittest.TestCase):
                     "mb": 225.0,
                     "file_count": 90,
                     "truncated": False,
+                    "age_sec": 240,
                     "mount_free_mb": 4096.0,
                     "mount_total_mb": 8192.0,
                     "mount_used_pct": 50.0,
@@ -2170,7 +2171,7 @@ class DashboardControls(unittest.TestCase):
         card = page.locator("#ops-volumes-card")
         expect(card).to_be_visible()
         vol_list = page.locator("#ops-volumes-list")
-        for needle in ("vault-<img src=x onerror=alert(1)>", "300 MB", "420 files", "4.00 GB free", "Over quota", "High", "OK"):
+        for needle in ("vault-<img src=x onerror=alert(1)>", "300 MB", "420 files", "90 files, counted 4 min ago", "4.00 GB free", "Over quota", "High", "OK"):
             expect(vol_list).to_contain_text(needle)
         self.assertEqual(vol_list.locator("img").count(), 0)
         self.assertGreaterEqual(vol_list.locator(".bar").count(), 3)

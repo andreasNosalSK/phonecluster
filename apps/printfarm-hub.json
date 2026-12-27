@@ -63,6 +63,7 @@
     "MQTT_PORT": "",
     "MQTT_USERNAME": "phonecluster",
     "MQTT_PASSWORD": "{{secret:mqtt}}",
+    "HA_MQTT_DISCOVERY": "TRUE",
     "POLL_INTERVAL_SEC": "8",
     "AI_CHECK_INTERVAL_SEC": "15",
     "FAILURE_STREAK_THRESHOLD": "3",
@@ -102,8 +103,7 @@
     },
     "tier2_debian": {
       "apt": [
-        "python3",
-        "mosquitto-clients"
+        "python3"
       ],
       "install_script": "scripts/apps/printfarm_hub.py",
       "workdir": "/srv/phonecluster/printfarm-hub",

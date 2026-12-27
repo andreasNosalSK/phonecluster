@@ -15,14 +15,14 @@ It uses only AndroidX, Jetpack Compose, Kotlin Coroutines, `java.net.HttpURLConn
   - **Phone Cards** displaying `Ready` / `Health unavailable` / `Offline` badges, USB / Wi-Fi active plane chips, CPU/load, RAM, temperature, and battery status. Tap any phone to inspect full diagnostics, **Cordon / Uncordon**, or toggle **No-Battery Mode**.
 - **Apps Tab** (`Deployed` | `Catalog`):
   - **Deployed**: inspect running services, ports, status, and trigger `Start` / `Stop` / `Restart` or 1-tap `Upgrade` when `/api/apps/upgrades` reports an available update.
-  - **Catalog**: live search and category filter chips across all 1,069 built-in homelab profiles (RAM, preferred tiers, architecture) with a 1-tap Deploy confirmation dialog.
+  - **Catalog**: live search and category filter chips across all 1,070 built-in homelab profiles (RAM, preferred tiers, architecture) with a 1-tap Deploy confirmation dialog.
 - **Ops Tab**:
   - **Cluster Self-Test**: trigger `Run Dry-Run` or `Run Full` (`/api/selftest`) and inspect per-step `PASS` / `FAIL` / `SKIP` results with fix hints.
   - **App Storage & Quotas**: live per-app volume usage bars and quota status badges (`/api/storage/volumes`).
   - **Backups & Failover**: backup schedules, archive counts, verification state, and recent failover events (`/api/reliability`).
   - **Recent Logs**: merged cluster log stream viewer (`/api/logs/recent`) with `All` / `WARN` / `ERROR` filters.
   - Gracefully handles HTTP `404` on optional newer endpoints so the app works across both older and newer PhoneCluster Masters.
-- **Settings Tab**: Night (dark slate + Ember `#E85D3F`), Daylight, and High-Contrast themes; auto-refresh interval (`3s`, `10s`, or `Manual`); and **Lock & Disconnect**.
+- **Settings Tab**: Night (dark slate + Ember `#E85D3F`), Daylight, and High-Contrast themes; auto-refresh interval (`3s`, `10s`, or `Manual`; it pauses while the app is not on the screen); and **Lock & Disconnect**.
 
 ---
 

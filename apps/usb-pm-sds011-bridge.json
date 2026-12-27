@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["sds011", "pm25", "pm10", "usb", "air-quality", "mqtt", "home-assistant", "sensor"],
-  "hardware_notes": "Tier 2 reads /dev/ttyUSB0 directly (30s warmup / 5m auto-sleep laser guard); Tier 3 Snap Docker connects via LAN ser2net (SDS011_TCP_HOST).",
+  "hardware_notes": "Reads the sensor at SDS011_PORT; a name from /dev/serial/by-path stays the same (30 s warm-up, then 5 min sleep to spare the laser). In a container it connects over the network to ser2net (SDS011_TCP_HOST).",
   "description": "USB Nova Fitness SDS011 Laser PM2.5/PM10 Bridge with Auto-Sleep Laser Protection, Air Hub Push & HA MQTT Discovery",
   "arch": "any",
   "min_ram_mb": 96,
@@ -34,7 +34,7 @@
   },
   "adapters": {
     "tier2_debian": {
-      "apt": ["python3", "python3-serial", "mosquitto-clients"],
+      "apt": ["python3", "python3-serial"],
       "install_script": "scripts/apps/usb_pm_sds011_bridge.py",
       "workdir": "/srv/phonecluster/usb-pm-sds011-bridge",
       "start_cmd": "python3 /srv/phonecluster/usb-pm-sds011-bridge/usb_pm_sds011_bridge.py"

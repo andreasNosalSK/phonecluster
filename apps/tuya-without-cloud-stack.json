@@ -8,7 +8,7 @@
     "homeassistant",
     "stack"
   ],
-  "hardware_notes": "The bridge talks to the devices on your own network and sends their state over MQTT; switch them through its small web API. You need each device's local key once.",
+  "hardware_notes": "The bridge talks to the devices on your own network. Switch them through its small web API or MQTT; it reports a device's state after each command or question, not by itself. You need each device's local key once.",
   "description": "Use Tuya and Smart Life devices without their cloud",
   "services": [
     {

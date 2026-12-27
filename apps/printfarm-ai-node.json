@@ -12,8 +12,8 @@
     "onnx",
     "vlm"
   ],
-  "hardware_notes": "Distributed local AI vision worker (8181/tcp) offloading 3D print failure detection for printfarm-hub. Runs zero-pip stdlib CV by default; optional ONNX (/models) or local VLM (Ollama/llama-server). ~128-512 MB RAM.",
-  "description": "AI Worker for 2nd Phone: Offloaded spaghetti/failure vision backend for printfarm-hub (ONNX / local VLM / zero-pip CV, 8181/tcp)",
+  "hardware_notes": "Without a model it compares camera pictures: dark, or suddenly very different. To recognise failures set ENABLE_VLM=TRUE and a vision model (Ollama, llama-server). ONNX (/models) needs onnxruntime, numpy and Pillow, not installed here.",
+  "description": "AI Worker for 2nd Phone: checks printer pictures for printfarm-hub, by comparing them or with your own vision model (8181/tcp)",
   "arch": "any",
   "arches": [
     "arm64",

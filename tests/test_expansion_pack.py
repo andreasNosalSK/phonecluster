@@ -23,6 +23,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
+from fake_verdicts import failure_is
 from phonecluster.apps import (
     VALID_APP_CATEGORIES,
     VALID_APP_MODES,
@@ -170,6 +171,7 @@ class TestCustomEdgeServices(unittest.TestCase):
             auto_pause=False,
             streak_threshold=3,
         )
+        watcher._watch.look = failure_is(chaos_frame)
         r_calm = watcher.evaluate_frame(calm_frame)
         self.assertFalse(r_calm["is_failure"])
         self.assertEqual(r_calm["failure_streak"], 0)

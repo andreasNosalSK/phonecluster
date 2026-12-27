@@ -13,7 +13,7 @@
     "home-assistant",
     "stack"
   ],
-  "hardware_notes": "Deploy next to a farm stack (it reuses its cameras): Mosquitto MQTT + Air Quality Guardian (HA discovery on, 8182) + the air-hub print watcher. Add usb-pm-sds011-bridge for a USB PM2.5 sensor. No farm controller? Use printfarm-ai-stack.",
+  "hardware_notes": "Mosquitto, Air Quality Guardian (8182) and a light print watcher. Then deploy printfarm-hub again, so that its prints steer the fan. Register your fan at the air hub; put its sensor in the room, not in the enclosure.",
   "description": "ADD-ON: enclosure air safety with Home Assistant: VOC/PM2.5 fume sensing, exhaust fan control and HA discovery over MQTT, next to any farm stack",
   "services": [
     {

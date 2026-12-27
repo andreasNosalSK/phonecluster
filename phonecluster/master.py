@@ -3530,6 +3530,7 @@ class MasterController:
                 raw_vols = data.get("volumes")
                 if not isinstance(raw_vols, list):
                     return False, [], "invalid response payload"
+                age = max(0, _safe_int(data.get("age_sec"), 0))  # large folders are not counted for every request
                 cleaned: list[dict[str, Any]] = []
                 for entry in raw_vols[:512]:
                     if not isinstance(entry, dict):
@@ -3547,6 +3548,7 @@ class MasterController:
                         "mb": size_mb,
                         "file_count": max(0, _safe_int(entry.get("file_count"), 0)),
                         "truncated": bool(entry.get("truncated", False)),
+                        "age_sec": age,
                         "mount_free_mb": round(max(0.0, _safe_float(entry.get("mount_free_mb"), 0.0)), 1),
                         "mount_total_mb": round(max(0.0, _safe_float(entry.get("mount_total_mb"), 0.0)), 1),
                         "mount_used_pct": round(max(0.0, _safe_float(entry.get("mount_used_pct"), 0.0)), 1),

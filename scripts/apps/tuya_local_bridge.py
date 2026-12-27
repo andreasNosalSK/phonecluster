@@ -21,6 +21,7 @@ Security:
 
 from __future__ import annotations
 
+import collections
 import hmac
 import html
 import ipaddress
@@ -249,6 +250,9 @@ class TuyaLocalBridge:
         self._lock = threading.RLock()
         self.devices: dict[str, dict[str, Any]] = {}
         self._last_dps: dict[str, dict[str, Any]] = {}
+        self._device_locks: dict[str, threading.Lock] = {}  # a Tuya device talks to one client at a time
+        self._outbox: collections.deque[tuple[str, dict[str, Any]]] = collections.deque(maxlen=64)
+        self._sending = False
         self._load_devices()
 
     def _load_devices(self) -> None:
@@ -297,6 +301,37 @@ class TuyaLocalBridge:
         except (OSError, ValueError):
             pass
 
+    def _publish_later(self, dev_id: str, payload: dict[str, Any]) -> None:
+        """A broker that does not answer takes 4 seconds; the caller would think that the device was not switched."""
+        if not self.mqtt_host:
+            return
+        with self._lock:
+            self._outbox.append((dev_id, payload))
+            if self._sending:
+                return
+            self._sending = True
+        try:
+            threading.Thread(target=self._send_outbox, name="tuya-mqtt", daemon=True).start()
+        except RuntimeError:  # no room for a thread: the next message tries again
+            with self._lock:
+                self._sending = False
+
+    def _send_outbox(self) -> None:
+        while True:
+            with self._lock:
+                if not self._outbox:
+                    self._sending = False
+                    return
+                dev_id, payload = self._outbox.popleft()
+            try:
+                self._publish_mqtt(dev_id, payload)
+            except Exception as exc:
+                print(f"WARN: MQTT: {type(exc).__name__}", flush=True)
+
+    def _device_lock(self, dev_id: str) -> threading.Lock:
+        with self._lock:
+            return self._device_locks.setdefault(dev_id, threading.Lock())
+
     def register_device(self, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("Device config must be a JSON object")
@@ -338,6 +373,7 @@ class TuyaLocalBridge:
                 return False
             del self.devices[dev_id]
             self._last_dps.pop(dev_id, None)
+            self._device_locks.pop(dev_id, None)
             self._save_devices_locked()
             return True
 
@@ -383,10 +419,11 @@ class TuyaLocalBridge:
             if not dev:
                 raise KeyError(f"Tuya device '{dev_id}' not found")
             dev_copy = dict(dev)
-        res = self._exec_driver(dev_copy, "status", None)
+        with self._device_lock(dev_id):
+            res = self._exec_driver(dev_copy, "status", None)
         with self._lock:
             self._last_dps[dev_id] = res
-        self._publish_mqtt(dev_id, {"device_id": dev_id, "ts": int(time.time()), "data": res})
+        self._publish_later(dev_id, {"device_id": dev_id, "ts": int(time.time()), "data": res})
         return {"device_id": dev_id, "ok": True, "data": res}
 
     def set_dps(self, dev_id: str, dps: dict[str, Any]) -> dict[str, Any]:
@@ -403,10 +440,11 @@ class TuyaLocalBridge:
             if not dev:
                 raise KeyError(f"Tuya device '{dev_id}' not found")
             dev_copy = dict(dev)
-        res = self._exec_driver(dev_copy, "set_dps", clean_dps)
+        with self._device_lock(dev_id):
+            res = self._exec_driver(dev_copy, "set_dps", clean_dps)
         with self._lock:
             self._last_dps[dev_id] = {"dps": clean_dps, "response": res}
-        self._publish_mqtt(dev_id, {"device_id": dev_id, "ts": int(time.time()), "dps": clean_dps})
+        self._publish_later(dev_id, {"device_id": dev_id, "ts": int(time.time()), "dps": clean_dps})
         return {"device_id": dev_id, "ok": True, "dps": clean_dps, "response": res}
 
     def render_html(self) -> str:
@@ -419,7 +457,7 @@ class TuyaLocalBridge:
         )
         empty = "<tr><td colspan='5'>No Tuya devices registered yet.</td></tr>"
         return (
-            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>PhoneCluster Tuya Local LAN Bridge</title>"
             "<style>body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:20px;}"
             "table{border-collapse:collapse;width:100%;max-width:760px;}th,td{border:1px solid #30363d;padding:6px 10px;text-align:left;}</style></head><body>"

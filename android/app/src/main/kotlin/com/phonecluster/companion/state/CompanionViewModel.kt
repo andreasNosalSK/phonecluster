@@ -20,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -778,6 +779,8 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
         autoRefreshJob = viewModelScope.launch {
             while (isActive) {
                 delay(intervalMs)
+                // The screen stops collecting while the app is in the background. Nobody sees new numbers then.
+                _state.subscriptionCount.first { it > 0 }
                 val cur = _state.value
                 if (!cur.isUnlocked || cur.sessionGeneration != gen) break
                 if (!cur.isRefreshing) {
