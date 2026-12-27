@@ -440,6 +440,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
   - **A running dashboard ignored jobs added with `pc cron`** and deleted them at its next save. It now sees them within seconds, and changes from both sides are kept. A damaged `cron.json` is no longer replaced by an empty one.
   - A slow job no longer holds up health checks, and a job that is still running is not started again, not even after a restart of the Master.
   - Commands such as `pc status` no longer start scheduled jobs; only the dashboard does. Jobs due during a power cut wait until the power is back.
+  - **Schedules are in the Master's local time,** like app backups, not in UTC. If you already have scheduled jobs, check their times with `pc cron list`. A nightly job runs once a night, also when the clock changes.
 - **Encrypted backups from another OpenSSL version:** a backup encrypted on Debian 11 (OpenSSL 1.1) could not be opened on a newer system, or the other way round, for example on a new Master. All combinations open now, including backups made before this fix.
 - **A port relay could stop for good** after one failed connection or when the Master ran out of open files, while it was still shown as running. It now pauses for a moment and goes on. The same goes for the HTTPS names.
 - **Dashboard:** the keyboard focus in the backup table and above the cluster map no longer gets lost at a refresh.

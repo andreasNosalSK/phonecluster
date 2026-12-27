@@ -108,7 +108,7 @@ class DashboardControls(unittest.TestCase):
     def test_scheduled_jobs_show_their_last_result(self):
         job = {"schedule": "0 3 * * *", "paused": False, "running": None, "last_run_ts": 1796526000, "last_ok": True,
                "last_error": "", "last_returncode": 0, "last_node_id": "phone-a", "last_output": ""}
-        self.get_json["/api/cron"] = {"enabled": True, "state_error": "", "jobs": [
+        self.get_json["/api/cron"] = {"enabled": True, "state_error": "", "timezone": "CET", "jobs": [
             {**job, "job_id": "cleanup", "last_output": "<img src=x onerror=alert(1)>"},
             {**job, "job_id": "broken", "last_ok": False, "last_error": "exit code 3", "last_returncode": 3},
             {**job, "job_id": "busy", "running": {"since": 1796526000, "node_id": "phone-a"}},
@@ -119,6 +119,7 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(rows.locator(".pill").all_text_contents(), ["OK", "Failed", "Running", "Not run yet"])
         self.assertEqual(rows.nth(0).locator("pre").text_content(), "<img src=x onerror=alert(1)>")
         self.assertIn("on phone-a: exit code 3", rows.nth(1).text_content())
+        self.assertEqual(rows.nth(0).locator("code").text_content(), "0 3 * * * CET")
         self.page.evaluate("() => { const late = loadWave2ResilienceSection(); clearToken(true); return late; }")
         self.assertEqual(rows.count(), 0)
 
