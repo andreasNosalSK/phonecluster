@@ -346,6 +346,8 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **`pc sync` writes only what changed** to a phone: usually one file instead of about 1,270.
 - **Phones and SD cards no longer fill up slowly.** A phone keeps an app's current version and the one before it, not every version it ever had. Logs of a removed app go with its data, or after 30 days. Half-written files left by a power cut go within about a day, and the log of a Master on a phone stays below 10 MB.
 - **Steam games start faster and keep your edited settings files:** only the first install and a failed update check every file of the game. Delete `data/steam-app-<id>.complete` to check them all again.
+- **Solr and Pyroscope use less while idle** (measured on a PC): Solr about 320 MB of memory instead of 720. Pyroscope no longer records itself, which saves about 1 GB of writing a day; its page stays empty until a program sends data. Redeploy them to get this.
+- **Steadier tests:** they wait for a result instead of guessing how long it takes, and no longer fail because the computer that runs them is warm. The full run is about a fifth quicker.
 - **Split AI models:** the guard in front of a part sleeps instead of waking every second, and a missing phone is asked twice a minute instead of twelve times.
 - **App sizes** are counted completely and far less often: a folder with 100,000 photos no longer hides the apps after it. Figures older than a minute show their age.
 - **The companion app** no longer refreshes while it is not on the screen, and routine status requests no longer fill the logs on the SD card.
@@ -422,7 +424,7 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Clusters with more than 32 phones:** `pc run --target all` reaches up to 128 phones at once, and phones that are silent delay new settings for the others less.
 - **Quieter databases:** while nobody uses them, QuestDB and Kafka need about half the processor time and write far less (QuestDB nothing instead of 2.4 MB a minute, Kafka 1 MB instead of 8.5). SurrealDB writes about a fifth less, and Kavita needs 294 MB of memory instead of 423. Your data is saved as before. Applies to each app at its next deploy.
 ### Fixed
-- **Game servers save when they are stopped.** Many Steam servers never got the stop signal and were killed after 10 seconds, which lost everything since the last autosave. They now get the signal they save on, and all game servers have 30 seconds. Redeploy them to get this.
+- **Game servers save when they are stopped.** Many Steam servers never got the stop signal and were killed after 10 seconds, which lost everything since the last autosave. They now get the signal or console command they save on, and all game servers have 30 seconds. Tried with the real Necesse server; the others follow LinuxGSM's settings and are untried. Redeploy them to get this.
 - **V Rising, The Forest, Sons of the Forest and Enshrouded start.** Their display program waited forever for a signal, so the game itself never ran.
 - **Project Zomboid** gets a generated admin password on its first start (`pc apps credentials steam-project-zomboid`). It asked for one where nobody could answer.
 - **Apps get time to save.** A native app that runs without a shell was killed after 3 seconds, and removing an app while keeping its data, or starting one that already ran, killed its container at once.
