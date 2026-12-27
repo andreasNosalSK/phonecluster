@@ -776,6 +776,18 @@ class FailoverManager:
                            "since": int(self._now()), "reason": reason})
             st["stale_copies"][app] = copies
 
+    def supersede_old_copies(self, app: str) -> list[str]:
+        """The app was removed, or started anew without its data: what is left on absent phones may never run again.
+
+        Returns the phones that still have to be told.
+        """
+        waiting = [c for c in self.store().load()["stale_copies"].get(app, []) if not c.get("stopped")]
+        if any(not c.get("superseded") for c in waiting):
+            with self.store().edit() as st:
+                for c in st["stale_copies"].get(app, []):
+                    c["superseded"] = True
+        return sorted({str(c.get("node_id")) for c in waiting})
+
     def _drop_stale_copy(self, app: str, node_id: str) -> None:
         with self.store().edit() as st:
             copies = [c for c in st["stale_copies"].get(app, []) if c.get("node_id") != node_id]
@@ -1314,8 +1326,9 @@ class FailoverManager:
     def _fence_one(self, app: str, node: Any, copy: dict[str, Any], pol: FailoverPolicy) -> dict[str, Any]:
         apps = self.controller.apps
         rec = apps.load_apps_state(config_path=self.config_path(), strict=True).get(app) or {}
-        if (not rec.get("node_id") or
-                (copy.get("installation_id") and copy["installation_id"] != rec.get("installation_id")) or
+        confirmed = copy.get("superseded") or (rec.get("node_id") and (
+            not copy.get("installation_id") or copy["installation_id"] == rec.get("installation_id")))
+        if (not confirmed or
                 self.store().load(strict=True)["pending"].get(app, {}).get("uncertain_target")):
             return {"app": app, "node_id": node.id, "action": "retry", "error": "Unconfirmed placement or installation"}
         if rec.get("node_id") == node.id:
@@ -1349,8 +1362,9 @@ class FailoverManager:
             return {"app": app, "node_id": node.id, "action": action, "ok": False, "error": err}
         if action == "remove":
             self._drop_stale_copy(app, node.id)
-            msg = (f"{node.id} is back. The old copy of '{app}' was stopped and unregistered there so only the copy on "
-                   f"{rec.get('node_id')} runs. Its data was kept on {node.id} in case you need it.")
+            why = f"so only the copy on {rec['node_id']} runs" if rec.get("node_id") else "because you removed the app meanwhile"
+            msg = (f"{node.id} is back. The old copy of '{app}' was stopped and unregistered there {why}. "
+                   f"Its data was kept on {node.id} in case you need it.")
         else:
             with self.store().edit() as st:
                 for c in st["stale_copies"].get(app, []):

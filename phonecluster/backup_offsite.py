@@ -292,7 +292,10 @@ def _id_time(snapshot_id: str) -> int | None:
 
 
 def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = float("inf")) -> set[str]:
-    """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test."""
+    """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test.
+
+    Earlier installations of the app keep one copy each, like on the Master: it may be all that is left of that data.
+    """
     def made(row: dict[str, Any]) -> int:
         at = int(row.get("created_at") or 0)
         return at if at <= now + WRONG_CLOCK_SEC else 0  # else it would stay the newest for years
@@ -302,8 +305,15 @@ def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = flo
         by_id.setdefault(str(row.get("snapshot_id")), row)
     good = sorted((r for r in by_id.values() if r.get("verified_ok") is not False),
                   key=lambda r: (made(r), str(r["snapshot_id"])))
+    current = good[-1].get("installation_id") if good else None
+    earlier: dict[Any, dict[str, Any]] = {}
+    for r in good:
+        identity = r.get("installation_id")
+        if identity != current and (r.get("verified_ok") is True or earlier.get(identity, {}).get("verified_ok") is not True):
+            earlier[identity] = r
+    good = [r for r in good if r.get("installation_id") == current]
     tested = [r for r in good if r.get("verified_ok") is True]
-    return {str(r["snapshot_id"]) for r in good[-retention:] + tested[-1:]}
+    return {str(r["snapshot_id"]) for r in [*earlier.values(), *good[-retention:], *tested[-1:]]}
 
 
 def _boot_id() -> str:
@@ -840,7 +850,7 @@ class OffsiteManager:
         name = f"{OBJECT_PREFIX}.{app}.{arc['snapshot_id']}.{_tag(key, app, arc['snapshot_id'], arc['installation_id'])}.pcenc"
         self._store(target, name, data)
         copy = {"name": name, "target": pol.target_id, "key_id": key_id(key), "snapshot_id": arc["snapshot_id"],
-                "created_at": arc.get("created_at"), "size_bytes": len(data), "synced_at": int(self._now()),
+                "installation_id": arc["installation_id"], "created_at": arc.get("created_at"), "size_bytes": len(data), "synced_at": int(self._now()),
                 "verified_ok": arc.get("verified_ok")}
         failed_meanwhile = False
 

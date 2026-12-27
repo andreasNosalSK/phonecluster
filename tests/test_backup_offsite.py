@@ -387,6 +387,13 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(_wanted_ids([row(1, True), row(2, True), row(3, False)], 1), {"s2"})  # bad ones do not count
         self.assertEqual(_wanted_ids([], 3), set())
 
+    def test_an_earlier_installation_keeps_one_copy(self):
+        def row(n, installation, ok=None):
+            return {"snapshot_id": f"s{n}", "created_at": n, "verified_ok": ok, "installation_id": installation}
+
+        rows = [row(1, "old"), row(2, "old", True), row(3, "old"), row(4, "new"), row(5, "new"), row(6, "new")]
+        self.assertEqual(_wanted_ids(rows, 2), {"s2", "s5", "s6"})
+
 
 # ---------------------------------------------------------------------------
 # The manager, with real archives from the fake cluster

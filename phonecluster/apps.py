@@ -2470,6 +2470,8 @@ class AppManager:
                 self._secure_guarded_routes(profile["name"], node.id, guarded_targets, ingress_manager, save_config_fn)
             )
 
+        if fresh:
+            notes.extend(self._supersede_old_copies(name))
         if old_copy is not None:
             self._retire_old_copy(name, old_copy, result, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
                                   config_path=config_path, keeps_data=fresh)
@@ -2866,8 +2868,18 @@ class AppManager:
                 return {"ok": False, "node_id": node.id, "name": clean_name,
                         "error": f"Worker removed the service. Check the master routes and placement record: {exc}"}
             if config_path is not None and not tracked_copy:
-                resp = {**resp, "notes": self._left_behind(clean_name, node.id, purged=bool(purge_data))}
+                notes = self._left_behind(clean_name, node.id, purged=bool(purge_data))
+                if record.get("node_id") in (None, node.id):
+                    notes += self._supersede_old_copies(clean_name)
+                resp = {**resp, "notes": notes}
         return {"ok": True, "node_id": node.id, "name": clean_name, **resp}
+
+    def _supersede_old_copies(self, name: str) -> list[str]:
+        try:
+            return [f"{n} still has an old copy. It is stopped when that phone is back and the dashboard runs; its data stays there"
+                    for n in self.controller.failover.supersede_old_copies(name)]
+        except (OSError, ValueError) as exc:
+            return [f"Old copies on phones that are off could not be noted ({exc}). See `pc failover status`"]
 
     def _left_behind(self, name: str, node_id: str, *, purged: bool) -> list[str]:
         """What is still there after an app was removed, and what to do about it."""

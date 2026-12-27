@@ -150,6 +150,30 @@ class RecoveryEdges(fixtures.ClusterFixture):
         self.assertIn("web", self.cluster.services["w1"])
         self.assertIn("web", self.fo_state()["stale_copies"])
 
+    def test_the_old_copy_of_an_app_that_was_removed_meanwhile_is_stopped(self):
+        self.place("web", "w1")
+        self.poll()
+        self.go_down("w1")
+        self.fo.run_queued()
+        self.assertEqual(self.record("web")["node_id"], "w2")
+        gone = self.ctrl.apps.service_action("web", "remove", node_id="w2", config_path=self.cfg_path)
+        self.assertTrue(gone["ok"], gone)
+        self.assertIn("w1 still has an old copy", " ".join(gone["notes"]))
+        self.cluster.online["w1"] = True
+        self.poll(2)
+        self.assertNotIn("web", self.cluster.services["w1"])
+        self.assertEqual(self.fo_state()["stale_copies"], {})
+
+    def test_a_lost_record_alone_does_not_stop_an_old_copy(self):
+        self.place("web", "w1")
+        self.poll()
+        self.go_down("w1")
+        self.fo.run_queued()
+        self.ctrl.apps._apps_state_path(self.cfg_path).unlink()
+        self.cluster.online["w1"] = True
+        self.poll(2)
+        self.assertIn("web", self.cluster.services["w1"])
+
     def test_explicit_older_good_copy_is_still_available(self):
         self.place("db", "w1")
         first = self._snapshot()
