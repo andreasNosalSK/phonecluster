@@ -399,8 +399,30 @@ class RestoreTests(PhoneFixture):
         code, out = self.restore()
         self.assertEqual(code, 0, out)
         self.assertIn("made by an older PhoneCluster", out)
+        self.assertIn("the phones refuse it", out)
         self.assertEqual(load_config(self.root / "new" / "cluster.json").auth_token, TOKEN)
         self.assertFalse((self.root / "home2" / ".phonecluster" / "secrets.vault").exists())
+
+    def test_phones_with_an_older_program_are_named(self) -> None:
+        self.store()
+        with mock.patch("phonecluster.master_recovery.Mastership._post", return_value=(404, {"error": "not found"})):
+            code, out = self.restore()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Update a, b, so that they refuse the old Master", out)
+        self.assertNotIn("the phones refuse it", out)
+
+    def test_a_phone_that_was_off_accepts_the_new_master_when_it_returns(self) -> None:
+        self.store()
+        self.off = {"b"}
+        self.assertEqual(self.restore()[0], 0)
+        self.assertEqual(self.b.state.master_term, 0)
+        self.off = set()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root / "home2")}):
+            ctrl = MasterController(load_config(self.root / "new" / "cluster.json"))
+            ctrl.reliability_daemon = True
+            with mock.patch.object(ctrl, "_run_automation"):
+                ctrl.cluster_summary()
+        self.assertEqual(self.b.state.master_term, ctrl.config.master_term)
 
 
 if __name__ == "__main__":

@@ -7661,7 +7661,7 @@ def _print_claims(rows: list[dict[str, Any]]) -> bool:
     """What each phone said to its new Master. Returns whether every one that is on accepted it."""
     said = {
         "ok": "OK", "off": "OFF. It is told by the running dashboard when it returns",
-        "old": "OK, but its PhoneCluster is too old to refuse the old Master. Update it: pc sync",
+        "old": "OK, but its PhoneCluster is too old to refuse the old Master",
     }
     for r in rows:
         print(f"  {r['node_id']}: {said.get(r['state']) or 'REFUSED - ' + r['error']}")
@@ -7849,11 +7849,12 @@ def _master_restore(args: argparse.Namespace) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         problem = str(exc)
     started = _dashboard_service("start")
-    return _restore_next_steps(ctrl, mgr, done, accepted=accepted, started=started, problem=problem, address=address)
+    return _restore_next_steps(ctrl, mgr, done, accepted=accepted, started=started, problem=problem, address=address,
+                               outdated=[r["node_id"] for r in rows if r["state"] == "old" and r["node_id"] in workers])
 
 
 def _restore_next_steps(ctrl: Any, mgr: Any, done: dict[str, Any], *, accepted: bool, started: bool, problem: str,
-                        address: str) -> int:
+                        address: str, outdated: list[str]) -> int:
     """What the program cannot do itself. Printed as a numbered list with exact commands."""
     cfg = ctrl.config
     steps: list[str] = []
@@ -7861,6 +7862,8 @@ def _restore_next_steps(ctrl: Any, mgr: Any, done: dict[str, Any], *, accepted: 
         steps.append("Start the dashboard: sudo systemctl start phonecluster-dashboard")
     if not accepted:
         steps.append("A phone refused this Master. Set only that one up again: pc pair")
+    if outdated:
+        steps.append(f"Update {', '.join(outdated)}, so that they refuse the old Master: pc sync --setup-keys")
     if done["old_address"]:
         steps.append(f"The old Master had the address {done['old_address']}, this one has {address}. Change it wherever you entered "
                      "it: DNS names, port forwarding in the router, bookmarks, apps on your computers")
@@ -7886,7 +7889,9 @@ def _restore_next_steps(ctrl: Any, mgr: Any, done: dict[str, Any], *, accepted: 
     if "state/serial_bridges.json" in done["files"]:
         steps.append("Plug the USB radios in and run: pc serial-bridge service --apply")
     steps.append("Check everything: pc doctor")
-    print("\nThis machine is the Master now. Keep the old one turned off; the phones refuse it if it comes back.\nWhat is left:")
+    print("\nThis machine is the Master now. Keep the old one turned off; "
+          + ("phones with an older PhoneCluster would obey both." if outdated else "the phones refuse it if it comes back.")
+          + "\nWhat is left:")
     for i, step in enumerate(steps, 1):
         print(f"  {i}. {step}")
     return 0 if accepted and started and not problem else 1

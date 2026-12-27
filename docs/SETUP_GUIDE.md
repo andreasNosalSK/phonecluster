@@ -626,7 +626,8 @@ The command prints what is left to do, for example `pc sync --node node0` if the
   `config/before-settings-...`.
 - **The old Master comes back to life:** the phones refuse it, and it stops its schedules, alerts and backups by itself.
   Turn it off. If you want it back in charge after all, run `pc master takeover` on it.
-- **Phones with an older PhoneCluster** cannot refuse the old Master. Run `pc sync`, and never let both run.
+- **Phones with an older PhoneCluster** cannot refuse the old Master. Never let both run, and update them with
+  `pc sync --setup-keys`.
 - **Apps that ran on the old Master itself** are listed with the command that brings each one back from its backup.
 
 ##### An app whose phone is gone as well
