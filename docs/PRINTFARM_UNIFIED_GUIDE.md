@@ -148,6 +148,11 @@ starts by itself on the wrong machine.
 whether the bed is clear and names the job that then starts. Nothing starts without this, and one press starts at most one
 job. Nothing starts either if the queue has changed since, if the printer does not answer, or if it reports anything but
 being free.
+"Print" in OrcaSlicer is no such confirmation: while the last print may still lie on the bed, the file waits in the queue, and
+you get a message.
+
+**When in doubt, no start.** No print starts on a printer that does not answer or does not say what it is doing. Press stop
+while a large file is still on its way to a printer, and the hub neither sends the rest nor starts it.
 
 **How a print ended.** The hub follows every print, also one started at the printer:
 

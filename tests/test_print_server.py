@@ -632,6 +632,7 @@ class TestUploads(ServerCase):
         self.hub = self.make_hub()
         self.add_printer(self.hub)
         self.sent: list[tuple[str, bytes, bool]] = []
+        self.hub.drivers["moonraker"].poll = lambda _printer: {"online": True, "state": "idle"}
         self.hub.drivers["moonraker"].upload = self.take
         self.serve(self.hub)
 
