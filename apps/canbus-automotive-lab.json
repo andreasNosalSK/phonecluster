@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "engineering",
   "tags": ["canbus", "automotive", "ecu", "telemetry", "uniza-fri", "embedded"],
-  "hardware_notes": "Pure-Python stdlib monitor on any tier (optional `can-utils` on Tier 2 Debian); listens on 8186/tcp.",
+  "hardware_notes": "Pure-Python stdlib monitor on any tier (optional `can-utils` on Tier 2 Debian); listens on 8186/tcp. Anyone who reaches it can read; writing needs the token from pc apps credentials.",
   "description": "Automotive / Industrial CAN-Bus Telemetry Analyzer, Bitfield Signal Decoder & Offline Monitor UI",
   "arch": "any",
   "min_ram_mb": 128,

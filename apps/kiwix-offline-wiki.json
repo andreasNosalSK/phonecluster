@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "notes",
   "tags": ["kiwix", "wikipedia", "offline", "zim", "knowledge"],
-  "hardware_notes": "Offline Wikipedia/ArchWiki/docs ZIM server (8087/tcp). Place .zim files in ~/phonecluster/docker-data/kiwix-offline-wiki/zim (Tier 3) or /srv/phonecluster/kiwix-offline-wiki/zim (Tier 2); it finds them within a minute.",
+  "hardware_notes": "Offline Wikipedia/ArchWiki/docs ZIM server (8087/tcp). Place .zim files in ~/phonecluster/docker-data/kiwix-offline-wiki/zim (Tier 3) or /srv/phonecluster/kiwix-offline-wiki/zim (Tier 2); it finds them within a minute. No login: everyone who reaches it can read.",
   "description": "Kiwix Offline Wikipedia & Technical Docs ZIM Server (8087/tcp, Tier 3 Docker & Tier 2 Debian)",
   "arch": "arm64",
   "min_ram_mb": 128,

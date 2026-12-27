@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "engineering",
   "tags": ["fft", "vibration", "klipper", "input-shaper", "accelerometer", "mechatronics"],
-  "hardware_notes": "Stdlib Cooley-Tukey FFT (or NumPy accelerated) on any tier; serves inline SVG spectrum & Klipper recommendations on 8184/tcp.",
+  "hardware_notes": "Stdlib Cooley-Tukey FFT (or NumPy accelerated) on any tier; serves inline SVG spectrum & Klipper recommendations on 8184/tcp. Anyone who reaches it can read; writing needs the token from pc apps credentials.",
   "description": "3-Axis Accelerometer Vibration FFT Spectrum Analyzer & Klipper Input Shaper Advisor (8184/tcp)",
   "arch": "any",
   "min_ram_mb": 128,

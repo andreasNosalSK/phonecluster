@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["air-quality", "air-quality-hub", "voc", "pm25", "hcho", "co2", "mqtt", "home-assistant", "tuya", "wled", "ventilation", "3dprinting"],
-  "hardware_notes": "Stdlib sensor fusion, hysteresis fan curve, Tuya/HA/WLED/sanitizer hub (8182 HTTP/SSE/Metrics + 8183 TCP); set HA_MQTT_DISCOVERY=TRUE for HA.",
+  "hardware_notes": "Stdlib sensor fusion, hysteresis fan curve, Tuya/HA/WLED/sanitizer hub (8182 HTTP/SSE/Metrics + 8183 TCP); set HA_MQTT_DISCOVERY=TRUE for HA. Anyone who reaches it can read; writing needs the token from pc apps credentials.",
   "description": "Universal Smart Print-Lab & Air-Quality Hub (Sensor Fusion, Hysteresis Control, Sanitizer Interlock, WLED/Tuya/HA Bridge)",
   "arch": "any",
   "min_ram_mb": 128,

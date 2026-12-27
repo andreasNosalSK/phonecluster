@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "engineering",
   "tags": ["dsp", "fir", "iir", "bode", "signals", "uniza-fri", "embedded"],
-  "hardware_notes": "Runs on any tier with zero pip dependencies; serves offline SVG Bode & waveform workbench on 8188/tcp.",
+  "hardware_notes": "Runs on any tier with zero pip dependencies; serves offline SVG Bode & waveform workbench on 8188/tcp. No login, and it keeps nothing.",
   "description": "Interactive Offline FIR/IIR Digital Filter Designer, Bode Plotter & Signal Filtering Workbench",
   "arch": "any",
   "min_ram_mb": 128,

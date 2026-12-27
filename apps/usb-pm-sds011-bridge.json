@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["sds011", "pm25", "pm10", "usb", "air-quality", "mqtt", "home-assistant", "sensor"],
-  "hardware_notes": "Reads the sensor at SDS011_PORT; a name from /dev/serial/by-path stays the same (30 s warm-up, then 5 min sleep to spare the laser). In a container it connects over the network to ser2net (SDS011_TCP_HOST).",
+  "hardware_notes": "Reads the sensor at SDS011_PORT; a name from /dev/serial/by-path stays the same (30 s warm-up, then 5 min sleep to spare the laser). In a container it connects over the network to ser2net (SDS011_TCP_HOST). No login: anyone who reaches it can read the values.",
   "description": "USB Nova Fitness SDS011 Laser PM2.5/PM10 Bridge with Auto-Sleep Laser Protection, Air Hub Push & HA MQTT Discovery",
   "arch": "any",
   "min_ram_mb": 96,
