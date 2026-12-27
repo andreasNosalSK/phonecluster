@@ -999,9 +999,10 @@ class OffsiteManager:
                     "snapshot_id": snap_id, "size_bytes": len(data), "synced_at": int(self._now())}
             self._edit_state(lambda s: s.setdefault("settings_copies", []).append(copy))
         mine = [c for c in self._load_state(strict=True).get("settings_copies") or [] if c.get("target") == pol.target_id]
-        last_of_day = {int(c.get("synced_at") or 0) // 86400: c.get("name")
-                       for c in sorted(mine, key=lambda c: int(c.get("synced_at") or 0))}
-        keep = {last_of_day[day] for day in sorted(last_of_day)[-pol.retention:]} | {mine[-1]["name"] if mine else ""}
+        mine.sort(key=lambda c: int(c.get("synced_at") or 0))
+        last_of_day = {int(c.get("synced_at") or 0) // 86400: c.get("name") for c in mine}
+        # The last one of each day, and always two: a drive can damage one.
+        keep = {last_of_day[day] for day in sorted(last_of_day)[-pol.retention:]} | {c.get("name") for c in mine[-2:]}
         for old in mine:
             name = str(old.get("name"))
             if name in keep or not _SETTINGS_RE.fullmatch(name):
@@ -1242,9 +1243,10 @@ class OffsiteManager:
                 try:
                     out.update(self._read_settings(target, name, snap_id, key))
                 except _EXPECTED as exc:
-                    LOG.warning("The settings copy %s cannot be used: %s", snap_id, _text(exc))
+                    LOG.info("The settings copy %s cannot be used: %s", snap_id, _text(exc))
                     if at == len(names) - 1:
-                        raise OffsiteError(f"No copy of the settings here can be used. {_text(exc)}") from None
+                        raise OffsiteError(f"No copy of the settings here can be used. {_text(exc)}. "
+                                           "If you keep copies in another place too, try that one") from None
                     continue
                 out.update(ok=True, snapshot_id=snap_id, created_at=created or None, skipped=at, _key=key)
                 break
