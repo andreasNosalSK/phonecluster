@@ -815,7 +815,20 @@ def read_load_average() -> tuple[float, float, float]:
             return (round(vals[0], 2), round(vals[1], 2), round(vals[2], 2))
     except (OSError, ValueError, IndexError):
         pass
-    return (0.0, 0.0, 0.0)
+    return _kernel_load_average() or (0.0, 0.0, 0.0)
+
+
+def _kernel_load_average() -> tuple[float, float, float] | None:
+    """The load from sysinfo(2). Android lets no app read /proc/loadavg, and Termux's Python has no os.getloadavg."""
+    try:
+        import ctypes
+
+        info = (ctypes.c_ulong * 64)()  # struct sysinfo: uptime, then the three loads in 1/65536; larger than needed
+        if ctypes.CDLL(None).sysinfo(ctypes.byref(info)) != 0:
+            return None
+        return (round(info[1] / 65536, 2), round(info[2] / 65536, 2), round(info[3] / 65536, 2))
+    except (ImportError, OSError, AttributeError):
+        return None
 
 
 def read_swap_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
@@ -839,10 +852,12 @@ def read_swap_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
 
 
 def read_uptime_sec(uptime_path: Path = PROC_UPTIME_PATH) -> int | None:
-    """Return system uptime in whole seconds from /proc/uptime."""
+    """Return system uptime in whole seconds from /proc/uptime, or from the kernel's clock where Android denies that."""
     try:
-        first = uptime_path.read_text(encoding="utf-8").split()[0]
-        val = float(first)
+        try:
+            val = float(uptime_path.read_text(encoding="utf-8").split()[0])
+        except PermissionError:
+            val = time.clock_gettime(time.CLOCK_BOOTTIME)
         if not math.isfinite(val):
             return None
         return max(0, int(val))

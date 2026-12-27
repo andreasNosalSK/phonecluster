@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from phonecluster import attention, cli, doctor, pairing, supervisor, telemetry, worker
+from phonecluster import attention, cli, doctor, pairing, supervisor, sysinfo, telemetry, worker
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
 from phonecluster.master import NodeSnapshot
 
@@ -153,6 +153,45 @@ class AppPackages(unittest.TestCase):
             own.mkdir(parents=True)
             _command(own, "llama-server", "echo own build")
             self.assertEqual(started(), "own build", "who has built it keeps using that")
+
+
+class ReadingsAndroidDenies(unittest.TestCase):
+    """Android lets no app read /proc/loadavg, /proc/uptime or /proc/stat, and Termux's Python has no os.getloadavg."""
+
+    def test_the_load_comes_from_the_kernel_and_not_as_zero(self) -> None:
+        with mock.patch.object(telemetry.os, "getloadavg", side_effect=AttributeError, create=True), \
+                mock.patch.object(telemetry.Path, "read_text", side_effect=PermissionError), \
+                mock.patch("ctypes.CDLL") as libc:
+            def sysinfo(ref) -> int:
+                ref._obj[1:4] = [int(6.5 * 65536), 4 * 65536, 2 * 65536]
+                return 0
+
+            libc.return_value.sysinfo = sysinfo
+            load = telemetry.read_load_average()
+        self.assertEqual(load, (6.5, 4.0, 2.0))
+        with mock.patch.object(telemetry, "_parse_proc_stat", return_value=None):
+            self.assertEqual(telemetry.CpuSampler().sample(load_1m=load[0], cpu_cores=8)[0], 81.2)
+
+    def test_the_real_call_agrees_with_the_system(self) -> None:
+        # The load moves between two readings, so ask until both readings around ours are the same.
+        def same() -> bool:
+            before, ours, after = os.getloadavg(), telemetry._kernel_load_average(), os.getloadavg()
+            return before == after and ours is not None and all(abs(a - b) < 0.02 for a, b in zip(ours, before))
+
+        self.assertTrue(any(same() for _ in range(50)))
+
+    def test_uptime_and_processes_are_still_known(self) -> None:
+        with mock.patch.object(telemetry.Path, "read_text", side_effect=PermissionError):
+            self.assertGreater(telemetry.read_uptime_sec() or 0, 0)
+        real = sysinfo._read_small
+
+        def denied(path: str) -> bytes:
+            if path.endswith("/proc/uptime"):
+                raise PermissionError(path)
+            return real(path)
+
+        with mock.patch.object(sysinfo, "_read_small", side_effect=denied):
+            self.assertTrue(sysinfo._read_process_table_proc(5, Path("/proc")), "it would start `ps` every few seconds")
 
 
 class JoiningAFreshPhone(unittest.TestCase):

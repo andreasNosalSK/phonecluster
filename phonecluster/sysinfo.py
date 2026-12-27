@@ -324,7 +324,10 @@ def _read_process_table_proc(limit: int, proc_dir: Path) -> list[dict[str, Any]]
     try:
         hertz = os.sysconf("SC_CLK_TCK")
         page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
-        uptime = float(_read_small(f"{root}/uptime").split()[0])
+        try:
+            uptime = float(_read_small(f"{root}/uptime").split()[0])
+        except PermissionError:  # Android
+            uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
         mem_total_kb = 0
         for line in _read_small(f"{root}/meminfo").splitlines():
             if line.startswith(b"MemTotal:"):
