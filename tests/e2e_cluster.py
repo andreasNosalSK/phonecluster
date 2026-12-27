@@ -25,8 +25,8 @@ What is not real:
 - Failover waits 30 seconds instead of 5 minutes (`grace_sec`, `recovery_sec`), to keep the test short.
 - Without root (Podman), "privileged" only means privileged inside this user's own namespace.
 
-It pulls debian:13-slim, alpine:3.22 and three small app images (whoami, busybox, valkey) once. Logs of a failed run stay in the folder it prints. They hold
-the passwords and tokens of the test cluster, which is gone by then.
+It pulls debian:13-slim, alpine:3.22 and three small app images (whoami, busybox, valkey) once. Logs of a failed run stay
+in the folder it prints. They hold the passwords and tokens of the test cluster, which is gone by then.
 """
 
 from __future__ import annotations
