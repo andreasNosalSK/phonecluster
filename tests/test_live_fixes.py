@@ -83,6 +83,7 @@ class TestLoadAvgAndTelemetry(unittest.TestCase):
             with (
                 mock.patch("phonecluster.telemetry.os.getloadavg", side_effect=AttributeError("missing")),
                 mock.patch("phonecluster.telemetry.Path", side_effect=lambda a: missing_proc if str(a) == "/proc/loadavg" else real_path(a)),
+                mock.patch("phonecluster.telemetry._kernel_load_average", return_value=None),
             ):
                 self.assertEqual(read_load_average(), (0.0, 0.0, 0.0))
 

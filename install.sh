@@ -690,8 +690,13 @@ else
 fi
 mkdir -p "${BIN_DIR}"
 
+# Android has no /usr/bin/env. Termux's shell hides that, but programs started by Termux:Boot or a widget lack its help.
+PC_SHEBANG="/usr/bin/env sh"
+if [[ "${IS_TERMUX}" -eq 1 && -n "${PREFIX:-}" ]]; then
+  PC_SHEBANG="${PREFIX}/bin/sh"
+fi
 cat > "${BIN_DIR}/phonecluster" <<EOF
-#!/usr/bin/env sh
+#!${PC_SHEBANG}
 if [ -d "/snap/bin" ]; then
   PATH="/snap/bin:\${PATH}"
   export PATH
@@ -906,7 +911,20 @@ echo
 if [[ -n "${JOIN_CODE}" ]]; then
   echo "Joining the cluster with code ${JOIN_CODE} (type the 6-digit PIN shown on the Master)..."
   if has_tty; then
-    "${BIN_DIR}/phonecluster" join "${JOIN_CODE}" --trust-ssh < /dev/tty
+    while true; do
+      JOIN_RC=0
+      "${BIN_DIR}/phonecluster" join "${JOIN_CODE}" --trust-ssh < /dev/tty || JOIN_RC=$?
+      case "${JOIN_RC}" in
+        2|3) ;;  # 3: the pairing window closed, often while this phone installed. 2: a mistyped code
+        *) exit "${JOIN_RC}" ;;
+      esac
+      JOIN_CODE="$(ask "New join code (Enter to stop): " "")"
+      if [[ -z "${JOIN_CODE}" ]]; then
+        echo "PhoneCluster is installed, but this phone has not joined yet. Run \`pc pair\` on the Master, then here:" >&2
+        echo "  pc join <code>" >&2
+        exit 1
+      fi
+    done
   else
     echo "Error: --join needs a terminal to type the PIN. Run: pc join ${JOIN_CODE}" >&2
     exit 1

@@ -271,7 +271,7 @@ def detect_os_environment() -> str:
         or shutil.which("repowerd-cli")
         or shutil.which("powerd-cli")
     )
-    if OS_RELEASE_PATH.exists():
+    if os.path.exists(OS_RELEASE_PATH):
         try:
             text = OS_RELEASE_PATH.read_text(encoding="utf-8", errors="ignore")
             kv: dict[str, str] = {}
@@ -620,7 +620,7 @@ def read_battery_via_upower(timeout_sec: float = 3.0) -> BatteryInfo | None:
 
 
 def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
-    """Return True if this host has a system battery (sysfs, Termux:API, or Ubuntu Touch UPower).
+    """Return True if this host has a system battery (sysfs, Ubuntu Touch UPower, or any Android phone).
 
     Returns False on battery-less SBCs and Linux servers (Raspberry Pi, Orange Pi, desktops).
     """
@@ -639,11 +639,11 @@ def detect_has_battery(power_supply_dir: Path | None = None) -> bool:
         except OSError:
             pass
 
-    t_bat = read_battery_via_termux()
-    if t_bat is not None and (t_bat.percentage is not None or t_bat.source == "termux-api"):
-        return True
-
     os_env = detect_os_environment()
+    if os_env == "termux":
+        # Android hides the battery from apps, and Termux:API is the only one to ask. Without an answer (its app is
+        # missing) the phone still has a battery; one that runs without it says so in the config (`no_battery`).
+        return True
     if is_ubuntu_touch_os(os_env):
         u_bat = read_battery_via_upower()
         if u_bat is not None and (u_bat.percentage is not None or u_bat.source == "upower"):
@@ -769,7 +769,7 @@ def read_battery_info() -> BatteryInfo:
 
 def read_memory_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
     """Parse /proc/meminfo into megabytes without external dependencies."""
-    if not meminfo_path.exists():
+    if not os.path.exists(meminfo_path):
         return {"total_mb": 0, "available_mb": 0, "used_mb": 0}
     values_kb: dict[str, int] = {}
     try:
@@ -815,7 +815,20 @@ def read_load_average() -> tuple[float, float, float]:
             return (round(vals[0], 2), round(vals[1], 2), round(vals[2], 2))
     except (OSError, ValueError, IndexError):
         pass
-    return (0.0, 0.0, 0.0)
+    return _kernel_load_average() or (0.0, 0.0, 0.0)
+
+
+def _kernel_load_average() -> tuple[float, float, float] | None:
+    """The load from sysinfo(2). Android lets no app read /proc/loadavg, and Termux's Python has no os.getloadavg."""
+    try:
+        import ctypes
+
+        info = (ctypes.c_ulong * 64)()  # struct sysinfo: uptime, then the three loads in 1/65536; larger than needed
+        if ctypes.CDLL(None).sysinfo(ctypes.byref(info)) != 0:
+            return None
+        return (round(info[1] / 65536, 2), round(info[2] / 65536, 2), round(info[3] / 65536, 2))
+    except (ImportError, OSError, AttributeError):
+        return None
 
 
 def read_swap_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
@@ -839,10 +852,12 @@ def read_swap_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
 
 
 def read_uptime_sec(uptime_path: Path = PROC_UPTIME_PATH) -> int | None:
-    """Return system uptime in whole seconds from /proc/uptime."""
+    """Return system uptime in whole seconds from /proc/uptime, or from the kernel's clock where Android denies that."""
     try:
-        first = uptime_path.read_text(encoding="utf-8").split()[0]
-        val = float(first)
+        try:
+            val = float(uptime_path.read_text(encoding="utf-8").split()[0])
+        except PermissionError:
+            val = time.clock_gettime(time.CLOCK_BOOTTIME)
         if not math.isfinite(val):
             return None
         return max(0, int(val))
@@ -932,7 +947,8 @@ def _read_net_bytes(
     proc_net_path: Path = PROC_NET_DEV_PATH, sys_net_dir: Path = SYS_NET_DIR
 ) -> tuple[int, int] | None:
     """Return total non-loopback `(rx_bytes, tx_bytes)` across active interfaces."""
-    if proc_net_path.exists():
+    # os.path.exists, not Path.exists: before Python 3.14 that raises where Android denies /proc/net and /sys/class/net.
+    if os.path.exists(proc_net_path):
         try:
             rx_total = 0
             tx_total = 0
@@ -954,7 +970,7 @@ def _read_net_bytes(
         except OSError:
             pass
 
-    if sys_net_dir.exists():
+    if os.path.exists(sys_net_dir):
         try:
             rx_total = 0
             tx_total = 0
@@ -1148,7 +1164,7 @@ def _read_listening_tcp_map(
     ports: dict[int, bool] = {}
     read_any = False
     for path, is_v6 in ((tcp_path, False), (tcp6_path, True)):
-        if not path.exists():
+        if not os.path.exists(path):
             continue
         try:
             lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]

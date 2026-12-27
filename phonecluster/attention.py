@@ -96,6 +96,14 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         elif n.get("overheated") or (n.get("health") or {}).get("overheated"):
             items.append(_item(f"node-hot:{nid}", "warn", f"Phone {nid} is too hot",
                                "New work is held back until it cools down.", tab="overview"))
+        else:
+            h = n.get("health") or {}
+            if h.get("os_env") == "termux" and h.get("has_battery") and not n.get("no_battery") \
+                    and h.get("battery_pct") is None and h.get("temp_c") is None and not h.get("telemetry_stale"):
+                items.append(_item(f"node-blind:{nid}", "warn", f"No battery or temperature reading from {nid}",
+                                   "It cannot be protected from heat or from charging too long. Install the Termux:API app "
+                                   "on the phone from the same place as Termux, and open it once.",
+                                   command="pc doctor", tab="overview"))
         bg = n.get("battery_guard") or {}
         if n.get("online") is not False and not n.get("no_battery") and bg.get("risk_level") in ("warning", "critical"):
             msgs = [str(f.get("message") or "") for f in bg.get("findings") or [] if f.get("message")]

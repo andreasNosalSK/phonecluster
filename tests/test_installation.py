@@ -116,6 +116,8 @@ case "$1 $*" in install*git*) echo "$*" >> {root}/installed; ln -sf {shutil.whic
             (root / "interrupted").touch()  # the phone went off while packages were being installed
             install(0, "upgrade", "install")
             self.assertTrue((home / ".termux/boot/00-start-cluster.sh").is_file())
+            # Android has no /usr/bin/env, and Termux:Boot does not load the library that hides that.
+            self.assertEqual((bin_dir / "phonecluster").read_text().splitlines()[0], f"#!{bin_dir}/sh")
             install(0, "upgrade")
             (root / "offline").touch()  # changing a phone's role needs no internet
             self.assertIn("setup continues", install(0, "upgrade"))

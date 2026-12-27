@@ -1285,6 +1285,7 @@ def run_doctor(
         low_ram_nodes: list[str] = []
         hazard_bat_nodes: list[str] = []
         hot_nodes: list[str] = []
+        blind_nodes: list[str] = []
         skew_nodes: list[str] = []
         tier_mismatch_nodes: list[str] = []
         now_ts = time.time()
@@ -1318,6 +1319,9 @@ def run_doctor(
                     high_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
                 if pct_val is not None and pct_val <= cfg.safety.battery_low_pct and st in {"DISCHARGING", "NOT_CHARGING"}:
                     low_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
+                if str(h.get("os_env") or "") == "termux" and pct_val is None and temp_val is None \
+                        and not h.get("telemetry_stale"):
+                    blind_nodes.append(s.node.id)
             if h.get("low_ram"):
                 avail_mb = h.get("mem_available_mb")
                 low_ram_nodes.append(f"{s.node.id} ({avail_mb}MB free)")
@@ -1411,6 +1415,19 @@ def run_doctor(
                 )
             )
 
+        if blind_nodes:
+            checks.append(
+                CheckResult(
+                    "Battery and Temperature Readings",
+                    "warn",
+                    f"These phones report neither: {', '.join(blind_nodes)}. PhoneCluster cannot protect them from heat "
+                    "or from charging too long",
+                    "Install the Termux:API app on the phone from the same place as Termux (F-Droid or GitHub), open it "
+                    "once, and run `pkg install termux-api` in Termux. A phone without a battery: "
+                    f"`pc node no-battery {blind_nodes[0]} on`.",
+                )
+            )
+
         if high_bat_nodes:
             checks.append(
                 CheckResult(
@@ -1420,7 +1437,7 @@ def run_doctor(
                     "Avoid pinning Li-Po batteries at 100% 24/7. Set `safety.battery_webhook_url` for a smart plug or use rooted `vr-25/acc`.",
                 )
             )
-        elif online:
+        elif len(online) > len(blind_nodes):
             checks.append(
                 CheckResult(
                     "24/7 Battery Safety",

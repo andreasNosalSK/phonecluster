@@ -80,6 +80,7 @@ _DEFERRED_MODULES: dict[str, tuple[str, ...]] = {
         "DEFAULT_PAIR_PORT",
         "discover_pairing_masters",
         "join_cluster_via_pairing",
+        "pairing_window_problem",
         "run_cli_pairing_host",
     ),
     "telemetry": ("detect_os_environment", "is_ubuntu_touch_os"),
@@ -2423,6 +2424,13 @@ def _cmd_join(args: argparse.Namespace) -> int:
             f"  Address     : {master_host}:{pair_port}\n"
             f"  Fingerprint : {fingerprint}  (verify this matches your Master screen!)\n"
         )
+
+    if args.master and not args.pin and not getattr(args, "pin_stdin", False):
+        # Before asking for a PIN that no longer counts: a fresh phone installs for longer than the window is open.
+        problem = pairing_window_problem(master_host, pair_port, want_fp)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 3  # install.sh asks for a new join code then
 
     if getattr(args, "pin_stdin", False):
         pin = (sys.stdin.readline() or "").strip()

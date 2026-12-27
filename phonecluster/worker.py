@@ -1519,6 +1519,29 @@ def _augment_job_env(env: dict[str, str], node_id: str, job_id: str) -> dict[str
     return env
 
 
+def _use_termux_exec() -> None:
+    """Let jobs and apps start scripts that name /bin/sh or /usr/bin/env, which Android does not have.
+
+    Termux's login shell loads a library for this, but Termux:Boot starts the worker without that shell. So after a
+    reboot, scripts that ran before failed with "not found".
+    """
+    prefix = os.environ.get("PREFIX", "")
+    if "com.termux" not in prefix or os.environ.get("LD_PRELOAD"):
+        return
+    for name in ("libtermux-exec-ld-preload.so", "libtermux-exec.so"):  # the second one: older Termux
+        lib = os.path.join(prefix, "lib", name)
+        if not os.path.isfile(lib):
+            continue
+        try:  # some phones cannot load it, and then nothing would start any more (Termux's login makes the same test)
+            works = subprocess.run(["sh", "-c", "env true"], env={**os.environ, "LD_PRELOAD": lib}, timeout=20,
+                                   stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            works = False
+        if works:
+            os.environ["LD_PRELOAD"] = lib
+        return
+
+
 def _start_ubuntu_touch_wakelock() -> subprocess.Popen[bytes] | None:
     """Acquire a `repowerd-cli active` / `powerd-cli active` wakelock on Ubuntu Touch so Wi-Fi stays online."""
     if os.environ.get("PHONECLUSTER_NO_WAKELOCK", "").strip().lower() in {"1", "true", "yes"}:
@@ -3434,6 +3457,7 @@ def serve_worker(
     from .log_cap import cap_own_log
 
     cap_own_log()
+    _use_termux_exec()
     server, guard, stop_event = create_worker_server(
         bind_host, port, state, tls_context=tls_context, tls_dir=tls_dir
     )

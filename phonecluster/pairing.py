@@ -33,6 +33,7 @@ import selectors
 import socket
 import socketserver
 import stat
+import subprocess
 import threading
 import time
 import urllib.error
@@ -530,6 +531,22 @@ def _read_master_ssh_pubkey() -> str:
             except (OSError, IndexError):
                 pass
     return ""
+
+
+def ensure_master_ssh_key_for_pairing() -> None:
+    """Give a Master without an SSH key one before a phone joins.
+
+    The phone gets the public key while it pairs. Without one the Master could never send it updates (`pc sync`):
+    a phone in Termux has no password to log in with.
+    """
+    if _read_master_ssh_pubkey():
+        return
+    from .onboard import ensure_master_ssh_key
+
+    try:
+        ensure_master_ssh_key()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        LOG.warning("This Master has no SSH key, so `pc sync` will not reach the new phone: %s", exc)
 
 
 class PairingManager:
@@ -1212,6 +1229,7 @@ def run_cli_pairing_host(
     )
     server = StandalonePairingServer(("0.0.0.0", port), manager)
     actual_port = server.server_address[1]
+    ensure_master_ssh_key_for_pairing()
     info = manager.open_session(ttl_sec=ttl_sec, max_devices=max_devices, pair_port=actual_port)
     lan_ip = detect_local_ip()
 
@@ -1233,6 +1251,8 @@ def run_cli_pairing_host(
     )
     print("  pc join                                   # search Wi-Fi instead of typing the code")
     print("Then type the 6-digit PIN above. Phones on USB/ADB: use `pc adb setup` instead.")
+    print("A fresh phone installs for several minutes first. If this window closes meanwhile, run `pc pair` again:")
+    print("the phone then asks for the new code.")
     print("\nWaiting for new phone to pair... (Ctrl+C to cancel)\n")
 
     t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
@@ -1294,6 +1314,25 @@ def _http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None
         return exc.code, parsed
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         raise RuntimeError(f"Could not reach Master pairing endpoint {url}: {exc}") from exc
+
+
+def pairing_window_problem(master_host: str, pair_port: int, expected_fingerprint: str = "") -> str:
+    """Why a phone cannot pair there right now, in plain words; "" when the window is open. Sends no secret."""
+    where = format_host_port(master_host, pair_port)
+    again = "Run `pc pair` on the Master again: it shows a new join code and a new PIN."
+    try:
+        status, hello = _http_json(f"http://{where}/api/pair/hello", timeout=10.0)
+    except RuntimeError as exc:
+        if "refused" in str(exc).lower():
+            return f"The pairing window on the Master is closed (it stays open for 2 minutes only). {again}"
+        return f"The Master does not answer at {where}. Check that this phone is on the same network. {again}"
+    if status == HTTPStatus.FORBIDDEN:
+        return f"The pairing window on the Master is closed. {again}"
+    shown = str(hello.get("fingerprint") or "").strip().upper()
+    if status == HTTPStatus.OK and expected_fingerprint and shown and shown != expected_fingerprint.strip().upper():
+        return ("This join code does not belong to the pairing window that is open now. "
+                "Use the code that the Master shows now.")
+    return ""
 
 
 def _install_ssh_pubkey(pubkey: str) -> bool:
