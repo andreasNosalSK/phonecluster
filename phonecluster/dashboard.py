@@ -10316,6 +10316,10 @@ function renderReliabilityPanel(data) {
         if (r.last_verify_ok === false && r.last_verify_error) {
           stTd.appendChild(_usbhEl('div', 'hint', 'Check failed: ' + r.last_verify_error));
         }
+        if (r.old_archives) {
+          stTd.appendChild(_usbhEl('div', 'hint', r.old_archives + (r.deployed ? ' from an earlier installation, ' : ' kept, ')
+            + _relSize(r.old_size_bytes) + '. To delete: pc backup delete ' + r.app));
+        }
         tr.appendChild(stTd);
         tr.appendChild(_usbhEl('td', '', _relAge(r.last_success_at, now)));
         tr.appendChild(_usbhEl('td', '', _relSize(r.last_size_bytes)));
@@ -10345,7 +10349,7 @@ function renderReliabilityPanel(data) {
             bBtn.onclick = () => startReliabilityAction('/api/backup/run', { app: r.app }, 'Backup of ' + r.app + ' started');
             act.appendChild(bBtn);
           }
-          if (r.archives) {
+          if (r.archives && r.deployed) {
             const vBtn = _usbhEl('button', 'small', 'Check');
             vBtn.title = 'Test-restore the newest backup of ' + r.app + ' into a throwaway folder';
             vBtn.dataset.key = 'check';

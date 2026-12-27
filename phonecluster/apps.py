@@ -2790,7 +2790,23 @@ class AppManager:
             except (OSError, ValueError, RuntimeError) as exc:
                 return {"ok": False, "node_id": node.id, "name": clean_name,
                         "error": f"Worker removed the service. Check the master routes and placement record: {exc}"}
+            if config_path is not None and not tracked_copy:
+                resp = {**resp, "notes": self._left_behind(clean_name, node.id, purged=bool(purge_data))}
         return {"ok": True, "node_id": node.id, "name": clean_name, **resp}
+
+    def _left_behind(self, name: str, node_id: str, *, purged: bool) -> list[str]:
+        """What is still there after an app was removed, and what to do about it."""
+        notes: list[str] = []
+        try:
+            if not purged and self.catalog.get_profile(name)["move_requires_restore"]:
+                notes.append(f"Its data stays on {node_id}. To use it again: pc apps deploy {name} --node {node_id}")
+            backups = self.controller.app_backups.old_archives(name)
+            if backups:
+                notes.append(f"{len(backups)} backup{'s' if len(backups) != 1 else ''} stay{'s' if len(backups) == 1 else ''} on the Master. "
+                             f"To delete them too: pc backup delete {name}")
+        except (KeyError, OSError, ValueError) as exc:
+            LOG.debug("Nothing to say about what '%s' left behind: %s", name, exc)
+        return notes
 
     def _service_on_worker(self, node: NodeConfig, name: str, timeout: float = 3.0) -> dict[str, Any]:
         code, data = self._worker_request(node, "GET", "/services", timeout_sec=timeout)

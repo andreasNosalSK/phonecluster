@@ -524,6 +524,11 @@ pc backup verify               # check every app's newest backup
 pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older archive-level check)
 ```
 
+**Removed apps.** Removing an app keeps its backups, because they may be the last copy of its data. `pc backup status` and the
+dashboard list them. When the same app is installed again, new backups replace each other as usual, and one good copy of each
+earlier installation stays. `pc backup delete <app>` shows such old copies and deletes them after you have typed the app's name.
+It never deletes a backup of the app that is installed now.
+
 The dashboard shows the same per-app table, including last backup and last verified time, under
 **Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
 **See backups** lists every copy of an app: which ones can be restored, which failed their check or were never checked,
@@ -626,7 +631,7 @@ Old archives lack proof of complete collection and installation identity. Keep t
 offline recovery. They cannot qualify for failover, even by snapshot ID. A new backup
 assigns an ID to an existing installation. Normal moves and updates preserve it. Removing
 and installing the same app again starts a separate backup history for restore selection.
-The retention limit still applies to the whole app name.
+The retention limit applies to each installation, and one copy of every earlier one is kept.
 
 Even a manually selected snapshot needs its own successful verification. A legacy
 record with only one verified ID can vouch for that ID alone. Verification checks
