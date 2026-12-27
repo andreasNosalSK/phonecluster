@@ -36,16 +36,49 @@ def _ago(ts: Any, now: float) -> str:
     return f"{sec // 86400} days"
 
 
+def settings_copy_problem(offsite: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Why this Master could not be rebuilt if its SD card died now: a title, what to do, and the command for it."""
+    st = offsite.get("settings") or {}
+    if not st.get("phones") or offsite.get("policy_error"):  # the latter has its own message
+        return None
+    lost = "If its SD card dies, every phone and app has to be set up again. "
+    if not offsite.get("configured"):
+        return ("There is no copy of this Master", lost + "A USB stick is enough for one that keeps itself up to date.",
+                "pc backup offsite config --help")
+    if not st.get("included"):
+        return ("The offsite copies leave out this Master itself", lost + "Turn its settings on, they are always encrypted.",
+                "pc backup offsite config --include-settings on")
+    if st.get("same_disk"):
+        return ("The offsite copies are on this Master's own disk", "They are lost together with it. Use another drive.",
+                "pc backup offsite config --help")
+    if not offsite.get("enabled") and (st.get("stale") or not st.get("copies")):
+        return ("Offsite copies are turned off", "There is no current copy of this Master. " + lost.strip(),
+                "pc backup offsite config --enable")
+    if not st.get("copies"):
+        return "There is no copy of this Master yet", lost + "Make the first one now.", "pc backup offsite push"
+    if st.get("stale"):
+        return ("The copy of this Master is out of date", "Changes of the last day or more are not in it.",
+                "pc backup offsite push")
+    return None
+
+
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
             offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
-            volume_report: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+            volume_report: dict[str, Any] | None = None, now: float | None = None,
+            replaced: bool = False) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
     remote = remote or {}
     remote_on = bool(remote.get("wireguard") or remote.get("tailscale"))
+
+    if replaced:
+        items.append(_item(
+            "replaced", "bad", "Another Master has taken over these phones",
+            "This one no longer controls them. Its schedules, alerts and offsite copies are paused. Turn it off. Only if "
+            "it should be in charge again, run the command here.", command="pc master takeover", tab="settings"))
 
     if not login_required:
         items.append(_item(
@@ -164,6 +197,10 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         items.append(_item("offsite-key", "warn", "Save the backup key somewhere else",
                            "It is only on this Master. If the Master dies, nobody can open the offsite copies without it.",
                            command="pc backup offsite key", tab="apps"))
+
+    problem = settings_copy_problem(off)
+    if problem:
+        items.append(_item("settings-copy", "warn", problem[0], problem[1], command=problem[2], tab="apps"))
 
     rv = radios or {}
     bridges = rv.get("bridges") or []
@@ -324,6 +361,8 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
                   if hasattr(controller, "app_upgrades") else None),
         volume_report=cached_volumes,
+        replaced=bool(safe("mastership", lambda: controller.mastership.superseded()))
+        if hasattr(controller, "mastership") else False,
     )
 
 

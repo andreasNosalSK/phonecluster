@@ -213,6 +213,29 @@ def _master_storage_check(config_path: Path | None = None) -> CheckResult:
     )
 
 
+def _master_copy_checks(cfg: ClusterConfig) -> list[CheckResult]:
+    """Could this Master be rebuilt on new hardware? Reads local files only."""
+    from .app_backups import describe_age
+    from .attention import settings_copy_problem
+
+    name = "Copy of This Master"
+    try:
+        st = MasterController(cfg).offsite.status()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return [CheckResult(name, "warn", f"Cannot be checked: {exc}")]
+    if st["policy_error"]:
+        return [CheckResult(name, "warn", st["policy_error"], "Then run: pc backup offsite test")]
+    if (st.get("settings") or {}).get("phones") and (problem := settings_copy_problem(st)):
+        out = [CheckResult(name, "warn", f"{problem[0]}. {problem[1]}", f"Run: {problem[2]}")]
+    else:
+        out = [CheckResult(name, "ok", f"Encrypted in {st['target']['label']}, made "
+                                       f"{describe_age(st['settings']['last_copy_at'], time.time())} (pc master restore)")]
+    if st["configured"] and not st["key_saved"]:
+        out.append(CheckResult("Backup Key", "warn", "The only copy of the backup key is on this Master. "
+                               "Without it nobody can open the offsite copies.", "Run: pc backup offsite key"))
+    return out
+
+
 def _master_mtls_check(cfg: ClusterConfig) -> CheckResult | None:
     """Surface mutual TLS (mTLS) readiness & posture when `network.require_mtls` is enabled."""
     if not getattr(cfg.network, "require_mtls", False):
@@ -713,6 +736,8 @@ def run_doctor(
             if boot_check is not None:
                 checks.append(boot_check)
             worker_nodes = [n for n in cfg.nodes if n.role != "master"]
+            if worker_nodes and has_master:
+                checks += _master_copy_checks(cfg)
             if worker_nodes:
                 if not has_master:
                     checks.append(

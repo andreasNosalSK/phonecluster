@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_failover_backups import ClusterFixture  # noqa: E402
 
-from phonecluster import attention, cli  # noqa: E402
+from phonecluster import attention, cli, doctor, offsite_targets  # noqa: E402
 from phonecluster.app_backups import AppBackupManager  # noqa: E402
 from phonecluster.backup_offsite import (  # noqa: E402
     OffsiteManager,
@@ -397,6 +397,7 @@ class OffsiteFixture(ClusterFixture):
 
     def setUp(self) -> None:
         super().setUp()
+        self.vaults()
         self.ctrl.app_backups = self.backups
         self.key_file = self.root / "keys" / "backup.key"
         self.key_file.parent.mkdir()
@@ -416,7 +417,22 @@ class OffsiteFixture(ClusterFixture):
                               mount_check=lambda *_a: "" if self.mounted else "No drive is mounted")
 
     def use(self, offsite) -> None:
-        self.ctrl.config.backups["offsite"] = offsite
+        """The copies of the settings are for the tests that are about them."""
+        self.ctrl.config.backups["offsite"] = {"include_settings": False, **offsite} if offsite else offsite
+
+    def vaults(self) -> None:
+        """Keep `apps/custom` of this checkout, and the state and keys of this user, out of it."""
+        from phonecluster.state_vault import StateVault
+
+        real = StateVault.__init__
+
+        def init(vault, *a, **k):
+            real(vault, *a, **{**k, "repo_root": self.root / "repo", "state_dir": self.root / "state",
+                               "home_dir": self.root})
+
+        p = mock.patch.object(StateVault, "__init__", init)
+        p.start()
+        self.addCleanup(p.stop)
 
     def backup(self, app="db", value=None, *, node="w1", verify=False) -> str:
         if value is not None:
@@ -617,7 +633,7 @@ class PushTests(OffsiteFixture):
         for app in ("db", "web"):
             self.place(app, "w1", self.DATA)
             self.backup(app, app.encode())
-        target = self.off._open_target(self.off.policy())
+        target = self.off.open_target(self.off.policy())
         put, sent = target.put, []
 
         def during(name, data):
@@ -626,7 +642,7 @@ class PushTests(OffsiteFixture):
             sent.append(name.split(".")[1])
             put(name, data)
 
-        with mock.patch.object(target, "put", during), mock.patch.object(self.off, "_open_target", return_value=target):
+        with mock.patch.object(target, "put", during), mock.patch.object(self.off, "open_target", return_value=target):
             self.off.push()
         self.assertEqual(sent, ["db"])
 
@@ -882,22 +898,7 @@ class RecoveryTests(OffsiteFixture):
         self._patch(ctrl.apps.catalog, "get_profile", side_effect=self.ctrl.apps.catalog.get_profile)
         return ctrl, self.manager(ctrl)
 
-    def vaults(self):
-        """Keep `apps/custom` and the update state of this checkout and user out of it."""
-        from phonecluster.state_vault import StateVault
-
-        real = StateVault.__init__
-
-        def init(vault, *a, **k):
-            real(vault, *a, **{**k, "repo_root": self.root / "repo", "state_dir": self.root / "state",
-                               "home_dir": self.root})
-
-        p = mock.patch.object(StateVault, "__init__", init)
-        p.start()
-        self.addCleanup(p.stop)
-
     def test_everything_burned_down_except_the_copies_and_the_key(self):
-        self.vaults()
         (self.root / "repo" / "apps" / "custom").mkdir(parents=True)
         (self.root / "repo" / "apps" / "custom" / "mine.json").write_text("{}")
         self.ctrl.config.app_secret_key = "k" * 40
@@ -1123,9 +1124,11 @@ class NoticeTests(OffsiteFixture):
         self.use(None)
         self.assertEqual(self.off.status(), {
             "configured": False, "enabled": False, "target": {"type": "", "label": ""}, "key_saved": False,
-            "policy_error": "", "last_push_at": None, "last_error": "", "running": False, "apps": {}})
-        self.assertEqual(self.ids(), [])
-        self.use({"type": "local_dir", "path": str(self.usb)})
+            "policy_error": "", "last_push_at": None, "last_error": "", "running": False, "apps": {},
+            "settings": {"phones": 3, "included": False, "copies": 0, "last_copy_at": None, "stale": False,
+                         "same_disk": False}})
+        self.assertEqual(self.ids(), ["settings-copy"])
+        self.use({"type": "local_dir", "path": str(self.usb), "include_settings": True})
         self.backup()
         self.off.push()
         self.assertEqual(self.ids(), ["offsite-key"])
@@ -1143,6 +1146,47 @@ class NoticeTests(OffsiteFixture):
         self.mounted = False
         self.off.push()
         self.assertEqual(self.ids(), ["offsite"])
+
+    def test_the_owner_hears_why_the_master_could_not_be_rebuilt(self):
+        def said() -> str:
+            save_config(self.ctrl.config, self.cfg_path)
+            with mock.patch("phonecluster.backup_offsite.time.time", self.clock):
+                checks = {c.name: c for c in doctor._master_copy_checks(load_config(self.cfg_path))}
+            listed = attention.settings_copy_problem(self.off.status())
+            self.assertEqual(checks["Copy of This Master"].status, "warn" if listed else "ok")
+            return checks["Copy of This Master"].detail + checks["Copy of This Master"].fix_hint + str("Backup Key" in checks)
+
+        place = {"type": "local_dir", "path": str(self.usb), "include_settings": True}
+        self.use(None)
+        self.assertIn("no copy of this Master. If its SD card dies", said())
+        self.use({**place, "include_settings": False})
+        self.assertIn("--include-settings on", said())
+        with mock.patch("phonecluster.backup_offsite.same_disk", return_value=False) as same:
+            self.use(place)
+            self.assertIn("pc backup offsite push", said())
+            self.assertTrue(self.off.push()["ok"])
+            self.assertIn("Encrypted in", said())
+            self.assertTrue(said().endswith("True"))  # the key is nowhere else yet
+            self.off.mark_key_saved()
+            self.assertTrue(said().endswith("False"))
+            same.return_value = True
+            self.assertIn("own disk", said())
+            same.return_value = False
+            self.clock.advance(60)
+            self.ctrl.config.cluster_name = "renamed"
+            said()
+            for path in filter(Path.exists, self.off._settings_files().values()):
+                os.utime(path, (self.clock(), self.clock()))
+            self.assertIsNone(attention.settings_copy_problem(self.off.status()))  # changed just now
+            self.clock.advance(25 * 3600)
+            self.assertIn("out of date", attention.settings_copy_problem(self.off.status())[0])
+
+    def test_two_partitions_of_one_card_are_one_disk(self):
+        with mock.patch.object(offsite_targets, "_disk", side_effect=lambda p: {"/a": "mmcblk0", "/b": "mmcblk0"}.get(str(p), "sda")):
+            self.assertTrue(offsite_targets.same_disk(Path("/a"), Path("/b")))
+            self.assertFalse(offsite_targets.same_disk(Path("/a"), Path("/c")))
+        with mock.patch.object(offsite_targets, "_disk", return_value=""):  # the system does not say
+            self.assertFalse(offsite_targets.same_disk(Path("/a"), Path("/b")))
 
     def test_gather_uses_the_manager(self):
         with mock.patch.object(self.ctrl, "poll_health", side_effect=AssertionError):
