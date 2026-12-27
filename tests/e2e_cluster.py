@@ -335,7 +335,7 @@ def watch(name, url):
         except Exception:
             up = False
         if up != before:
-            print(f"{(started if not up else time.time()):.2f} {name} {int(up)}", flush=True)
+            sys.stdout.write(f"{(started if not up else time.time()):.2f} {name} {int(up)}\\n")  # in one piece
             before = up
         time.sleep(0.2)
 for pair in sys.argv[1:]:
@@ -384,7 +384,7 @@ class Watch:
     def __exit__(self, *_exc: object) -> None:
         self.proc.kill()  # the exec client; the watcher itself ends when it cannot print any more
         self.proc.wait()
-        self.box("internet", "pkill -f 'def watch' || true")
+        self.box("internet", "pkill -f '[d]ef watch'", check=False)
 
 
 def wait_for(fn: Callable[[], Any], timeout: float, what: str, *, every: float = 0.5) -> Any:
@@ -756,9 +756,12 @@ class Life:
         with self.step("`failover` in cluster.json: the running dashboard follows it without a restart"):
             home, other = self.two_phones()
             self.failover_on()
+            # A restore refuses a phone that still has data of the app, from an earlier run with --reuse for example.
+            self.on(other, f"cd ~/phonecluster/docker-data && {{ [ ! -d {NOTES} ] || mv {NOTES} {NOTES}-$(date +%s); }}")
             self.pc("backup run")
             self.pc("backup verify")
-            self.notes(write="after the backup")
+            newest = f"written at {time.time():.0f}"
+            self.notes(write=newest)
         port = {"whoami": WHOAMI_PORT, NOTES: f"{NOTES_PORT}/cgi-bin/{NOTES}"}
         urls = {f"{app}_{node}": f"http://{lab.ip(node)}:{port[app]}" for app in port for node in (home, other)}
         with Watch(lab, **urls, whoami=f"http://{lab.ip('master')}:{WHOAMI_PORT}") as watch:
@@ -785,7 +788,7 @@ class Life:
                     restore.expect(f"Done: '{NOTES}' now runs on {other}")
                     restore.end()
                 page = wait_for(self.notes, 30, "the notes on the Master's port")
-                if not any("buy milk" in n for n in page["notes"]) or any("after the backup" in n for n in page["notes"]):
+                if not any("buy milk" in n for n in page["notes"]) or newest in page["notes"]:
                     raise Failed(f"the restored notes are {page['notes']}")
             with self.step(f"{home} returns: its old copies are stopped"):
                 lab.power_on(home)
@@ -797,7 +800,7 @@ class Life:
                 twice = watch.both(f"{app}_{home}", f"{app}_{other}")
                 self.check(twice == 0, f"there were never two running copies of {app}", f"both copies answered for {twice:.1f} s")
         with self.step("what was written after the backup is still on the phone that returned"):
-            if "after the backup" not in self.on(home, f"cat ~/phonecluster/docker-data/{NOTES}/data/notes.txt").out:
+            if newest not in self.on(home, f"cat ~/phonecluster/docker-data/{NOTES}/data/notes.txt").out:
                 raise Failed("the note is gone")
         with self.step("`pc failover status` has nothing left to do"):
             wait_for(lambda: "Nothing waiting." in self.pc("failover status").out, 60, "'Nothing waiting.'")
