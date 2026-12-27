@@ -8,7 +8,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "Keep guests, answers and meals in a Grist table, move names around on the WBO board, and track suppliers and tasks in Kanboard. Change Kanboard's public login admin / admin first.",
+  "hardware_notes": "Keep guests, answers and meals in a Grist table, move names around on the WBO board, and track suppliers and tasks in Kanboard. Kanboard's login: pc apps credentials.",
   "description": "Wedding: guest list, table plan and what is still to do",
   "spread": true,
   "services": [

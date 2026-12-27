@@ -8,7 +8,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "Write chapters in Otter Wiki, collect slides in Copyparty and share out the work in Kanboard. Register first in Otter Wiki to become admin, and change Kanboard's public login admin / admin.",
+  "hardware_notes": "Write chapters in Otter Wiki, collect slides in Copyparty and share out the work in Kanboard. Register first in Otter Wiki to become admin. Kanboard's login: pc apps credentials.",
   "description": "Students write one good summary of a course together",
   "spread": true,
   "services": [

@@ -9,7 +9,7 @@
     "projects",
     "tasks"
   ],
-  "hardware_notes": "Boards with columns, subtasks and limits, about 40 MB RAM. Starts with the public login admin / admin: change it right after deploying.",
+  "hardware_notes": "Boards with columns, subtasks and limits, about 40 MB RAM. Log in as admin with the password from pc apps credentials kanboard.",
   "description": "Kanboard: simple kanban boards for projects (9224/tcp)",
   "arch": "any",
   "arches": [
@@ -43,13 +43,18 @@
     "interval_sec": 30
   },
   "env_defaults": {
-    "TZ": "UTC"
+    "TZ": "UTC",
+    "KANBOARD_ADMIN_PASSWORD": "{{secret:kanboard}}"
   },
   "adapters": {
     "tier3_docker": {
       "image": "kanboard/kanboard:v1.2.60",
       "network_mode": "bridge",
       "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
         {
           "subpath": "data",
           "container": "/var/www/app/data"
@@ -59,6 +64,12 @@
           "container": "/var/www/app/plugins"
         }
       ],
+      "install_script": "scripts/apps/kanboard_start.sh",
+      "command": [
+        "/opt/phonecluster/kanboard_start.sh",
+        "/usr/local/bin/entrypoint.sh"
+      ],
+      "entrypoint": "/bin/sh",
       "env": {},
       "no_new_privileges": true,
       "pids_limit": 256,

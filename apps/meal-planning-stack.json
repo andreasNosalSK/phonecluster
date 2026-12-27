@@ -8,7 +8,7 @@
     "radicale",
     "stack"
   ],
-  "hardware_notes": "Mealie plans and makes shopping lists, Grocy knows your stock. Change Grocy's and Mealie's public default logins first.",
+  "hardware_notes": "Mealie plans and makes shopping lists, Grocy knows your stock. Change Mealie's public default login first.",
   "description": "Plan the week's meals and use up what is in the pantry",
   "services": [
     {

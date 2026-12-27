@@ -9,7 +9,7 @@
     "memos-notes",
     "stack"
   ],
-  "hardware_notes": "Draw the beds on the WBO board, repeat sowing jobs in Donetick, keep seed packets with best-before dates in Grocy and write the diary in Memos. First change Grocy's public login admin / admin.",
+  "hardware_notes": "Draw the beds on the WBO board, repeat sowing jobs in Donetick, keep seed packets with best-before dates in Grocy and write the diary in Memos. Grocy's login: pc apps credentials grocy.",
   "description": "Allotment: bed plan, sowing reminders, seed stock and a plot diary",
   "spread": true,
   "services": [

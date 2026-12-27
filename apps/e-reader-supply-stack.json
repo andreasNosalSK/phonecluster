@@ -8,7 +8,7 @@
     "convertx",
     "stack"
   ],
-  "hardware_notes": "Calibre-Web offers books to e-readers over OPDS, Readeck saves web articles and ConvertX changes file formats. First copy a Calibre library in and change the public login admin / admin123.",
+  "hardware_notes": "Calibre-Web offers books to e-readers over OPDS, Readeck saves web articles and ConvertX changes file formats. First copy a Calibre library in. Calibre-Web's login: pc apps credentials.",
   "description": "Fill an e-reader with books, articles and converted files",
   "spread": true,
   "services": [

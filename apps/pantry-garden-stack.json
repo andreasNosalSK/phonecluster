@@ -8,7 +8,7 @@
     "donetick",
     "stack"
   ],
-  "hardware_notes": "Grocy counts the harvest and jars, Mealie finds recipes, Donetick reminds you to water. Change the public default logins of Grocy and Mealie first.",
+  "hardware_notes": "Grocy counts the harvest and jars, Mealie finds recipes, Donetick reminds you to water. Change the public default login of Mealie first.",
   "description": "From the garden to the plate",
   "services": [
     {

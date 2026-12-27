@@ -198,5 +198,48 @@ class TestArtemisStart(unittest.TestCase):
         self.assertEqual(self._start("ARTEMIS_HOME='/opt/artemis'\n"), ["docker-run.sh run"])
 
 
+class TestFirstPassword(unittest.TestCase):
+    """Apps with a public first login in their own code get a generated one, and an existing database is left alone."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def _run(self, script: str, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["sh", str(REPO / "scripts" / "apps" / script), *args], env={"PATH": os.environ["PATH"], **env},
+                              capture_output=True, text=True, timeout=30)
+
+    def test_the_text_of_each_profile_is_replaced(self) -> None:
+        users = [name for name, raw in PROFILES.items() if "first_password_start.sh" in json.dumps(raw)]
+        self.assertEqual(users, ["babybuddy", "calibre-web", "grocy"])
+        for name in users:
+            _, _, old, new, init = PROFILES[name]["adapters"]["tier3_docker"]["command"]
+            code = self.root / name
+            code.write_text(f"before {old} after\nlast & line\n", encoding="utf-8")
+            with self.subTest(name):
+                self.assertEqual((init, PROFILES[name]["env_defaults"]["FIRST_PASSWORD"]), ("/init", "{{secret:%s}}" % name))
+                for _ in range(2):  # a restart finds the changed file
+                    done = self._run("first_password_start.sh", str(code), old, new, "echo", "started", FIRST_PASSWORD="s3cret")
+                    self.assertEqual((done.returncode, done.stdout.splitlines()[-1]), (0, "started"), done.stderr)
+                self.assertEqual(code.read_text(encoding="utf-8"), f"before {new} after\nlast & line\n")
+
+    def test_it_refuses_to_start_with_the_public_login(self) -> None:
+        code = self.root / "code"
+        code.write_text("password=admin\n", encoding="utf-8")
+        for text, password in (("password=admin", ""), ("password=admin", "{{secret:x}}"), ("moved elsewhere", "s3cret")):
+            with self.subTest(text, password=password):
+                done = self._run("first_password_start.sh", str(code), text, "env", "echo", "started", FIRST_PASSWORD=password)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+
+    def test_kanboard_keeps_an_existing_database(self) -> None:
+        (self.root / "data").mkdir()
+        env = {"KANBOARD_APP_DIR": str(self.root)}
+        self.assertEqual(self._run("kanboard_start.sh", "echo", "started", **env).returncode, 1)
+        (self.root / "data" / "db.sqlite").write_text("mine", encoding="utf-8")
+        self.assertEqual(self._run("kanboard_start.sh", "echo", "started", **env).stdout, "started\n")
+        self.assertEqual((self.root / "data" / "db.sqlite").read_text(encoding="utf-8"), "mine")
+
+
 if __name__ == "__main__":
     unittest.main()

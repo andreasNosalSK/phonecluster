@@ -15,7 +15,6 @@ ALL = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(APPS.gl
 SPREAD = {n: d for n, d in ALL.items() if d.get("spread")}
 # Apps that start with a login everybody knows, and how the notes call them
 PUBLIC_LOGIN = {
-    "babybuddy": "Baby Buddy", "calibre-web": "Calibre-Web", "grocy": "Grocy", "kanboard": "Kanboard",
     "mealie": "Mealie", "pigallery2": "PiGallery", "shiori": "Shiori", "wiki-go": "Wiki-Go",
 }
 

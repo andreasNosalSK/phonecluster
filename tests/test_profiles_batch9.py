@@ -220,12 +220,8 @@ NEW_STACKS: dict[str, tuple[str, str]] = {  # template -> (category, apps)
 # Apps whose own first login is public: the notes must say so, because the phone's port is open to the whole network.
 PUBLIC_DEFAULT_LOGIN = (
     "pigallery2",
-    "calibre-web",
     "shiori",
     "wiki-go",
-    "kanboard",
-    "babybuddy",
-    "grocy",
 )
 
 
