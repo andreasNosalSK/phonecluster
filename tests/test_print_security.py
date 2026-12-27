@@ -498,5 +498,67 @@ class TestFileNamesOverTheNetwork(drivers.DriverTest):
                 self.assertEqual((code, json.loads(raw).get("filename")), (201, "Würfel.gcode"))
 
 
+class TestTalkativePrinters(unittest.TestCase):
+    def test_a_bambu_printer_cannot_fill_the_memory(self) -> None:
+        session = hub_mod._BambuSession(("h", 1, "S", "c", True), 60)
+
+        def say(values: Any) -> None:
+            session._take({"type": "PUBLISH", "topic": "device/S/report", "payload": json.dumps({"print": values}).encode()})
+
+        for number in range(200):  # an honest one reports the same things again and again
+            say({"gcode_state": "RUNNING", "mc_percent": number % 100, "text": "x" * 20_000})
+        with self.assertRaisesRegex(OSError, "far more"):
+            for number in range(1000):
+                say({f"key{number}": "x" * 20_000})
+        trays = [{"id": number, "tray_type": "PLA", "x": "y" * 900} for number in range(5000)]
+        slots = hub_mod.bambu_parse_report({"print": {"gcode_state": "IDLE", "ams": {"ams": [{"id": "z" * 9000, "tray": trays}]}}})["ams_slots"]
+        self.assertLess(len(json.dumps(slots)), 10_000)
+
+    def flood(self, piece: bytes) -> tuple[Any, threading.Event]:
+        gone = threading.Event()
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve() -> None:
+            conn, _addr = listener.accept()
+            with conn:
+                try:
+                    while True:
+                        conn.sendall(piece)
+                except OSError:
+                    gone.set()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1], gone
+
+    def test_an_answer_without_an_end(self) -> None:
+        port, gone = self.flood(b"no " * 5000)
+        with self.assertRaisesRegex(OSError, "more than an answer"):
+            hub_mod._tcp_command_session_live("127.0.0.1", port, ["~M119"])
+        self.assertTrue(gone.wait(10))
+
+        port, _gone = self.flood(b"220-" + b"x" * 80 + b"\r\n")
+        ftp = hub_mod._ImplicitFTPTLS(timeout=10)
+        self.addCleanup(ftp.close)
+        with unittest.mock.patch.object(ftp, "context", PlainTls()), self.assertRaisesRegex(OSError, "more than an answer"):
+            ftp.connect("127.0.0.1", port)
+
+
+class PlainTls:
+    """In place of a TLS context: the talk stays readable."""
+
+    def wrap_socket(self, sock: socket.socket, **_more: Any) -> socket.socket:
+        return sock
+
+
+class TestTemperatures(unittest.TestCase):
+    def test_gcode_by_hand_has_the_limits_of_the_heat_keys(self) -> None:
+        for line in ("M104 S210", "m109 T1 S350", "M140 S140", "M190 R60", "M104 S0", "G1 X10 S400"):
+            self.assertEqual(hub_mod.validate_gcode_line(line), line)
+        for line in ("M104 S351", "M109 T0 S900", "M140 S141", "M190 R200", "m104 s999", "M104 S 999", "M104 S9e9", "M104 S-5", "M104 T0S400"):
+            with self.subTest(line), self.assertRaisesRegex(ValueError, "temperature"):
+                hub_mod.validate_gcode_line(line)
+
+
 if __name__ == "__main__":
     unittest.main()

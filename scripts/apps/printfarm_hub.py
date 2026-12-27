@@ -87,6 +87,9 @@ PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # pictures at the same time, but only one for each AI phone
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
+BAMBU_MAX_STATE_BYTES = 1024 * 1024  # a full report has about 20 KB
+MAX_NOZZLE_C = 350.0
+MAX_BED_C = 140.0
 BAMBU_CANCELLED = 0x0300400C  # print_error after someone stopped the print
 AI_LONGEST_INTERVAL_SEC = 60.0  # while everything is calm; a longer AI_CHECK_INTERVAL_SEC stays as it is
 AI_ANSWER_SEC = 65.0  # a vision model on a phone needs its time (VLM_TIMEOUT_SEC is at most 60)
@@ -826,6 +829,13 @@ def validate_gcode_line(raw_line: str) -> str:
     cmd_head = line.split()[0].upper()
     if cmd_head not in _ALLOWED_GCODE_COMMANDS:
         raise ValueError(f"G-code command '{cmd_head}' is not in the safe command allowlist")
+    limit = {"M104": MAX_NOZZLE_C, "M109": MAX_NOZZLE_C, "M140": MAX_BED_C, "M190": MAX_BED_C}.get(cmd_head)
+    for word in re.findall(r"[SR]\s*([^A-DF-Z\s]*)", line.upper().partition(" ")[2]) if limit else ():
+        try:
+            value = float(word)
+        except ValueError:
+            raise ValueError(f"'{line}' has no readable temperature") from None
+        _validate_temp(value, name="nozzle" if limit == MAX_NOZZLE_C else "bed", max_c=limit)
     return line
 
 
@@ -2121,10 +2131,10 @@ def bambu_build_mqtt_command(
     if act == "preheat":
         lines: list[str] = []
         if p.get("nozzle") is not None:
-            nozzle = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+            nozzle = _validate_temp(p["nozzle"], name="nozzle", max_c=MAX_NOZZLE_C)
             lines.append(f"M104 S{nozzle}")
         if p.get("bed") is not None:
-            bed = _validate_temp(p["bed"], name="bed", max_c=140.0)
+            bed = _validate_temp(p["bed"], name="bed", max_c=MAX_BED_C)
             lines.append(f"M140 S{bed}")
         if not lines:
             lines = ["M104 S200", "M140 S60"]
@@ -2218,10 +2228,10 @@ def bambu_parse_report(report: dict[str, Any], *, cancelled: bool = False) -> di
                 continue
             uid = str(unit.get("id", "0"))
             for tray in unit.get("tray") or []:
-                if isinstance(tray, dict) and tray.get("tray_type"):
+                if isinstance(tray, dict) and tray.get("tray_type") and len(ams_slots) < 64:
                     ams_slots.append(
                         {
-                            "slot": f"AMS{uid}-{tray.get('id', '?')}",
+                            "slot": f"AMS{uid}-{tray.get('id', '?')}"[:16],
                             "material": str(tray.get("tray_type", "")).upper()[:24],
                             "color": str(tray.get("tray_color", ""))[:12],
                             "remain_pct": _safe_int(tray.get("remain")),
@@ -2276,6 +2286,16 @@ class _ImplicitFTPTLS(ftplib.FTP_TLS):
         self.file = self.sock.makefile("r", encoding=self.encoding)
         self.welcome = self.getresp()
         return self.welcome
+
+    def getmultiline(self) -> str:
+        self._lines = 0
+        return super().getmultiline()  # type: ignore[misc]
+
+    def getline(self) -> str:
+        self._lines += 1
+        if self._lines > 200:
+            raise OSError("the printer sends more than an answer")
+        return super().getline()  # type: ignore[misc]
 
     def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
@@ -2408,6 +2428,7 @@ class _BambuSession:
         self._lock = threading.Lock()
         self._conn: _BambuMqtt | None = None
         self._state: dict[str, Any] = {}
+        self._received = 0  # bytes since the size of the state was last looked at
         self._next_pushall = 0.0
         self._cancelled = False
         self._forgotten = False
@@ -2493,6 +2514,11 @@ class _BambuSession:
             active = {"PREPARE", "SLICING", "RUNNING", "PAUSE"}
             was_active = self._state.get("gcode_state") in active
             _merge_bambu_report(self._state, report["print"])
+            self._received += len(pkt["payload"])
+            if self._received > BAMBU_MAX_STATE_BYTES:
+                self._received = 0
+                if len(json.dumps(self._state)) > BAMBU_MAX_STATE_BYTES:
+                    raise OSError("the printer reports far more than a printer has to say")
             if not was_active and self._state.get("gcode_state") in active:
                 self._cancelled = False  # a new print
             if _safe_int(report["print"].get("print_error")) == BAMBU_CANCELLED:
@@ -2880,6 +2906,8 @@ def _tcp_command_session_live(host: str, port: int, commands: list[str], timeout
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > 64 * 1024:
+                    raise OSError("the printer sends more than an answer")
                 if b"ok\r\n" in buf or b"ok\n" in buf:
                     break
             responses.append(buf.decode("utf-8", errors="replace"))
@@ -3246,9 +3274,9 @@ class MoonrakerDriver(BaseDriver):
         elif act == "preheat":
             lines: list[str] = []
             if p.get("nozzle") is not None:
-                lines.append(f"M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+                lines.append(f"M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=MAX_NOZZLE_C)}")
             if p.get("bed") is not None:
-                lines.append(f"M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+                lines.append(f"M140 S{_validate_temp(p['bed'], name='bed', max_c=MAX_BED_C)}")
             if not lines:
                 lines = ["M104 S200", "M140 S60"]
             ok, code, txt = self.hub._http_call(
@@ -3407,7 +3435,7 @@ class OctoPrintDriver(BaseDriver):
             overall_ok = True
             last_code = 200
             if p.get("nozzle") is not None:
-                nt = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+                nt = _validate_temp(p["nozzle"], name="nozzle", max_c=MAX_NOZZLE_C)
                 ok1, c1, t1 = self.hub._http_call(
                     f"{base}/api/printer/tool",
                     method="POST",
@@ -3418,7 +3446,7 @@ class OctoPrintDriver(BaseDriver):
                 last_code = c1
                 details.append(f"tool:{c1}")
             if p.get("bed") is not None:
-                bt = _validate_temp(p["bed"], name="bed", max_c=140.0)
+                bt = _validate_temp(p["bed"], name="bed", max_c=MAX_BED_C)
                 ok2, c2, t2 = self.hub._http_call(
                     f"{base}/api/printer/bed",
                     method="POST",
@@ -4139,9 +4167,9 @@ class FlashForgeDriver(BaseDriver):
             cmds.append("~G28")
         elif act == "preheat":
             if p.get("nozzle") is not None:
-                cmds.append(f"~M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+                cmds.append(f"~M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=MAX_NOZZLE_C)}")
             if p.get("bed") is not None:
-                cmds.append(f"~M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+                cmds.append(f"~M140 S{_validate_temp(p['bed'], name='bed', max_c=MAX_BED_C)}")
             if len(cmds) == 1:
                 cmds.extend(["~M104 S200", "~M140 S60"])
         elif act == "gcode":
@@ -4397,8 +4425,8 @@ class DuetRrfDriver(BaseDriver):
         elif act == "home":
             gcode = "G28"
         elif act == "preheat":
-            nozzle = _validate_temp(p.get("nozzle", 200), name="nozzle", max_c=350.0)
-            bed = _validate_temp(p.get("bed", 60), name="bed", max_c=140.0)
+            nozzle = _validate_temp(p.get("nozzle", 200), name="nozzle", max_c=MAX_NOZZLE_C)
+            bed = _validate_temp(p.get("bed", 60), name="bed", max_c=MAX_BED_C)
             gcode = f"M104 S{nozzle}\nM140 S{bed}"
         elif act == "gcode":
             gcode = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
