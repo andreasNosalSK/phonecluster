@@ -17,7 +17,7 @@
     "arm64",
     "amd64"
   ],
-  "min_ram_mb": 192,
+  "min_ram_mb": 256,
   "max_ram_mb": 768,
   "max_cpus": 1.0,
   "thermal_pausable": false,
@@ -41,7 +41,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/matter-js/python-matter-server:8.1.2",
+      "image": "ghcr.io/matter-js/matterjs-server:1.6.2",
       "network_mode": "host",
       "cap_drop": [
         "ALL"
