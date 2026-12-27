@@ -31,7 +31,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "shlink": ("INITIAL_API_KEY",),
     "minecraft-bedrock": (),
     "steam-barotrauma": (),
-    "steam-palworld": (),
+    "steam-palworld": ("PALWORLD_ADMIN_PASSWORD",),
     "wikijs": (),
     "whoami": (),
     "go-httpbin": (),

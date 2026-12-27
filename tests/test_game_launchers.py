@@ -11,6 +11,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 APPS_DIR = Path(__file__).resolve().parent.parent / "scripts" / "apps"
 
@@ -30,6 +34,30 @@ for line in sys.stdin:
         save()
 while True:
     signal.pause()
+"""
+
+# Like Palworld: only its REST API saves, with the admin password from its settings; Ctrl-C just ends it.
+PALWORLD = """
+import base64, http.server, os, re, signal
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+out = os.environ["STEAM_DATA"]
+ini = open(out + "/server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini").read()
+login = "Basic " + base64.b64encode(("admin:" + re.search('AdminPassword="(.+?)"', ini).group(1)).encode()).decode()
+assert "RESTAPIEnabled=True" in ini and "PALWORLD_ADMIN_PASSWORD" not in os.environ
+class Api(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        good = self.path == "/v1/api/save" and self.headers["Authorization"] == login
+        if good:
+            open(out + "/saved", "w").close()
+        self.send_response(200 if good else 401)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", int(re.search("RESTAPIPort=([0-9]+)", ini).group(1))), Api)
+with open(out + "/starting", "w") as fh:
+    fh.write(str(os.getpid()))
+os.rename(out + "/starting", out + "/started")
+server.serve_forever()
 """
 
 
@@ -80,6 +108,25 @@ class TestSteamLaunchers(unittest.TestCase):
                 self.stop_running_game("steamcmd_server.sh", app_id, "start.sh", saves_on)
                 for name in ("started", "saved"):
                     (self.data / name).unlink()
+
+    def test_palworld_is_told_to_save_through_its_own_api(self) -> None:
+        (self.tmp / "palworld.py").write_text(PALWORLD, encoding="utf-8")
+        self.script("data/server/start.sh", f'"{sys.executable}" "{self.tmp}/palworld.py"\n')
+        ini = self.data / "server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini"
+        ini.parent.mkdir(parents=True)
+        for settings, password in (("Exp=2,RESTAPIPort=%d", "drawn-by-lot"), ('AdminPassword="",RESTAPIEnabled=False,RESTAPIPort=%d', "drawn-by-lot"),
+                                   ('AdminPassword="my own",RESTAPIPort=%d,RESTAPIEnabled=True', "my own")):
+            with self.subTest(settings), mock.patch.dict(os.environ, {"PALWORLD_ADMIN_PASSWORD": "drawn-by-lot"}):
+                ini.write_text(f"[/Script/Pal.PalGameWorldSettings]\nOptionSettings=({settings % free_port()})\n", encoding="utf-8")
+                self.stop_running_game("steamcmd_server.sh", "2394010", "start.sh", "")
+                self.assertIn(f'AdminPassword="{password}"', ini.read_text(encoding="utf-8"))
+                for name in ("started", "saved"):
+                    (self.data / name).unlink()
+        self.script("data/server/start.sh", "exit 0\n")
+        ini.write_text("\n", encoding="utf-8")  # what the game leaves after its first start
+        subprocess.run(["sh", str(APPS_DIR / "steamcmd_server.sh")], env={**self.env("2394010", "start.sh"), "PALWORLD_ADMIN_PASSWORD": "x1"},
+                       capture_output=True, timeout=30)
+        self.assertIn('OptionSettings=(AdminPassword="x1",RESTAPIEnabled=True)', ini.read_text(encoding="utf-8"))
 
     def test_project_zomboid_gets_its_first_password_from_us(self) -> None:
         self.script("data/server/start.sh", f'read -r a; read -r b; echo "$a $b" > "{self.tmp}/asked"; echo "[$ZOMBOID_ADMIN_PASSWORD]"\n')

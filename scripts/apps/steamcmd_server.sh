@@ -106,13 +106,37 @@ case "${APP_ID}" in  # these save only when told so on their console
   380870) STOP_COMMAND=quit ;;   # Project Zomboid
   1169370) STOP_COMMAND=stop ;;  # Necesse: Ctrl-C ends it without saving
 esac
+# Palworld saves on no signal, only through its REST API. That needs the admin password from its settings, and
+# answers inside this container only (no port of it is published).
+PAL_INI="${DATA}/server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini"
+palworld_settings() {
+  case "${PALWORLD_ADMIN_PASSWORD:-}" in ""|*[!A-Za-z0-9._-]*) return 0 ;; esac
+  mkdir -p "${PAL_INI%/*}"
+  grep -q 'OptionSettings=(' "${PAL_INI}" 2>/dev/null ||
+    printf '[/Script/Pal.PalGameWorldSettings]\nOptionSettings=(RESTAPIEnabled=False)\n' >> "${PAL_INI}"
+  ( umask 077; sed -f /dev/stdin "${PAL_INI}" > "${PAL_INI}.tmp" ) <<EOF
+s/RESTAPIEnabled=[Ff]alse/RESTAPIEnabled=True/
+/RESTAPIEnabled=/!s/OptionSettings=(/&RESTAPIEnabled=True,/
+s/AdminPassword=""/AdminPassword="${PALWORLD_ADMIN_PASSWORD}"/
+/AdminPassword=/!s/OptionSettings=(/&AdminPassword="${PALWORLD_ADMIN_PASSWORD}",/
+EOF
+  mv -f "${PAL_INI}.tmp" "${PAL_INI}"
+}
+palworld_save() {
+  port="$(sed -n 's/.*RESTAPIPort=\([0-9]*\).*/\1/p' "${PAL_INI}")"
+  sed -n 's/.*AdminPassword="\([^"]*\)".*/user = "admin:\1"/p' "${PAL_INI}" |
+    curl -fsS -m 20 -K - -X POST -d '' "http://127.0.0.1:${port:-8212}/v1/api/save"
+}
+
 stop_server() {
   trap '' TERM INT
   [ -n "${SERVER}" ] || exit 0
   echo "phonecluster: stopping the game so that it can save."
+  [ "${APP_ID}" != 2394010 ] || palworld_save ||
+    echo "phonecluster: Palworld did not save when asked. What happened since its last autosave (30 seconds) may be lost."
   case "${APP_ID}" in
     380870|1169370) echo "${STOP_COMMAND}" >&3 ;;
-    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Satisfactory, Palworld
+    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Satisfactory. Palworld only stops
     232130|343050|896660|1690800|2394010) kill -s INT -- "-${SERVER}" 2>/dev/null || true ;;
     *) kill -s TERM -- "-${SERVER}" 2>/dev/null || true ;;
   esac
@@ -121,6 +145,8 @@ stop_server() {
 }
 trap stop_server TERM INT
 
+[ "${APP_ID}" != 2394010 ] || palworld_settings
+unset PALWORLD_ADMIN_PASSWORD
 if [ -n "${STOP_COMMAND}" ]; then
   PIPES="$(mktemp -d)"
   mkfifo "${PIPES}/console"
