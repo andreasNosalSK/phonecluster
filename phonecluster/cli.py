@@ -7829,7 +7829,7 @@ def _master_restore(args: argparse.Namespace) -> int:
     cfg, mgr = ctrl.config, ctrl.offsite
     if secret:
         ctrl.secrets_store.set_secret(S3_SECRET_NAME, secret)
-    print("Settings restored. " + (f"The previous ones are in {done['previous']}." if phones or here else ""))
+    print("Settings restored." + (f" The previous ones are in {done['previous']}." if phones or here else ""))
     try:
         pubkey = str(ensure_master_ssh_key()["public_key"])
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
@@ -7865,7 +7865,7 @@ def _restore_next_steps(ctrl: Any, mgr: Any, done: dict[str, Any], *, accepted: 
         steps.append(f"The old Master had the address {done['old_address']}, this one has {address}. Change it wherever you entered "
                      "it: DNS names, port forwarding in the router, bookmarks, apps on your computers")
     if problem:
-        steps.append(f"New offsite copies do not work yet: {problem}. Check with: pc backup offsite test")
+        steps.append(f"New offsite copies do not work yet. Check with: pc backup offsite test\n     {problem}")
     elif not mgr.policy().configured:
         steps.append("Set up offsite copies again: pc backup offsite config --help")
     master = next((n.id for n in cfg.nodes if n.role == "master"), "")

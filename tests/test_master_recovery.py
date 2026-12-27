@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -19,8 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from phonecluster.auth import build_signed_auth_headers  # noqa: E402
 from phonecluster import attention, cli, doctor  # noqa: E402
+from phonecluster.backup_offsite import OffsiteManager, key_to_text  # noqa: E402
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, load_config, save_config  # noqa: E402
 from phonecluster.master import MasterController  # noqa: E402
+from phonecluster.state_vault import create_master_state_snapshot  # noqa: E402
 from phonecluster.worker import WorkerHTTPServer, WorkerState  # noqa: E402
 
 TOKEN = "tok-12345678"
@@ -241,6 +244,163 @@ class TwoMasterTests(PhoneFixture):
                     mock.patch.object(ctrl.alerts, "_stop_event", stop):
                 ctrl.alerts._deadman_loop()
             self.assertEqual(ping.call_count, pings)
+
+
+class RestoreTests(PhoneFixture):
+    """`pc master restore` on an empty machine, with nothing but the folder of copies and the key."""
+
+    KEY = bytes(range(32))
+    PRIVATE = {
+        "old/cron.json": '{"enabled": true, "jobs": []}',
+        "home/.phonecluster/secrets.vault": "vault",
+        "home/.phonecluster/secrets.key": "s" * 32,
+        "home/.phonecluster/tls/worker-key.pem": "old identity",
+        "home/.local/share/phonecluster/tls/ingress-ca/ca-key.pem": "ca key",
+        "home/.local/share/phonecluster/tls/ingress-ca/ca-cert.pem": "ca cert",
+        "home/.ssh/known_hosts": "192.0.2.21 ssh-ed25519 AAAA\n",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(self.dir.name)
+        self.usb = self.root / "home" / "drive" / "phonecluster"
+        self.usb.mkdir(parents=True)
+        self.key_text = self.root / "key.txt"
+        self.key_text.write_text(key_to_text(self.KEY) + "\n")
+        env = mock.patch.dict(os.environ, {"HOME": str(self.root / "home"), "PHONECLUSTER_INGRESS_CA_DIR": ""})
+        env.start()
+        self.addCleanup(mock.patch.stopall)
+        for target, value in {
+            "phonecluster.cli._dashboard_service": mock.Mock(return_value=True),
+            "phonecluster.onboard.ensure_master_ssh_key": lambda: {"public_key": "ssh-ed25519 AAAAnew pi@new"},
+            "phonecluster.state_vault._default_repo_root": lambda: self.root / "repo",
+            "phonecluster.master_recovery.Mastership._post": self.post,
+            "phonecluster.offsite_targets.mount_problem": lambda *_a: "",
+        }.items():
+            mock.patch(target, value).start()
+        mock.patch.dict(OffsiteManager.__init__.__kwdefaults__, {"mount_check": lambda *_a: ""}).start()
+        self.service = cli._dashboard_service
+        self.a, self.b = self.phone("a"), self.phone("b")
+        self.off: set[str] = set()
+        self.claims: list[tuple[str, dict]] = []
+        for rel, text in self.PRIVATE.items():
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.old = self.config("old", ClusterConfig(
+            cluster_name="home", auth_token=TOKEN, app_secret_key="k" * 40,
+            nodes=[NodeConfig(id="node0", host="192.0.2.10", role="master"), *(
+                NodeConfig(id=p.state.node_id, host="127.0.0.1", worker_port=p.server_address[1], legacy_http=True)
+                for p in (self.a, self.b))]))
+        self.old.parent.joinpath("apps_state.json").write_text(json.dumps(
+            {"apps": {"notes": {"node_id": "a", "installation_id": "i" * 32}}}))
+
+    def config(self, name: str, cfg: ClusterConfig) -> Path:
+        path = self.root / name / "cluster.json"
+        path.parent.mkdir(exist_ok=True)
+        cfg.auto_update.backup_key_file = str(self.root / "backup.key") if name == "old" else ""
+        cfg.backups = {"offsite": {"type": "local_dir", "path": str(self.usb)}} if name == "old" else {}
+        cfg.auto_update.extra_backup_roots = [str(self.usb.parent)] if name == "old" else []
+        save_config(cfg, path)
+        return path
+
+    def post(self, node: NodeConfig, payload: dict, timeout: float) -> tuple[int, dict]:
+        srv = {"a": self.a, "b": self.b}.get(node.id)
+        if srv is None or node.id in self.off:
+            return 0, {"error": "no route"}
+        self.claims.append((node.id, payload))
+        return self.ask(srv, "/master/claim", payload, term=payload["term"])
+
+    def store(self, *, whole: bool = True) -> Path:
+        """What the running old Master stores by itself."""
+        (self.root / "backup.key").write_bytes(self.KEY)
+        (self.root / "backup.key").chmod(0o600)
+        ctrl = MasterController(load_config(self.old))
+        ctrl.app_backups._config_path = self.old
+        before = set(self.usb.iterdir())
+        real = create_master_state_snapshot
+        with mock.patch("phonecluster.backup_offsite.create_master_state_snapshot",
+                        side_effect=lambda **k: real(**{**k, "private_home": k["private_home"] if whole else None})):
+            res = OffsiteManager(ctrl, run_async=False).push()
+        self.assertTrue(res["ok"], res)
+        return (set(self.usb.iterdir()) - before).pop()
+
+    def restore(self, *more: str, home: str = "home2", stdin: str = "") -> tuple[int, str]:
+        if not (self.root / "new").exists():
+            self.config("new", ClusterConfig(cluster_name="fresh", auth_token="another-token-1", nodes=[
+                NodeConfig(id="node0", host="192.0.2.50", role="master")]))
+        (self.root / home).mkdir(exist_ok=True)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": str(self.root / home)}), mock.patch("sys.stdin", io.StringIO(stdin)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = cli.main(["--config", str(self.root / "new" / "cluster.json"), "master", "restore", "--address", "192.0.2.50",
+                             *(more or ("--from", str(self.usb.parent), "--key-file", str(self.key_text)))])
+        return code, out.getvalue()
+
+    def test_a_new_machine_becomes_the_master(self) -> None:
+        self.store()
+        self.off = {"b"}
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)
+        self.assertIn("2 phones, 1 apps", out)
+        self.assertIn("a: OK", out)
+        self.assertIn("b: OFF", out)
+        self.assertIn("192.0.2.10, this one has 192.0.2.50", out)
+        cfg = load_config(self.root / "new" / "cluster.json")
+        self.assertEqual((cfg.auth_token, cfg.app_secret_key, cfg.nodes[0].host), (TOKEN, "k" * 40, "192.0.2.50"))
+        self.assertGreater(cfg.master_term, 0)
+        self.assertEqual(self.a.state.master_term, cfg.master_term)
+        self.assertEqual(self.claims[-1][1]["ssh_pubkey"], "ssh-ed25519 AAAAnew pi@new")
+        for rel, text in self.PRIVATE.items():
+            path = self.root / rel.replace("old/", "new/").replace("home/", "home2/")
+            self.assertEqual(path.read_text(), text, rel)
+            if "key" in path.name or "vault" in path.name:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600, rel)
+        self.assertIn("notes", json.loads((self.root / "new" / "apps_state.json").read_text())["apps"])
+        self.assertEqual(Path(cfg.auto_update.backup_key_file).read_bytes(), self.KEY)
+        self.assertEqual([c.args[0] for c in self.service.call_args_list], ["stop", "start"])
+
+    def test_the_key_is_checked_before_anything_changes(self) -> None:
+        self.store()
+        for text, says in ((key_to_text(b"x" * 32), "another backup key"), ("ABCD EFGH", "typing mistake")):
+            code, out = self.restore("--from", str(self.usb), stdin=text + "\n")
+            self.assertEqual(code, 1)
+            self.assertIn(says, out)
+        self.assertEqual(load_config(self.root / "new" / "cluster.json").cluster_name, "fresh")
+        self.service.assert_not_called()
+        self.assertEqual(self.claims, [])
+
+    def test_a_cluster_that_is_there_is_not_replaced_by_accident(self) -> None:
+        self.store()
+        self.assertEqual(self.restore()[0], 0)
+        path = self.root / "new" / "cluster.json"
+        before = path.read_bytes()
+        code, out = self.restore()
+        self.assertEqual((code, path.read_bytes()), (1, before))
+        self.assertIn("already the Master of this cluster: 2 phones (a, b), 1 apps", out)
+        code, out = self.restore("--from", str(self.usb), "--key-file", str(self.key_text), "--replace-cluster")
+        self.assertEqual(code, 0, out)
+        kept = [p for p in path.parent.glob("before-settings-*") if (p / "cluster.json").exists()
+                and (p / "cluster.json").read_bytes() == before]
+        self.assertTrue(kept, "the settings that were replaced are gone")
+
+    def test_an_interrupted_restore_is_simply_repeated(self) -> None:
+        self.store()
+        with mock.patch("phonecluster.backup_offsite.save_config", side_effect=OSError("power cut")):
+            self.assertEqual(self.restore()[0], 1)
+        self.assertEqual(load_config(self.root / "new" / "cluster.json").cluster_name, "fresh")
+        self.assertEqual(self.claims, [])
+        code, out = self.restore("--from", str(self.usb), "--key-file", str(self.key_text), "--replace-cluster")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.a.state.master_term, load_config(self.root / "new" / "cluster.json").master_term)
+
+    def test_a_copy_from_an_older_version_says_what_is_not_in_it(self) -> None:
+        self.store(whole=False)
+        code, out = self.restore()
+        self.assertEqual(code, 0, out)
+        self.assertIn("made by an older PhoneCluster", out)
+        self.assertEqual(load_config(self.root / "new" / "cluster.json").auth_token, TOKEN)
+        self.assertFalse((self.root / "home2" / ".phonecluster" / "secrets.vault").exists())
 
 
 if __name__ == "__main__":
