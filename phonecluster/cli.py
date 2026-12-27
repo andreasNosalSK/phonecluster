@@ -3029,7 +3029,7 @@ def _cmd_ssh(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
             return 0
-        print(f"Wrote SSH config ({res.get('host_count', 0)} host(s)) to {res['config_path']} (mode 0600).")
+        print(f"Wrote SSH config ({len(res['hosts_written'])} host(s)) to {res['path']} (mode 0600).")
         if res.get("warning"):
             print(f"Warning: {res['warning']}", file=sys.stderr)
         return 0

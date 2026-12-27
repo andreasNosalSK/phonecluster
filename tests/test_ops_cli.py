@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -23,7 +24,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
+from phonecluster import cli
 from phonecluster.backup_verify import (
     sync_backups_offsite,
     verify_backup_archive,
@@ -41,7 +44,14 @@ from phonecluster.bench import (
     run_transport_bench,
     save_bench_summary,
 )
-from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, TransportConfig
+from phonecluster.config import (
+    ClusterConfig,
+    NodeConfig,
+    SafetyConfig,
+    TransportConfig,
+    create_default_config,
+    save_config,
+)
 from phonecluster.log_stream import (
     ClusterLogStream,
     SSEClientLimiter,
@@ -598,6 +608,14 @@ class TestSSHHelper(unittest.TestCase):
         self.assertIn("/data/local/linux/debian13", remote)
         self.assertNotIn("sudo", remote)
         self.assertIn("chroot", remote)
+
+    def test_the_ssh_config_command_says_what_it_wrote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            save_config(create_default_config(master_host="192.0.2.10", worker_hosts=["192.0.2.11"]), Path(tmp) / "cluster.json")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"HOME": tmp}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["--config", str(Path(tmp) / "cluster.json"), "ssh", "--write-ssh-config"]), 0)
+            self.assertRegex(out.getvalue(), r"Wrote SSH config \(\d host\(s\)\) to .*config\.d/phonecluster")
 
     def test_write_ssh_config_perms_include_warning_and_symlink_rejection(self) -> None:
         ctrl = _make_dual_plane_controller()
