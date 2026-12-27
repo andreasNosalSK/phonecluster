@@ -18,7 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from phonecluster.auth import build_signed_auth_headers  # noqa: E402
-from phonecluster import attention, cli  # noqa: E402
+from phonecluster import attention, cli, doctor  # noqa: E402
 from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, load_config, save_config  # noqa: E402
 from phonecluster.master import MasterController  # noqa: E402
 from phonecluster.worker import WorkerHTTPServer, WorkerState  # noqa: E402
@@ -177,6 +177,7 @@ class TwoMasterTests(PhoneFixture):
         # It stays quiet after a restart too, even while no phone can be asked.
         again = self.open(Path(self.dir.name) / "old" / "cluster.json")
         self.assertTrue(again.mastership.superseded())
+        self.assertEqual(doctor._master_copy_checks(again.config)[0].name, "This Master")
         items = attention.gather(again, radios_view=lambda _c: {}, remote_view=lambda _c: {})
         self.assertEqual(items[0]["id"], "replaced", items)
 

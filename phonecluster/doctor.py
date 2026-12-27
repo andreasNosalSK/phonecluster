@@ -219,8 +219,13 @@ def _master_copy_checks(cfg: ClusterConfig) -> list[CheckResult]:
     from .attention import settings_copy_problem
 
     name = "Copy of This Master"
+    ctrl = MasterController(cfg)
+    if ctrl.mastership.superseded():
+        return [CheckResult("This Master", "fail", "Another Master has taken over these phones. This one no longer controls them, "
+                            "and its schedules, alerts and offsite copies are paused",
+                            "Turn it off. Only if it should be in charge again, run: pc master takeover")]
     try:
-        st = MasterController(cfg).offsite.status()
+        st = ctrl.offsite.status()
     except (OSError, ValueError, RuntimeError) as exc:
         return [CheckResult(name, "warn", f"Cannot be checked: {exc}")]
     if st["policy_error"]:

@@ -75,17 +75,19 @@ class Mastership:
 
     def superseded(self) -> bool:
         """Whether a phone has proven that another Master is in charge now."""
-        if self._taken is None:
-            self._taken = 0
+        taken = self._taken
+        if taken is None:
+            taken = 0
             path = self._config_path().parent / SUPERSEDED_FILENAME
             try:
                 if not path.is_symlink():
-                    self._taken = int(json.loads(path.read_text(encoding="utf-8"))["term"])
+                    taken = int(json.loads(path.read_text(encoding="utf-8"))["term"])
             except FileNotFoundError:
                 pass
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 LOG.warning("Cannot read %s: %s", path, exc)
-        return self._taken > self.controller.config.master_term
+            self._taken = taken  # only now: the phones are asked side by side
+        return taken > self.controller.config.master_term
 
     def refused(self, code: int, raw: str) -> str:
         """Reads the answer of a phone that belongs to another Master. Returns the text for people, or ''."""
