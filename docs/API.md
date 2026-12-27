@@ -148,6 +148,11 @@ Live policy push from the Master (`pc push-config`). Every field is optional:
 ```
 The response confirms `node_id`, `updated`, and `persisted`, plus the effective `require_worker_tls`. A worker that serves no TLS certificate keeps accepting plain HTTP, reports `"require_worker_tls": false`, and adds a `tls_warning`.
 
+### `POST /master/claim` *(Auth required)*
+Tells the phone which Master is in charge: `{"node_id", "term", "recovery_hash", "seal"}`, and from a Master at a new
+address also `proof` and `ssh_pubkey`. The phone keeps the highest `term`. A signed request with a lower
+`X-PhoneCluster-Term` gets `409` with `superseded_by_term` and `seal`. The dashboard does this by itself.
+
 ### `POST /config/thermal` *(Auth required)*
 Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_running_at_c`) with enforced hysteresis (`resume_temp_c <= block_temp_c - 1.0`, `block_temp_c <= pause_running_at_c <= 95.0`), persists across restarts in `~/.phonecluster/thermal.json`, and immediately applies to the active thermal auto-pause monitor.
 

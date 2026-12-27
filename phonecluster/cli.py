@@ -7102,7 +7102,7 @@ def _cmd_backup_offsite(args: argparse.Namespace) -> int:
         print(f"{res['app']}: fetched and checked ({res['snapshot_id']})")
         if res["extracted_to"]:
             print(f"  Unpacked into {res['extracted_to']}. Copy it to the phone as described in the Setup Guide, "
-                  "\"Recovery on a new Master\".")
+                  "\"Without a copy of the settings\".")
         elif res["restorable"]:
             print(f"  Bring the app back once its old phone is off: "
                   f"pc failover restore {res['app']} --to <phone> --snapshot {res['snapshot_id']}")

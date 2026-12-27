@@ -372,7 +372,11 @@ PhoneCluster's opt-in auto-updater (`phonecluster/autoupdate.py` + `phonecluster
 - **Restoring keeps its checks.** Each name carries a keyed tag over the app, snapshot and installation. Only a copy whose tag matches the installation this Master has on record can be used by `pc failover restore`, after its own test restore.
 - **Credentials:** the S3 secret is in the encrypted secret store, `cluster.json` only names it (`secret://backup-offsite-s3`), and a secret written there by mistake is refused. Give the access key rights for that one bucket only.
 - **Connections:** S3 over HTTPS with certificate check, no redirects, no link-local or metadata addresses, and plain HTTP only if you allow it and only to private addresses. SFTP with keys only and strict host key checking.
-- **`--include-settings on`** also stores `cluster.json`, which holds the tokens of all phones. It is encrypted, but then the backup key alone protects control over your cluster. That is why it is off by default.
+- **The Master's settings go along** unless you turn that off (`--include-settings off`): `cluster.json` with the tokens of all phones, stored secrets, the certificate authority's key and the Master's certificates. They only ever leave encrypted, but copy and backup key together are full control over your cluster. Keep them in different places. Your private SSH keys are never included.
+
+### A replaced Master
+
+After `pc master restore` ([how to](SETUP_GUIDE.md#the-master-broke)) or `pc master takeover` every phone remembers a number that says which Master is in charge, also across restarts, and answers a Master with a lower one with `409`. The old Master then stops its schedules, failover, alerts and offsite copies. It believes this only with a proof that the new Master holds the same `app_secret_key`, so one manipulated phone cannot switch it off. A phone that only accepts the old Master's address (`enforce_worker_source_ip`) accepts a new address once, for a signed request that also carries a secret derived for this phone.
 
 ---
 
