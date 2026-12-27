@@ -829,3 +829,13 @@ echo "Sync complete! Verify the whole cluster and its encryption with:"
 echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} status"
 echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} tls status --probe"
 echo "(A running dashboard picks up new certificate pins after 'Reload Config from Disk'.)"
+
+# A dashboard service keeps the code it was started with, and failover and scheduled backups run in there.
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet phonecluster-dashboard 2>/dev/null; then
+  DASHBOARD_SINCE="$(TZ=UTC systemctl show phonecluster-dashboard -p ActiveEnterTimestamp --value 2>/dev/null || true)"
+  if [[ -n "${DASHBOARD_SINCE}" && -n "$(find "${MODULE_ROOT}/phonecluster" -name '*.py' -newermt "${DASHBOARD_SINCE}" -print -quit 2>/dev/null)" ]]; then
+    echo
+    echo "The dashboard still runs the code from before the update, also for failover and backups. Restart it:"
+    echo "  sudo systemctl restart phonecluster-dashboard"
+  fi
+fi

@@ -1,0 +1,51 @@
+name: Whole cluster
+
+# Takes a real cluster of one Master and three phones, each a container with its own init system, SSH server and
+# address, through its whole life: install, pair, deploy, back up, upgrade, power and network failures, update, removal.
+# See tests/e2e_cluster.py for what is real there and what is not.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "phonecluster/**"
+      - "scripts/**"
+      - "install.sh"
+      - "tests/e2e*"
+      - "tests/e2e*/**"
+      - ".github/workflows/e2e.yml"
+  schedule:
+    - cron: "15 3 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cluster:
+    name: Whole cluster in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # the update phase starts from an older commit
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Let five systemd and OpenRC machines watch their files
+        run: sudo sysctl fs.inotify.max_user_instances=1024
+      - name: Run the whole life of a cluster
+        run: python3 tests/e2e_cluster.py --engine docker --logs "$RUNNER_TEMP/e2e"
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: ${{ runner.temp }}/e2e
+          retention-days: 7

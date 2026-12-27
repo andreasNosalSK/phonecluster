@@ -1021,6 +1021,11 @@ def select_node_for_app(
         # Determine compatible adapter for this node
         adapter = _TIER_TO_ADAPTER.get(eff_tier, "")
         tools = h.get("tools") if isinstance(h.get("tools"), dict) else {}
+        # postmarketOS, Mobian, a board: Linux without the Debian folder that a rooted Android phone has.
+        # Its programs start directly, as on Termux. (Termux itself may not be allowed to see that folder.)
+        no_debian = h.get("chroot_installed") is False and h.get("os_env") not in (None, "", "termux")
+        if adapter == "tier2_debian" and no_debian and "tier1_termux" in adapters:
+            adapter = "tier1_termux"
         podman_fallback = False
         if adapter not in adapters:
             # Allow Tier 3 nodes with Debian/Linux host to fall back to tier2_debian if declared

@@ -1,0 +1,41 @@
+#!/bin/sh
+# First process of a machine in tests/e2e_cluster.py: gives it sensors and a network, then starts its system.
+set -eu
+
+# Sensors of its own, so that the laptop's battery or a hot CPU cannot change what the cluster does.
+mount -t tmpfs sensors /sys/class/power_supply
+mount -t tmpfs sensors /sys/class/thermal
+mkdir /sys/class/thermal/thermal_zone0
+echo cpu-thermal > /sys/class/thermal/thermal_zone0/type
+echo 31000 > /sys/class/thermal/thermal_zone0/temp
+if [ -n "${E2E_BATTERY:-}" ]; then
+  mkdir /sys/class/power_supply/battery
+  cd /sys/class/power_supply/battery
+  echo Battery > type
+  echo "$E2E_BATTERY" > capacity
+  echo Charging > status
+  echo Good > health
+  echo 280 > temp
+  echo 3900000 > voltage_now
+  cd /
+fi
+
+if [ -z "${E2E_GATEWAY:-}" ]; then
+  # This is `internet`: web server, image registry and the owner's laptop. It refuses to pass anything on.
+  echo 1 > /proc/sys/net/ipv4/ip_forward
+  iptables -A FORWARD -i eth0 -o eth0 -j REJECT
+  mkdir -p /srv/www /run/e2e
+  dockerd > /var/log/dockerd.log 2>&1 &
+  docker-registry serve /srv/registry.yml > /var/log/registry.log 2>&1 &
+  exec python3 -m http.server 80 --directory /srv/www > /var/log/www.log 2>&1
+fi
+
+ip route replace default via "$E2E_GATEWAY"
+if [ -d /etc/runlevels ]; then
+  # OpenRC leaves the first process in the topmost control group, where a container cannot have limits then.
+  mkdir -p /sys/fs/cgroup/init
+  echo 1 > /sys/fs/cgroup/init/cgroup.procs
+  sed 's/^/+/; s/ / +/g' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control
+fi
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+exec /sbin/init

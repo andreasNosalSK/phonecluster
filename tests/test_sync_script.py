@@ -177,6 +177,19 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         return [line for i in numbers for line in (f"=== Syncing 'node{i}' (worker) -> 192.0.2.{19 + i}:8022 ===",
                                                    f"restarted 192.0.2.{19 + i}")]
 
+    @unittest.skipUnless(subprocess.run(["find", ".", "-maxdepth", "0", "-newermt", "Wed 2020-01-01 10:00:00 UTC"],
+                                        capture_output=True).returncode == 0, "needs GNU find")
+    def test_a_dashboard_service_with_older_code_is_mentioned(self) -> None:
+        systemctl = self.root / "bin" / "systemctl"
+        for since, told in (("Wed 2020-01-01 10:00:00 UTC", True), ("Thu 2099-01-01 10:00:00 UTC", False)):
+            with self.subTest(since):
+                systemctl.write_text(f"#!/bin/sh\n[ \"$1\" = show ] && echo '{since}'\nexit 0\n", encoding="utf-8")
+                systemctl.chmod(0o700)
+                proc = self._start(1, {})
+                out, _err = proc.communicate(timeout=180)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual("sudo systemctl restart phonecluster-dashboard" in out, told, out)
+
     def test_output_is_in_order_and_every_certificate_is_pinned(self) -> None:
         code, lines, err = self._sync(6)
         self.assertEqual((code, err), (0, ""))

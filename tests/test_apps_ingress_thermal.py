@@ -381,6 +381,23 @@ class TestAppsIngressThermal(unittest.TestCase):
         self.assertEqual(chosen2.node.id, "n_cool_t2")
         self.assertEqual(adapter2, "tier2_debian")
 
+    def test_linux_phone_without_the_debian_folder_starts_programs_directly(self) -> None:
+        cfg = ClusterConfig(cluster_name="t", auth_token="t" * 32, nodes=[NodeConfig(id="pmos", role="worker", host="127.0.0.1", tier=2)])
+        profile = validate_profile({
+            "name": "echo", "type": "app", "preferred_tiers": [1, 2, 3],
+            "adapters": {"tier1_termux": {"start_cmd": "python3 echo.py"},
+                         "tier2_debian": {"start_cmd": "python3 /srv/echo.py"}},
+        })
+
+        def adapter_for(**health: object) -> str:
+            snap = NodeSnapshot(node=cfg.nodes[0], online=True, health={"mem_available_mb": 3000, "tier": 2, **health})
+            return select_node_for_app(profile, [snap], cfg)[1]
+
+        self.assertEqual(adapter_for(os_env="alpine-3.22.8", chroot_installed=False), "tier1_termux")
+        self.assertEqual(adapter_for(os_env="debian-13", chroot_installed=True), "tier2_debian")
+        self.assertEqual(adapter_for(os_env="termux", chroot_installed=False), "tier2_debian")
+        self.assertEqual(adapter_for(os_env="debian-13"), "tier2_debian")
+
     def test_chroot_command_escaping_and_script_requires_parsing(self) -> None:
         self.assertEqual(validate_chroot_path("/data/local/linux/debian13"), "/data/local/linux/debian13")
         for bad in ("relative/path", "/data/../etc", "/data/bad;rm", "/data/bad space"):

@@ -59,6 +59,25 @@ runs all three.
 
 All unit tests must be 100% offline-safe, keep modified files non-world-writable (`chmod go-w`, `0644` for `.py`/`.json`/`.md`, `0755` for `.sh`), and pass with zero warnings under `python3 -W error` on Python 3.9–3.13.
 
+### A whole cluster in containers
+
+`tests/e2e_cluster.py` starts one Master and three phones as containers of their own, installs PhoneCluster on them from your
+checkout the way the guides say, and takes the cluster through its life: pairing, apps, backups, upgrades, a dead phone, a
+network cut, a Master that restarts during a deploy, an update from an older version, and removing a phone. It needs Podman
+(no root) or Docker, 4 GB of free memory and about 10 minutes. Pull requests that touch the code run it too.
+
+```bash
+python3 tests/e2e_cluster.py                      # everything
+python3 tests/e2e_cluster.py --list               # the phases
+python3 tests/e2e_cluster.py failover --keep      # one phase and what it needs; leave the machines running
+python3 tests/e2e_cluster.py partition --reuse --keep   # go on with those machines
+python3 tests/e2e_cluster.py --clean              # remove them
+```
+
+It prints PASS or FAIL for every step. After a failure it names the folder with the logs; `transcript.txt` there has every
+command with its output. The top of the file says what is not real in this test. When you change what an owner sees or
+does, change or add a step.
+
 ---
 
 ## Cutting a Signed Release

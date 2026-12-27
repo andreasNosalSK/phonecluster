@@ -38,7 +38,7 @@ from .adb_setup import (
     drive_shell_setup,
     render_phone_setup_script,
 )
-from .config import load_config, normalize_host, resolve_config_path, save_config, validate_host
+from .config import ClusterConfig, NodeConfig, load_config, normalize_host, resolve_config_path, save_config, validate_host
 
 _TARGET_RE = re.compile(r"^(?:([a-z_][a-z0-9_.-]{0,31})@)?([A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]+\])$")
 _KV_RE = re.compile(r"^([a-z0-9_]{1,32})=(.{0,300})$")
@@ -221,6 +221,7 @@ class SshSetupOptions:
     dry_run: bool = False
     setup_timeout: float = 900.0
     health_timeout: float = 45.0
+    docker_timeout: float = 60.0
     verify_health: bool = True
     ssh_binary: str = ""
 
@@ -231,6 +232,13 @@ def _node_for_host(cfg: Any, host: str) -> Any:
         if n.role != "master" and tag in (n.tags or []):
             return n
     return None
+
+
+def _docker_answers(cfg: ClusterConfig, node: NodeConfig) -> bool:
+    from .master import MasterController
+
+    health = MasterController(cfg).check_node_health(node).health
+    return isinstance(health, dict) and health.get("docker_socket_accessible") is True
 
 
 def setup_linux_phone(opts: SshSetupOptions, *, say: ProgressFn = print, ssh: Optional[SshClient] = None,
@@ -388,6 +396,8 @@ def _setup(opts: SshSetupOptions, target: str, host: str, ssh: SshClient, say: P
             note("installing Docker")
             if ssh.interactive(f"{info.elevate} {docker_cmd.format(user=shlex.quote(info.user))}") != 0:
                 note("WARNING: Docker could not be installed; install it on the phone yourself")
+            elif info.init == "systemd":  # the worker started before the user was in the docker group
+                ssh.interactive(f"{info.elevate} sh -c 'systemctl restart user@$(id -u {shlex.quote(info.user)}).service'")
         else:
             note("Docker: install it on the phone yourself (no known package for this system)")
 
@@ -403,4 +413,17 @@ def _setup(opts: SshSetupOptions, target: str, host: str, ssh: SshClient, say: P
             raise AdbSetupError(f"{node.id} paired but its worker does not answer ({err or 'timeout'}).",
                                 fix=f"Run pc doctor; on the phone see ~/phonecluster/logs/worker-{node.id}.log")
         note(f"{node.id} answers over pinned TLS")
+        if opts.docker:
+            # It joined before it had Docker. The tier noted at that moment would keep Docker apps away for good.
+            deadline = time.monotonic() + opts.docker_timeout
+            while not (ready := _docker_answers(cfg, node)) and time.monotonic() < deadline:
+                sleep(1.0)
+            if ready:
+                node.tier, node.pool = 3, "docker"
+                node.tags = [t for t in node.tags if not re.fullmatch(r"tier\d", t)] + ["tier3"]
+                save_config(cfg, cfg_path)
+                note(f"{node.id} runs Docker apps (Tier 3)")
+            else:
+                note(f"WARNING: Docker does not answer on {node.id} yet, so it gets no Docker apps. Restart the phone, then "
+                     f"run it again: pc ssh-setup {target} --docker --force")
     return {"ok": True, "status": "ok", "node_id": node.id, "steps": steps, "os": info.family}
