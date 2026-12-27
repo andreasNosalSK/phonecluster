@@ -506,7 +506,8 @@ class MasterController:
         """Build replay-proof HMAC-SHA256 signed headers for Master -> Worker calls (never sends raw token on wire)."""
         with self.config_lock:
             tok = self.config.token_for_node(node)
-        return build_signed_auth_headers(tok, method=method, path=path, body=body)
+            term = self.config.master_term
+        return build_signed_auth_headers(tok, method=method, path=path, body=body, term=term)
 
     def _quarantined_ids(self) -> set[str]:
         with self.config_lock:

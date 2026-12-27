@@ -473,7 +473,8 @@ class AutoUpdateEngine:
 
         host, port = self._active_endpoint(node)
         raw_body = safe_json_dumps(payload).encode("utf-8") if payload is not None else b""
-        headers = build_signed_auth_headers(self._node_token(node), method=method, path=path, body=raw_body)
+        headers = build_signed_auth_headers(self._node_token(node), method=method, path=path, body=raw_body,
+                                            term=self.controller.config.master_term)
         if payload is not None:
             headers["Content-Type"] = "application/json"
 

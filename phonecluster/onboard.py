@@ -2936,7 +2936,7 @@ def _run_smoke_test(
 ) -> dict[str, Any]:
     """Run a strict pinned-TLS `/health` smoke test against the onboarded worker."""
     token = config.token_for_node(node)
-    headers = build_signed_auth_headers(token, method="GET", path="/health", body=b"")
+    headers = build_signed_auth_headers(token, method="GET", path="/health", body=b"", term=config.master_term)
     try:
         req = worker_request(
             node,

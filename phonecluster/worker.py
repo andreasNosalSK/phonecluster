@@ -6,6 +6,7 @@ import base64
 import collections
 import contextlib
 import functools
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -38,6 +39,7 @@ from typing import Any, Callable, Iterator
 from . import __version__ as PHONECLUSTER_VERSION, leftovers
 from .auth import (
     HMAC_AUTH_SCHEME,
+    MASTER_TERM_HEADER,
     MAX_EXEC_RESPONSE_BYTES,
     AuthRateLimiter,
     ReplayCache,
@@ -56,6 +58,7 @@ from .config import (
     NetworkHardeningConfig,
     SafetyConfig,
     format_host_port,
+    is_loopback_or_unspecified_host,
     load_config,
     normalize_host,
     save_config,
@@ -128,7 +131,7 @@ MAX_BIG_BODIES_PER_IP = 4  # requests above MAX_REQUEST_BYTES in memory at once 
 MAX_UPDATE_REQUEST_BYTES = 24 * 1024 * 1024  # 24 MiB ceiling ONLY for /update/apply & /backup/* transfers
 _MAX_HEALTH_PART_BYTES = 256 * 1024
 _MAX_JOBS_PART_BYTES = 512 * 1024
-WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore", "storage_volumes")
+WORKER_CAPABILITIES: tuple[str, ...] = ("combined_health_jobs", "app_restore", "storage_volumes", "master_claim")
 WEBHOOK_RETRY_SEC = 30
 VOLUME_SCAN_ENTRIES = 50_000  # what one request counts of the apps' files, and for how long at most
 VOLUME_SCAN_SEC = 3.0
@@ -272,6 +275,8 @@ class WorkerState:
         self._volume_scan: dict[str, Any] | None = None  # the last result, with "scanned_at" and "good_until" added
         self._volume_thread: threading.Thread | None = None
         self._platform_info = detect_platform_info()
+        self._claim_lock = threading.Lock()
+        self.master_term, self._recovery_hash = self._load_master_claim()
         self._code_version = ""
         self._code_sha = ""
         # Changes on every daemon start, so `pc selftest --reboot-test` can tell that a worker restarted.
@@ -393,6 +398,81 @@ class WorkerState:
                 networks = self._allowed_networks
             return self._match_allowed_client(client_ip, exact_ips, networks)
         return False
+
+    # -- which Master this phone belongs to -----------------------------------
+    # A Master that was restored from a copy on new hardware counts one term higher than the one it replaces. The phone
+    # remembers the highest term, and refuses every older Master, so that two never control it at the same time.
+
+    def _master_claim_path(self) -> Path:
+        return self.supervisor.state_dir / "master_claim.json"
+
+    def _credential_id(self) -> str:
+        return hashlib.sha256(b"phonecluster-claim" + self.auth_token.encode("utf-8")).hexdigest()[:16]
+
+    def _load_master_claim(self) -> tuple[int, str]:
+        path = self._master_claim_path()
+        try:
+            if path.is_symlink():
+                raise ValueError("it is a symlink")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            term, known = raw.get("term"), raw.get("recovery_hash")
+            if type(term) is not int or term < 0 or not isinstance(known, str):
+                raise ValueError("unknown contents")
+            if raw.get("credential") != self._credential_id():  # the phone has joined another cluster since
+                return 0, ""
+            return term, known
+        except FileNotFoundError:
+            return 0, ""
+        except (OSError, ValueError, AttributeError) as exc:
+            LOG.warning("[%s] Cannot read %s (%s). The Master will set it again.", self.node_id, path, exc)
+            return 0, ""
+
+    def proves_recovery(self, payload: dict[str, Any]) -> bool:
+        """Whether the sender holds the settings of this cluster's Master, which no phone and no request contains."""
+        proof = payload.get("proof")
+        return bool(self._recovery_hash) and isinstance(proof, str) and hmac.compare_digest(
+            hashlib.sha256(proof.encode("utf-8", "replace")).hexdigest(), self._recovery_hash)
+
+    def claim_master(self, payload: dict[str, Any], requester_ip: str) -> tuple[int, dict[str, Any]]:
+        """`POST /master/claim`: remember the Master's term, let its address in, and accept its SSH key."""
+        if payload.get("node_id") != self.node_id:
+            return HTTPStatus.CONFLICT, {"error": f"this phone is '{self.node_id}'"}
+        term, known = payload.get("term"), payload.get("recovery_hash")
+        if type(term) is not int or not 0 <= term < 2**53 or not isinstance(known, str) or \
+                not re.fullmatch(r"[0-9a-f]{64}", known):
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid term or recovery_hash"}
+        with self._claim_lock:
+            if term < self.master_term:
+                return HTTPStatus.CONFLICT, self.superseded_reply()
+            if (term, known) != (self.master_term, self._recovery_hash):
+                try:
+                    self.supervisor._atomic_write_json(self._master_claim_path(), {
+                        "term": term, "recovery_hash": known, "credential": self._credential_id()})
+                except OSError as exc:  # after a restart the old Master would be let in again
+                    return HTTPStatus.INSUFFICIENT_STORAGE, {"error": f"cannot save which Master is in charge: {exc}"}
+                if term > self.master_term:
+                    LOG.warning("[%s] The Master at %s is in charge from now on", self.node_id, requester_ip)
+                self.master_term, self._recovery_hash = term, known
+        out: dict[str, Any] = {"ok": True, "node_id": self.node_id, "term": term, "ssh_key": False}
+        if not self.is_client_ip_allowed(requester_ip):
+            with self.lock:
+                listed = sorted(self.allowed_client_ips - {"127.0.0.1", "::1"})
+            status, body = self.apply_live_config(  # adds the sender itself
+                {"network": {"enforce_worker_source_ip": True, "allowed_master_ips": listed}}, requester_ip=requester_ip)
+            if status != HTTPStatus.OK:
+                return status, body
+        if payload.get("ssh_pubkey"):
+            from .pairing import _install_ssh_pubkey
+
+            try:
+                out["ssh_key"] = _install_ssh_pubkey(str(payload["ssh_pubkey"]))
+            except (OSError, ValueError) as exc:
+                LOG.warning("[%s] Could not store the Master's SSH key: %s", self.node_id, exc)
+        return HTTPStatus.OK, out
+
+    def superseded_reply(self) -> dict[str, Any]:
+        return {"error": "another Master has taken over this phone. Turn the old one off, or run on it: pc master takeover",
+                "superseded_by_term": self.master_term}
 
     def sweep_leftovers(self) -> int:
         """Remove files that an earlier run of this worker had not finished writing, its job scripts, and the
@@ -2670,7 +2750,20 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return None
         return bytes(buf)
 
-    def _authenticate(
+    def _authenticate(self, method: str, path: str, read_body: bool, **limits: Any) -> tuple[bool, bytes]:
+        ok, raw_body = self._authenticate_sender(method, path, read_body, **limits)
+        if not ok or path == "/master/claim":
+            return ok, raw_body
+        term = self.server.state.master_term
+        if term:
+            sent = (self.headers.get(MASTER_TERM_HEADER) or "0").strip()
+            local = method == "GET" and is_loopback_or_unspecified_host(normalize_host(str(self.client_address[0])))
+            if not local and int(sent if sent.isascii() and sent.isdigit() and len(sent) < 17 else 0) < term:
+                self._send_json(HTTPStatus.CONFLICT, self.server.state.superseded_reply())
+                return False, b""
+        return ok, raw_body
+
+    def _authenticate_sender(
         self,
         method: str,
         path: str,
@@ -2696,7 +2789,8 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             return False, b""
         client_ip = str(self.client_address[0])
         norm_ip = normalize_host(client_ip)
-        if not self.server.state.is_client_ip_allowed(client_ip):
+        # A replacement Master may have a new address. `/master/claim` checks its proof instead.
+        if path != "/master/claim" and not self.server.state.is_client_ip_allowed(client_ip):
             LOG.warning("Rejected worker HTTP request from non-Master IP %s", client_ip)
             self._send_json(
                 HTTPStatus.FORBIDDEN,
@@ -2851,6 +2945,7 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
             }
         health["host_facts"] = self.server.state.host_facts()
         health["worker_capabilities"] = list(WORKER_CAPABILITIES)
+        health["master_claim"] = [self.server.state.master_term, self.server.state._recovery_hash[:16]]
         health["code_version"] = self.server.state._code_version
         health["code_sha"] = self.server.state._code_sha
         health["phonecluster_version"] = PHONECLUSTER_VERSION
@@ -3059,6 +3154,15 @@ class WorkerRequestHandler(BaseHTTPRequestHandler):
                     except OSError as exc:
                         outcome["error"] = f"Cannot run RPC stop: {exc}"
             self._send_json(HTTPStatus.OK, outcome)
+        elif path == "/master/claim":
+            sender = str(self.client_address[0])
+            if not self.server.state.is_client_ip_allowed(sender) and not self.server.state.proves_recovery(payload):
+                LOG.warning("Rejected a Master at %s: not in the allowlist, and no proof", sender)
+                self.server.state.rate_limiter.record_failure(normalize_host(sender))
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "forbidden: source IP not in Master allowlist"})
+                return
+            status, body = self.server.state.claim_master(payload, sender)
+            self._send_json(status, body)
         elif path == "/config":
             status, body = self.server.state.apply_live_config(
                 payload, requester_ip=str(self.client_address[0])
