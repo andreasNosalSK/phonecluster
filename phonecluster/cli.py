@@ -3925,6 +3925,7 @@ def _apps_info(
     target_node: str | None = None,
     target_tier: int | None = None,
     as_json: bool = False,
+    start_empty: bool = False,
     config_path: Path | None = None,
 ) -> int:
     """`pc apps info` / `pc apps deploy --dry-run`: describe a profile and where it would run."""
@@ -3943,7 +3944,8 @@ def _apps_info(
     placement = None
     if ctrl is not None:
         placement = ctrl.apps.preview_placement(
-            profile["name"], target_node=target_node, target_tier=target_tier, config_path=config_path)
+            profile["name"], target_node=target_node, target_tier=target_tier, start_empty=start_empty,
+            config_path=config_path)
     info = build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
     if as_json:
         print(json.dumps(info, indent=2))
@@ -4431,6 +4433,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             target_node=(getattr(args, "node", "") or None),
             target_tier=getattr(args, "tier", None),
             as_json=bool(getattr(args, "json", False)),
+            start_empty=bool(getattr(args, "start_empty", False)),
             config_path=cfg_path,
         )
 
@@ -4500,7 +4503,9 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 target_tier=args.tier,
                 env_overrides=env_map,
                 allow_from=allow_from,
-                expose=not args.no_expose,
+                expose=False if args.no_expose else None,
+                start_empty=args.start_empty,
+                keep_settings=not args.reset_settings,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
                 start_ingress_listener=False,
@@ -8513,6 +8518,10 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
     p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
     p_apps_dep.add_argument("--dry-run", action="store_true", help="Show what would happen and where, without deploying")
+    p_apps_dep.add_argument("--start-empty", action="store_true",
+                            help="With --node: start without the data that this app has on another phone. That data stays there")
+    p_apps_dep.add_argument("--reset-settings", action="store_true",
+                            help="Forget the --env, --allow-from, --no-expose and limits of earlier deploys, which are kept otherwise")
     p_apps_dep.add_argument(
         "--allow-from",
         action="append",

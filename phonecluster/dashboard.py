@@ -35,7 +35,7 @@ from typing import Any
 
 from .alerts import redact_alerts_config, validate_alert_url
 from .allowfrom import validate_allow_from
-from .apps import MAX_PROFILE_BYTES, AppCatalog, AppManager
+from .apps import MAX_PROFILE_BYTES, AppCatalog, AppManager, DataElsewhere
 from .autoupdate import AutoUpdateEngine
 from .battery_guard import cordon_node, drain_node, uncordon_node
 from .auth import (
@@ -10028,10 +10028,12 @@ function showDeployResult(data, name) {
       if (!s) continue;
       lines.push('• ' + s.name + ' on ' + (s.node_id || '?') + (s.ok ? (s.shared ? ' (was already running)' : '') : (' — FAILED: ' + (s.error || 'error'))));
       for (const r of routes(s)) lines.push('    ' + r);
+      for (const n of (Array.isArray(s.notes) ? s.notes : [])) lines.push('    ' + n);
     }
   } else if (data.ok) {
     lines.push('Deployed ' + name + ' on ' + data.node_id + ' (' + data.adapter + ').');
     lines.push(...routes(data));
+    lines.push(...(Array.isArray(data.notes) ? data.notes : []).map(String));
   } else {
     lines.push('Deploy failed: ' + (data.error || 'unknown error'));
   }
@@ -10186,7 +10188,11 @@ async function deployCatalogApp(name, isOptIn, btnEl) {
       showToast('Deploying "' + name + '"...', 'neutral');
       const payload = { name, node_id: nodeId, env: envObj, expose };
       if (allowFrom && allowFrom.length) payload.allow_from = allowFrom;
-      const data = await authPost('/api/apps/deploy', payload);
+      let data = await authPost('/api/apps/deploy', payload);
+      if (data && data.code === 'data_elsewhere'
+          && confirmAction(data.error + '\n\nStart "' + name + '" without that data now?')) {
+        data = await authPost('/api/apps/deploy', { ...payload, start_empty: true });
+      }
       if (activeAppDetail === name && data && typeof data === 'object') showDeployResult(data, name);
       if (data.error || !data.ok) {
         let detail = data.error || '';
@@ -20707,7 +20713,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 clean_name = validate_app_name(raw_name)
-                expose_flag = self._parse_bool_arg(body, "expose", True)
+                expose_flag = self._parse_bool_arg(body, "expose", True) if "expose" in body else None
+                start_empty = self._parse_bool_arg(body, "start_empty", False)
+                reset_settings = self._parse_bool_arg(body, "reset_settings", False)
                 raw_tier = body.get("tier")
                 tier_val = self._parse_int_arg(raw_tier) if raw_tier not in (None, "") else None
                 if tier_val is not None and tier_val not in {1, 2, 3}:
@@ -20741,6 +20749,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     env_overrides=raw_env or {},
                     allow_from=allow_from or None,
                     expose=expose_flag,
+                    start_empty=start_empty,
+                    keep_settings=not reset_settings,
                     ingress_manager=self.server.ingress_manager,
                     save_config_fn=_save_if_disk,
                     start_ingress_listener=True,
@@ -20748,6 +20758,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                return
+            except DataElsewhere as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc), "code": exc.code})
                 return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

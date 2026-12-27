@@ -437,6 +437,16 @@ If a destination check fails, correct the reported problem and retry `--finish`.
 
 Profiles declaring Docker data mounts require the explicit restore steps by default. Custom profiles can set `"move_requires_restore": true` for native data and `false` for a disposable deployment. `pc node drain` and `pc stack apply` report apps that need operator restoration. A profile without persistent state can still move in one command.
 
+#### Deploying an app again
+
+Each app exists once in the cluster. `pc apps deploy <app>` again keeps it on its phone and keeps the settings you gave
+before: `--env`, passwords, `--allow-from`, `--no-expose` and limits. New values replace old ones. `--reset-settings` forgets
+them all. An app that keeps data also keeps its version; only `pc apps upgrade` changes that.
+
+With `--node <other phone>`, an app without data starts there and its old copy is removed, also later if that phone is off now.
+An app with data is refused, because it would start empty: move it as shown above, or add `--start-empty` to leave the data
+on the old phone. If a deploy fails, the version that ran before runs again.
+
 ### 2b. Scheduled, Verified Backups and Automatic Failover (`pc backup`, `pc failover`)
 
 The Master daemon (`pc dashboard`, or its systemd service) can back up every app's data on a schedule, prove

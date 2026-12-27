@@ -80,7 +80,8 @@ share. Point the apps at each other with the placeholders above, because they wi
 
 Stacks can have apps in common. An app that already runs is not started a second time: it stays on its phone with its data,
 login and allowlist, and does not even restart when the stack changes nothing about it. If its phone is off, the stack
-stops before it starts anything. To place it elsewhere on purpose, use `pc apps move` or name a phone with `--node`.
+stops before it starts anything. To place it elsewhere on purpose, use `pc apps move`, or for an app without data name a phone
+with `--node`.
 
 Compose YAML is read without any extra package. The usual subset works: maps, lists, quoted strings,
 `[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text, anchors (`&`, `*`, `<<:`) and comments. Multiple
