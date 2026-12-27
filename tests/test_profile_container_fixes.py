@@ -166,5 +166,37 @@ class TestImagesAndFolders(unittest.TestCase):
         self.assertLess(text.index("sha256sum -c"), text.index('"${TMP}" create'), "checked before it runs")
 
 
+class TestArtemisStart(unittest.TestCase):
+    """The data folder holds start scripts that name the program's folder, and the new image has another one."""
+
+    def _start(self, profile_line: str | None) -> list[str]:
+        command = PROFILES["activemq-artemis"]["adapters"]["tier3_docker"]["command"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("opt/artemis/bin/artemis", "docker-run.sh"):
+                tool = root / name
+                tool.parent.mkdir(parents=True, exist_ok=True)
+                tool.write_text(f'#!/bin/sh\necho "{tool.name} $*" >> {root}/calls\n', encoding="utf-8")
+                tool.chmod(0o755)
+            instance = root / "instance"
+            (instance / "etc").mkdir(parents=True)
+            (instance / "bin").mkdir()
+            if profile_line is not None:
+                (instance / "etc" / "broker.xml").write_text("<configuration/>", encoding="utf-8")
+                (instance / "etc" / "artemis.profile").write_text(profile_line, encoding="utf-8")
+                (instance / "bin" / "artemis").write_text("#!/bin/sh\n", encoding="utf-8")
+            script = command[1].replace("/opt/artemis/bin/artemis", f"{root}/opt/artemis/bin/artemis").replace(
+                "/docker-run.sh", f"{root}/docker-run.sh")
+            subprocess.run(["sh", "-c", script], cwd=instance, check=True, timeout=30)
+            return (root / "calls").read_text(encoding="utf-8").splitlines()
+
+    def test_an_instance_of_the_old_image_is_upgraded_once(self) -> None:
+        self.assertEqual(self._start("ARTEMIS_HOME='/opt/activemq-artemis'\n"), ["artemis upgrade --silent .", "docker-run.sh run"])
+
+    def test_other_starts_leave_the_instance_alone(self) -> None:
+        self.assertEqual(self._start(None), ["docker-run.sh run"])
+        self.assertEqual(self._start("ARTEMIS_HOME='/opt/artemis'\n"), ["docker-run.sh run"])
+
+
 if __name__ == "__main__":
     unittest.main()
