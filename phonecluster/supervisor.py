@@ -2060,6 +2060,7 @@ class ServiceSupervisor:
                     raise ValueError("secret_env must be a JSON object mapping env keys to strings")
                 runtime_secret_env = validate_env_map(raw_sec_env)
             upgrade = self._validate_upgrade(payload.get("upgrade"), adapter, new_only=create_only or require_absent)
+            keep = self._validate_keep(payload.get("keep"))
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
@@ -2070,7 +2071,7 @@ class ServiceSupervisor:
             return 400, {"error": "Invalid move ID"}
         raw_sec_refs = payload.get("secret_refs")
         secret_refs: list[str] = [str(x).strip() for x in raw_sec_refs if str(x).strip()] if isinstance(raw_sec_refs, list) else []
-        clean_manifest = {k: v for k, v in payload.items() if k not in ("secret_env", "upgrade")}
+        clean_manifest = {k: v for k, v in payload.items() if k not in ("secret_env", "upgrade", "keep")}
         clean_manifest["_deployment_id"] = move_id or (upgrade["deployment_id"] if upgrade else uuid.uuid4().hex)
         svc = ManagedService(
             name=name,
@@ -2105,6 +2106,10 @@ class ServiceSupervisor:
                     kept_env = self._carry_env(existing, svc, upgrade)
                 except ValueError as exc:
                     return 409, {"error": str(exc)}
+            elif keep and existing is not None:  # deployed again: the Master says which values it misses
+                if keep["keep_env"] is not None:
+                    keep["keep_env"] = [n for n in keep["keep_env"] if n in existing.env]
+                kept_env = self._carry_env(existing, svc, keep)
             if adapter == "tier3_docker" and not create_only:
                 # Download first, so a running version stays up meanwhile, and stays if the download fails.
                 problem = self._fetch_image(str(adapter_cfg["image"]).strip())
@@ -2126,6 +2131,7 @@ class ServiceSupervisor:
 
             replaced: ManagedService | None = None
             with self._lock:
+                undo = self._previous.get(name)
                 self._services[name] = svc
                 if upgrade and existing is not None:
                     replaced = self._previous.get(name)
@@ -2142,7 +2148,10 @@ class ServiceSupervisor:
                 if create_only:
                     return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": svc.to_status_dict()}
 
-            ok, err = self._start_service_internal(name, bootstrap=True)
+            try:
+                ok, err = self._start_service_internal(name, bootstrap=True)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                ok, err = False, str(exc)[:300]
             with self._lock:
                 cur_svc = self._services.get(name)
                 if cur_svc is None:
@@ -2153,11 +2162,44 @@ class ServiceSupervisor:
             if kept_env:
                 rec["kept_env"] = kept_env  # names only
             if not ok:
-                return 500, {"error": err or "service deploy failed", "service": rec}
+                err = err or "service deploy failed"
+                if not upgrade and not require_absent:  # those two decide themselves what runs after a failure
+                    err = f"{err.rstrip('. ')}. {self._undo_failed_deploy(cur_svc, existing, undo)}"
+                return 500, {"error": err, "service": rec}
+            if existing is not None and existing.adapter == "tier3_docker" != adapter:
+                self._docker_action(name, "rm")  # it runs without a container now
             if replaced is not None:
                 with contextlib.suppress(RuntimeError):  # the phone is short of processes
                     threading.Thread(target=self._drop_image, args=(replaced.image,), name="old-image", daemon=True).start()
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
+
+    def _undo_failed_deploy(self, failed: ManagedService, existing: ManagedService | None, previous: ManagedService | None) -> str:
+        """Put back what ran before a deploy that failed, so that the phone and the Master agree. Returns what to tell.
+
+        Without this, a new app stays registered here as failed, and starts by surprise once the cause is gone.
+        """
+        name = failed.name
+        if failed.adapter == "tier3_docker":
+            self._docker_action(name, "rm")
+            self._stop_port_guards(name)
+        else:
+            self._stop_local_supervisor_thread(name)
+        with self._lock:
+            if existing is None:
+                self._services.pop(name, None)
+            else:
+                self._services[name] = existing
+                if previous is not None:
+                    self._previous[name] = previous
+            self._mark_service_mutated_locked(name)
+            self._save_services_locked()
+        if existing is None:
+            return f"'{name}' was not installed"
+        if existing.desired_state != "running":
+            return f"The settings from before were put back. '{name}' is stopped, as it was"
+        ok, err = self._start_service_internal(name)
+        return (f"'{name}' runs again as it was before" if ok else
+                f"'{name}' could not be started again as it was before either: {err}. Try: pc apps start {name}")
 
     @staticmethod
     def _validate_upgrade(raw: Any, adapter: str, *, new_only: bool) -> dict[str, Any]:
@@ -2168,11 +2210,20 @@ class ServiceSupervisor:
         old, new = raw.get("from_deployment_id"), raw.get("deployment_id")
         if not isinstance(old, str) or not isinstance(new, str) or not re.fullmatch(r"[a-f0-9]{32}", new):
             raise ValueError("upgrade needs from_deployment_id and a new deployment_id")
+        return {"from_deployment_id": old, "deployment_id": new, **ServiceSupervisor._validate_keep(raw)}
+
+    @staticmethod
+    def _validate_keep(raw: Any) -> dict[str, Any]:
+        """Names of the settings whose values are carried over from the running version. See `_carry_env`."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("keep must be a JSON object")
         keep, known = raw.get("keep_env"), raw.get("known_env") or []
         for names in (keep if keep is not None else [], known):
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ValueError("keep_env and known_env must be lists of names")
-        return {"from_deployment_id": old, "deployment_id": new, "keep_env": keep, "known_env": known}
+        return {"keep_env": keep, "known_env": known}
 
     @staticmethod
     def _carry_env(old: ManagedService, new: ManagedService, upgrade: dict[str, Any]) -> list[str]:

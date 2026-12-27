@@ -307,7 +307,11 @@ class AppUpgradeManager:
             raise UpgradeRefused(f"'{app}' is not deployed. See `pc apps ps`")
         if rec.get("adapter") != "tier3_docker":
             raise UpgradeRefused(f"'{app}' runs without a container. The updates of its phone cover it")
-        if rec.get("pending_move") or rec.get("previous_copy"):
+        if rec.get("previous_copy"):
+            left = rec["previous_copy"]["node_id"]
+            raise UpgradeRefused(f"An old copy of '{app}' is still registered on {left}. Remove it first (its data stays there): "
+                                 f"`pc apps remove {app} --node {left}`")
+        if rec.get("pending_move"):
             raise UpgradeRefused(f"'{app}' has an unfinished move. Finish or cancel it first: `pc apps move {app} --finish` or `--cancel`")
         hold = self.controller.ups_guard.hold_reason()
         if hold:
