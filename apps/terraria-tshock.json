@@ -28,7 +28,7 @@
       "mounts": [{ "subpath": "worlds", "container": "/root/.local/share/Terraria/Worlds" }],
       "env": {},
       "entrypoint": "/bin/sh",
-      "command": ["-c", "exec /bin/sh bootstrap.sh -autocreate \"${AUTOCREATE:-2}\""]
+      "command": ["-c", "# TShock saves its world on Ctrl-C only, and this shell gets the stop signal. \"env\" lets a background program hear Ctrl-C\ntrap 'kill -INT $(pidof TShock.Server)' TERM\nenv --default-signal=INT /bin/sh bootstrap.sh -autocreate \"${AUTOCREATE:-2}\" &\nrc=0\nwhile kill -0 $! 2>/dev/null; do wait $!; rc=$?; done\nexit $rc"]
     },
     "tier2_debian": {
       "apt": ["curl", "unzip", "libicu-dev"],
