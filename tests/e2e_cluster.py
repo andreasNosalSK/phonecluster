@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,7 +54,7 @@ IMAGE_DIR = REPO / "tests" / "e2e_image"
 OLD_COMMIT = "3e6a4d9"  # what the `update` phase starts from
 USER, PASSWORD = "pi", "raspberry"
 WHOAMI, BUSYBOX, VALKEY = "traefik/whoami:v1.12.0", "busybox", "valkey/valkey:9.2.2-alpine"
-OLD_VERSION, NEW_VERSION, BROKEN_VERSION = "1.36", "1.37", "1.38"  # of the notes app; there is no real busybox:1.38
+OLD_VERSION, NEW_VERSION, BROKEN_VERSION, LATE_VERSION = "1.36", "1.37", "1.38", "1.39"  # of the notes app; there is no real 1.38 or 1.39
 APP_IMAGES = (WHOAMI, f"{BUSYBOX}:{OLD_VERSION}", f"{BUSYBOX}:{NEW_VERSION}", VALKEY)
 
 
@@ -245,8 +246,8 @@ class Lab:
         if token:
             argv += ["-H", f"Authorization: Bearer {token}"]
         if body is not None:
-            argv += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
-        out = self.sh(*argv, url, check=False, timeout=timeout + 20, input="" if body is None else json.dumps(body))
+            argv += ["-H", f"Content-Type: {'text/plain' if isinstance(body, str) else 'application/json'}", "--data-binary", "@-"]
+        out = self.sh(*argv, url, check=False, timeout=timeout + 60, input=body if isinstance(body, str) else json.dumps(body) if body else "")
         text, _, code = out.rstrip().rpartition("\n")
         return (int(code) if code.isdigit() else 0), text
 
@@ -321,6 +322,69 @@ class Terminal:
                 self.proc.kill()
             self.rc = self.proc.wait()
             os.close(self.fd)
+
+
+WATCHER = """
+import sys, threading, time, urllib.request
+def watch(name, url):
+    before = None
+    while True:
+        started = time.time()
+        try:
+            up = urllib.request.urlopen(url, timeout=1).status == 200
+        except Exception:
+            up = False
+        if up != before:
+            print(f"{(started if not up else time.time()):.2f} {name} {int(up)}", flush=True)
+            before = up
+        time.sleep(0.2)
+for pair in sys.argv[1:]:
+    threading.Thread(target=watch, args=pair.split("=", 1)).start()
+"""
+
+
+class Watch:
+    """Asks several addresses five times a second, and remembers when each of them answered."""
+
+    def __init__(self, lab: Lab, **urls: str) -> None:
+        self.rows: list[tuple[float, str, bool]] = []
+        self.proc = subprocess.Popen(
+            [lab.engine, "exec", "-i", lab.box("internet"), "python3", "-u", "-c", WATCHER, *(f"{k}={v}" for k, v in urls.items())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.box = lab.root
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        assert self.proc.stdout is not None
+        for line in self.proc.stdout:
+            at, name, up = line.split()
+            self.rows.append((float(at), name, up == "1"))
+
+    def up(self, name: str) -> bool:
+        return next((row[2] for row in reversed(self.rows) if row[1] == name), False)
+
+    def since(self, name: str) -> float:
+        """When `name` last changed."""
+        return next((row[0] for row in reversed(self.rows) if row[1] == name), 0.0)
+
+    def both(self, one: str, other: str) -> float:
+        """For how many seconds in all both of them answered."""
+        now, total, start = {one: False, other: False}, 0.0, 0.0
+        for at, name, up in [*sorted(self.rows), (time.time(), "", False)]:
+            if all(now.values()):
+                total += at - start
+            if name in now:
+                now[name] = up
+            start = at
+        return total
+
+    def __enter__(self) -> "Watch":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.proc.kill()  # the exec client; the watcher itself ends when it cannot print any more
+        self.proc.wait()
+        self.box("internet", "pkill -f 'def watch' || true")
 
 
 def wait_for(fn: Callable[[], Any], timeout: float, what: str, *, every: float = 0.5) -> Any:
@@ -412,7 +476,7 @@ STACK = {
     "name": "visits-stack", "type": "stack", "category": "dev", "tags": ["test"], "description": "A page and its database",
     "hardware_notes": "", "services": [
         {"app": "valkey", "env": {}, "node": None, "tier": None},
-        {"app": COUNTER, "env": {"DB": "{{service:valkey}}"}, "node": None, "tier": None}],
+        {"app": COUNTER, "env": {"DB": "{{service:valkey}}", "DB_PASSWORD": "{{secret:valkey}}"}, "node": None, "tier": None}],
 }
 
 
@@ -424,6 +488,7 @@ class Life:
 
     def __init__(self, lab: Lab, report: Report) -> None:
         self.lab, self.report = lab, report
+        self.tokens: dict[str, str] = {}
         self.step, self.check, self.pc, self.on = report.step, report.add, lab.pc, lab.on
 
     # -- small helpers
@@ -456,6 +521,60 @@ class Life:
             return all(nodes.get(n, {}).get("online") for n in names)
         wait_for(all_up, timeout, f"{', '.join(names)} online in `pc status`")
 
+    def through_master(self, port: int, path: str = "", *, body: str | None = None, master: str = "master") -> str:
+        """What a browser at home gets from the Master's address: the page, or "" when there is none."""
+        code, text = self.lab.http(f"http://{self.lab.ip(master)}:{port}/{path}", body=body)
+        return text if code == 200 else ""
+
+    def notes(self, *, write: str | None = None) -> dict[str, Any]:
+        """The notes page through the Master: {"version", "copy", "notes"}; empty when it does not answer."""
+        text = self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", body=write)
+        fields = [line.partition(" ")[::2] for line in text.splitlines()]
+        if not any(k == "version" for k, _ in fields):
+            return {}
+        return {**{k: v for k, v in fields if k != "note"}, "notes": [v for k, v in fields if k == "note" and v]}
+
+    def notes_are(self, version: str, *wanted: str) -> bool:
+        page = self.notes()
+        return page.get("version", "").startswith(f"v{version}.") and all(any(w in n for n in page["notes"]) for w in wanted)
+
+    def where(self, *, master: str = "master") -> dict[str, list[str]]:
+        """App -> phones it runs on, as `pc apps ps` shows it."""
+        out: dict[str, list[str]] = {}
+        for row in self.pc("apps ps --json", on=master).json()["services"]:
+            if row["status"] == "running":
+                out.setdefault(row["name"], []).append(row["node_id"])
+        return out
+
+    def import_app(self, profile: dict[str, Any], *, on: str = "master") -> None:
+        self.on(on, f"cat > {profile['name']}.json && pc apps import {profile['name']}.json --yes --overwrite", stdin=json.dumps(profile))
+
+    def settings(self, changes: dict[str, Any], *, on: str = "master") -> None:
+        """Edit config/cluster.json, as the guides tell the owner to."""
+        self.on(on, "cd ~/phonecluster/config && python3 -c 'import json, sys; d = json.load(open(\"cluster.json\")); "
+                    "d.update(json.load(sys.stdin)); json.dump(d, open(\"cluster.json\", \"w\"), indent=2)'", stdin=json.dumps(changes))
+
+    def failover_on(self) -> None:
+        self.settings({"failover": {"enabled": True, "grace_sec": 30, "min_failed_polls": 3, "recovery_sec": 30}})
+        wait_for(lambda: self.api("reliability")["failover"]["enabled"], 40, "the running dashboard to read the changed settings")
+
+    def api(self, path: str, body: Any = None, *, master: str = "master") -> Any:
+        """The dashboard's HTTP API with the token of `pc token`."""
+        if master not in self.tokens:
+            self.tokens[master] = self.pc("token", on=master).out.split()[0]
+        code, text = self.lab.http(f"http://{self.lab.ip(master)}:8080/api/{path}", token=self.tokens[master], body=body, timeout=30)
+        if code not in (200, 202):
+            raise Failed(f"/api/{path} answered {code}: {text[-500:]}")
+        return json.loads(text)
+
+    def two_phones(self) -> tuple[str, str]:
+        """The phone with the notes, on which whoami runs too, and the other phone that can run Docker apps."""
+        where = self.where()
+        home = where[NOTES][0]
+        if where["whoami"] != [home]:
+            self.pc(f"apps move whoami --node {home}")
+        return home, next(n for n in ("node1", "node2") if n != home)
+
     # -- the phases
 
     def setup(self) -> None:
@@ -473,9 +592,11 @@ class Life:
             for image in APP_IMAGES:
                 target = f"127.0.0.1:5000/{'' if '/' in image else 'library/'}{image}"
                 push += f" && docker tag {image} {target} && docker push -q {target}"
-            # A new version of the notes app that cannot work: there is no shell in it.
+            # A new version of the notes app that cannot work: it starts, but another program is in it.
             broken = f"127.0.0.1:5000/library/{BUSYBOX}:{BROKEN_VERSION}"
-            lab.root("internet", f"{push} && docker tag {WHOAMI} {broken} && docker push -q {broken}")
+            late = f"127.0.0.1:5000/library/{BUSYBOX}:{LATE_VERSION}"  # a version that no phone has yet
+            lab.root("internet", f"{push} && docker tag {WHOAMI} {broken} && docker push -q {broken} && "
+                                 f"docker tag {BUSYBOX}:{NEW_VERSION} {late} && docker push -q {late}")
             self.owner_logs_in("master", "node1", "node2", "node3")
 
     def owner_logs_in(self, *names: str) -> None:
@@ -551,8 +672,217 @@ class Life:
                 setup.expect("(?i)password")
                 setup.type(PASSWORD)
                 setup.end()
-        with self.step("`pc status` shows the Master and all three phones online"):
+        with self.step("`pc status` shows the Master and all three phones online, two of them for Docker apps"):
             self.online("node0", "node1", "node2", "node3")
+            wait_for(lambda: [n for n, row in self.status().items() if row["tier"] == 3] == ["node1", "node2"], 20, "Tier 3 for node1 and node2")
+
+    def doctor(self) -> None:
+        """`pc doctor` and `pc selftest`"""
+        with self.step("`pc doctor` finds nothing that failed"):
+            out = self.pc("doctor").out
+            if ", 0 failed" not in out or "All 4/4 nodes online" not in out:
+                raise Failed(out[-2500:])
+        with self.step("`pc selftest`: an app and a job on every phone, reached through the Master"):
+            self.pc("selftest")
+
+    def deploy(self) -> None:
+        """an app from the catalog, an app of the owner that keeps data, and a stack of two apps"""
+        lab = self.lab
+        with self.step("`pc apps deploy whoami`: it answers on the Master's address"):
+            self.pc("apps deploy whoami --node node1")
+            wait_for(lambda: "Hostname:" in self.through_master(WHOAMI_PORT), 30, "whoami on the Master's port")
+        with self.step("`pc apps import` and `pc apps deploy` for an app of the owner's own, which keeps data"):
+            self.import_app(web_app(NOTES, NOTES_PORT, NOTES_CGI, version=OLD_VERSION, data=True))
+            self.pc(f"apps deploy {NOTES} --node node1")
+            wait_for(self.notes, 30, "the notes page on the Master's port")
+            self.notes(write="buy milk")
+            wait_for(lambda: self.notes_are(OLD_VERSION, "buy milk"), 5, "the note")
+        with self.step("a stack: the page finds its database on whatever phone the Master chose"):
+            self.import_app(web_app(COUNTER, COUNTER_PORT, COUNTER_CGI, env={"DB": "", "DB_PASSWORD": ""}))
+            self.import_app(STACK)
+            self.pc("apps deploy visits-stack")
+            first = wait_for(lambda: re.search(r"^:(\d+)$", self.through_master(COUNTER_PORT, f"cgi-bin/{COUNTER}"), re.M), 40, "a count")
+            again = re.search(r"^:(\d+)$", self.through_master(COUNTER_PORT, f"cgi-bin/{COUNTER}"), re.M)
+            if not again or int(again.group(1)) != int(first.group(1)) + 1:
+                raise Failed("the second visit was not counted")
+        with self.step("`pc apps ps` and the dashboard show the four apps, one copy each"):
+            where = self.where()
+            if sorted(where) != sorted(["whoami", NOTES, "valkey", COUNTER]) or any(len(v) != 1 for v in where.values()):
+                raise Failed(f"`pc apps ps` shows {where}")
+            shown = {a["name"]: a["node_id"] for a in self.api("apps/deployed")["services"]}
+            if shown != {name: nodes[0] for name, nodes in where.items()}:
+                raise Failed(f"the dashboard shows {shown}, `pc apps ps` shows {where}")
+
+    def backup(self) -> None:
+        """`pc backup run`, `verify` and `status`"""
+        with self.step("`pc backup run` backs up both apps that keep data, and checks each copy"):
+            self.pc("backup run")
+            self.pc("backup verify")
+        with self.step("`pc backup status` shows both as good and checked"):
+            rows = {r["app"]: r for r in self.pc("backup status --json").json()["apps"]}
+            for app in (NOTES, "valkey"):
+                if not rows.get(app, {}).get("last_success_at") or not rows[app].get("usable_verified_at"):
+                    raise Failed(f"{app}: {rows.get(app)}")
+
+    def upgrade(self) -> None:
+        """an upgrade, the way back, and an upgrade that does not work"""
+        def new_version(version: str) -> None:
+            self.import_app(web_app(NOTES, NOTES_PORT, NOTES_CGI, version=version, data=True))
+
+        with self.step(f"`pc apps upgrade`: {OLD_VERSION} to {NEW_VERSION}, and the data is still there"):
+            new_version(NEW_VERSION)
+            if NOTES not in self.pc("apps upgrade").out:
+                raise Failed("`pc apps upgrade` does not list the outdated app")
+            self.pc(f"apps upgrade {NOTES}", timeout=400)
+            wait_for(lambda: self.notes_are(NEW_VERSION, "buy milk"), 20, "the new version with the old note")
+        with self.step(f"`pc apps rollback`: back to {OLD_VERSION}, with what was written since"):
+            self.notes(write="call mum")
+            self.pc(f"apps rollback {NOTES}", timeout=400)
+            wait_for(lambda: self.notes_are(OLD_VERSION, "buy milk", "call mum"), 20, "the old version with both notes")
+        with self.step("an upgrade that cannot work ends with code 3, and the old version runs again by itself"):
+            new_version(BROKEN_VERSION)
+            self.pc(f"apps upgrade {NOTES} --wait 30", timeout=400, ok=3)
+            wait_for(lambda: self.notes_are(OLD_VERSION, "buy milk", "call mum"), 20, "the old version with both notes")
+            if self.where().get(NOTES) != ["node1"]:
+                raise Failed(f"`pc apps ps` shows {self.where()}")
+        with self.step("the next good version still installs"):
+            new_version(NEW_VERSION)
+            self.pc(f"apps upgrade {NOTES}", timeout=400)
+            wait_for(lambda: self.notes_are(NEW_VERSION, "buy milk", "call mum"), 20, "the new version with both notes")
+
+    def failover(self) -> None:
+        """a phone loses its power: apps without data move, an app with data waits for the owner; then the phone returns"""
+        lab = self.lab
+        with self.step("`failover` in cluster.json: the running dashboard follows it without a restart"):
+            home, other = self.two_phones()
+            self.failover_on()
+            self.pc("backup run")
+            self.pc("backup verify")
+            self.notes(write="after the backup")
+        port = {"whoami": WHOAMI_PORT, NOTES: f"{NOTES_PORT}/cgi-bin/{NOTES}"}
+        urls = {f"{app}_{node}": f"http://{lab.ip(node)}:{port[app]}" for app in port for node in (home, other)}
+        with Watch(lab, **urls, whoami=f"http://{lab.ip('master')}:{WHOAMI_PORT}") as watch:
+            wait_for(lambda: watch.up("whoami") and watch.up(f"{NOTES}_{home}"), 20, "the watch to begin")
+            with self.step(f"{home} loses its power: after the waiting time whoami runs on {other} and answers at the same address"):
+                gone = time.time()
+                lab.power_off(home)
+                wait_for(lambda: watch.up(f"whoami_{other}"), 120, f"whoami on {other}")
+                if watch.since(f"whoami_{other}") - gone < 30:
+                    raise Failed(f"it moved after {watch.since(f'whoami_{other}') - gone:.0f} s, before the 30 seconds of grace_sec")
+                wait_for(lambda: watch.up("whoami"), 20, "whoami on the Master's port")
+            with self.step("the notes, which keep data, did not move; `pc failover status` says what the owner can do"):
+                out = wait_for(lambda: (lambda o: o if "WAITING: 'notes'" in o else "")(self.pc("failover status").out), 30, "WAITING in `pc failover status`")
+                for text in (f"{home}  UNREACHABLE", "Newest verified backup: snap-", f"pc failover restore {NOTES} --to {other}"):
+                    if text not in out:
+                        raise Failed(f"`pc failover status` does not say {text!r}:\n{out}")
+                if watch.up(f"{NOTES}_{other}"):
+                    raise Failed(f"an empty copy of the notes runs on {other}")
+            with self.step("that command warns about newer data, asks, and brings the notes back from the backup"):
+                with lab.terminal("master", f"pc failover restore {NOTES} --to {other}") as restore:
+                    restore.expect(f"WARNING: anything '{NOTES}' saved after .* will NOT be in the restored copy")
+                    restore.expect("Type 'yes' to restore")
+                    restore.type("yes")
+                    restore.expect(f"Done: '{NOTES}' now runs on {other}")
+                    restore.end()
+                page = wait_for(self.notes, 30, "the notes on the Master's port")
+                if not any("buy milk" in n for n in page["notes"]) or any("after the backup" in n for n in page["notes"]):
+                    raise Failed(f"the restored notes are {page['notes']}")
+            with self.step(f"{home} returns: its old copies are stopped"):
+                lab.power_on(home)
+                lab.ready(home)
+                self.online(home)
+                wait_for(lambda: all(self.where().get(app) == [other] for app in port), 60, f"one copy of each app, on {other}")
+                wait_for(lambda: not any(watch.up(f"{app}_{home}") for app in port), 10, f"nothing to answer on {home} any more")
+            for app in port:
+                twice = watch.both(f"{app}_{home}", f"{app}_{other}")
+                self.check(twice == 0, f"there were never two running copies of {app}", f"both copies answered for {twice:.1f} s")
+        with self.step("what was written after the backup is still on the phone that returned"):
+            if "after the backup" not in self.on(home, f"cat ~/phonecluster/docker-data/{NOTES}/data/notes.txt").out:
+                raise Failed("the note is gone")
+        with self.step("`pc failover status` has nothing left to do"):
+            wait_for(lambda: "Nothing waiting." in self.pc("failover status").out, 60, "'Nothing waiting.'")
+
+    def partition(self) -> None:
+        """the network between the Master and one phone fails, first briefly, then for longer; both keep running"""
+        lab = self.lab
+        with self.step("start with whoami and the notes on the same phone"):
+            home, other = self.two_phones()
+            self.failover_on()
+            wait_for(self.notes, 30, "the notes page on the Master's port")
+            events = self.pc("failover events").out
+        with self.step("a cut of 15 seconds, shorter than grace_sec, moves nothing"):
+            lab.unplug(home, "master")
+            time.sleep(15)
+            lab.plug_in(home, "master")
+            self.online(home)
+            wait_for(self.notes, 30, "the notes page on the Master's port")
+            where, now = self.where(), self.pc("failover events").out
+            if where["whoami"] != [home] or where[NOTES] != [home] or f"whoami' moved" in now.replace(events.partition("\n")[2], ""):
+                raise Failed(f"`pc apps ps` shows {where}\n{now}")
+        port = {"whoami": WHOAMI_PORT, NOTES: f"{NOTES_PORT}/cgi-bin/{NOTES}"}
+        urls = {f"{app}_{node}": f"http://{lab.ip(node)}:{port[app]}" for app in port for node in (home, other)}
+        with Watch(lab, **urls) as watch:
+            wait_for(lambda: watch.up(f"whoami_{home}") and watch.up(f"{NOTES}_{home}"), 20, "the watch to begin")
+            with self.step(f"a longer cut: whoami answers from {other}, and the notes wait although their phone still runs them"):
+                lab.unplug(home, "master")
+                wait_for(lambda: watch.up(f"whoami_{other}"), 120, f"whoami on {other}")
+                wait_for(lambda: "Hostname:" in self.through_master(WHOAMI_PORT), 20, "whoami on the Master's port")
+                wait_for(lambda: "WAITING: 'notes'" in self.pc("failover status").out, 30, "WAITING in `pc failover status`")
+                if not watch.up(f"{NOTES}_{home}"):
+                    raise Failed("the notes stopped on their own phone")
+            with self.step(f"the network is back: {home} stops its old whoami, and the notes answer at the Master again"):
+                lab.plug_in(home, "master")
+                healed = time.time()
+                wait_for(lambda: not watch.up(f"whoami_{home}"), 60, f"the old whoami on {home} to stop")
+                wait_for(lambda: self.notes_are(NEW_VERSION, "buy milk"), 60, "the notes on the Master's port")
+                wait_for(lambda: [self.where().get(a) for a in port] == [[other], [home]], 30, "one copy of each app")
+            self.check(watch.since(f"whoami_{home}") - healed < 30, "the old copy was gone within 30 seconds after that")
+            self.check(watch.both(f"{NOTES}_{home}", f"{NOTES}_{other}") == 0, "there were never two running copies of the notes")
+        with self.step("`pc failover status` has nothing left to do"):
+            wait_for(lambda: "Nothing waiting." in self.pc("failover status").out, 60, "'Nothing waiting.'")
+
+    def restart(self) -> None:
+        """the Master loses its power in the middle of a deploy"""
+        lab = self.lab
+        late = web_app("late", 18082, NOTES_CGI.replace("/data/notes.txt", "/dev/null"), version=LATE_VERSION)
+        before = self.where()
+        node = before[NOTES][0]
+        with self.step(f"the Master's power goes while {node} still downloads the new app"):
+            self.import_app(late)
+            lab.root("internet", "pkill -STOP docker-registry")  # a very slow download
+            try:
+                with lab.terminal("master", f"pc apps deploy late --node {node}"):
+                    wait_for(lambda: lab.root(node, "pgrep -f 'docker (pull|run).*busybox' || true").strip(), 30, f"the download on {node}")
+                    lab.power_off("master")
+            finally:
+                lab.root("internet", "pkill -CONT docker-registry")
+        with self.step("the Master starts again by itself, with its worker, all phones and every app"):
+            lab.power_on("master")
+            lab.ready("master")
+            wait_for(lambda: self.through_master(8080), 60, "the dashboard")
+            self.online("node0", "node1", "node2", "node3")
+            wait_for(lambda: {a: n for a, n in self.where().items() if a != "late"} == before, 60, "the same apps on the same phones")
+            wait_for(lambda: self.notes() and self.through_master(WHOAMI_PORT) and self.through_master(COUNTER_PORT, f"cgi-bin/{COUNTER}"),
+                     30, "the apps on the Master's ports")
+        with self.step("the same deploy again gives one running copy, which answers at the Master"):
+            self.pc(f"apps deploy late --node {node}")
+            wait_for(lambda: "copy" in self.through_master(18082, "cgi-bin/late"), 30, "the late app on the Master's port")
+            copies = lab.root(node, "docker ps -a --format '{{.Names}}' | grep -c late").strip()
+            if self.where()["late"] != [node] or copies != "1":
+                raise Failed(f"`pc apps ps` shows {self.where()}, Docker on {node} has {copies} containers")
+            self.pc("apps remove late --purge-data")
+
+    def remove(self) -> None:
+        """`pc node drain` and `pc node remove`"""
+        with self.step("`pc node drain` moves whoami away and says which apps it could not move"):
+            home, other = self.two_phones()
+            out = self.pc(f"node drain {home}", ok=None).out
+            wait_for(lambda: self.where().get("whoami") == [other], 30, f"whoami on {other}")
+            if NOTES not in out or not self.notes():
+                raise Failed(out)
+        with self.step("the notes follow with their data, as the message says"):
+            print(out)
+            raise Failed("todo")
 
 
 def git(*args: str, cwd: Path = REPO, env: dict[str, str] | None = None) -> str:
