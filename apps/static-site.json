@@ -41,7 +41,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "nginxinc/nginx-unprivileged:1.31.7-alpine",
+      "image": "nginx/nginx-unprivileged:1.31.11-alpine",
       "network_mode": "bridge",
       "mounts": [
         {
