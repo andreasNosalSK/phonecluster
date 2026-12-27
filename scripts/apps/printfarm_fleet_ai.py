@@ -31,6 +31,7 @@ import hashlib
 import hmac
 import html
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -56,6 +57,7 @@ MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_AI_RESP_BYTES = 64 * 1024
 MAX_AI_CTX_BYTES = 16 * 1024
 MAX_PRINTERS = 64
+SLOW_ANSWER_FACTOR = 3  # a device may take three times its timeout for a whole answer
 REDACTED_VALUE = "***REDACTED***"
 
 _PRINTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -95,7 +97,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
 
 
-_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+class _LimitedReader(io.RawIOBase):
+    """What a device answers. A timeout of a socket starts anew with every byte: a printer or camera that sends one byte
+    now and then would keep a thread for ever. So the whole answer gets a limit as well."""
+
+    def __init__(self, sock: Any) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._pause = sock.gettimeout()
+        self._until = time.monotonic() + self._pause * SLOW_ANSWER_FACTOR if self._pause else None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        if self._until is not None:
+            left = self._until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the device answers too slowly")
+            self._sock.settimeout(min(self._pause, left))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _LimitedResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self.fp.close()
+        self.fp = io.BufferedReader(_LimitedReader(sock))
+
+
+class _LimitedAnswers:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        def connection(*args: Any, **options: Any) -> Any:
+            conn = http_class(*args, **options)
+            conn.response_class = _LimitedResponse
+            return conn
+
+        return super().do_open(connection, req, **kwargs)  # type: ignore[misc]
+
+
+class _DeviceHTTPHandler(_LimitedAnswers, urllib.request.HTTPHandler):
+    pass
+
+
+class _DeviceHTTPSHandler(_LimitedAnswers, urllib.request.HTTPSHandler):
+    pass
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler(), _DeviceHTTPHandler(), _DeviceHTTPSHandler()
+)
 
 _DISALLOWED_V4_NETS = (
     ipaddress.IPv4Network("169.254.0.0/16"),
@@ -112,6 +169,30 @@ _RFC1918_V4_NETS = (
 )
 _DISALLOWED_V6_NETS = (ipaddress.IPv6Network("fd00:ec2::254/128"),)
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+_HOME_NAMES = (
+    ".local", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".localdomain", ".localhost", ".cluster", ".ts.net", ".fritz.box",
+)
+
+
+def is_home_address(host_header: str | None, more: tuple[str, ...] = ()) -> bool:
+    """Whether a page asked under an address that only this network has.
+
+    A web page elsewhere can let its own name point to this hub for a moment (DNS rebinding). The browser then takes the
+    hub for a part of that page and hands over what it answers. An IP address or a name of the home network cannot be
+    used like that.
+    """
+    raw = str(host_header or "").strip().lower()
+    name = raw[1:].partition("]")[0] if raw.startswith("[") else raw.partition(":")[0]
+    name = name.rstrip(".")
+    if not name or "." not in name or name.endswith(_HOME_NAMES) or name in more:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def resolve_api_token(explicit: str | None = None) -> str:
@@ -1586,6 +1667,7 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
 
 def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     write_token = resolve_api_token(api_token)
+    allowed_hosts = tuple(name.strip().lower() for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip())
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -1605,6 +1687,13 @@ def make_handler(watcher: PrintFarmFleetAI, api_token: str | None = None) -> typ
 
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            host = self.headers.get("Host")
+            if not is_home_address(host, allowed_hosts) and not bearer_matches(self.headers.get("Authorization"), write_token):
+                name = re.sub(r"[^A-Za-z0-9.:-]", "", str(host))[:100]
+                self._send(HTTPStatus.FORBIDDEN, "application/json", json.dumps({"ok": False, "error": (
+                    f"The address {name} is not known here, and nothing is shown there without the access token, because foreign web pages could "
+                    f"read along. Use the IP address, or set ALLOWED_HOSTS={name.partition(':')[0]} for it.")}).encode("utf-8"))
+                return
             if path == "/":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", watcher.render_html().encode("utf-8"))
             elif path == "/api/status":
