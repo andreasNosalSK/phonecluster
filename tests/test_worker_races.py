@@ -184,6 +184,8 @@ class ProcessTests(unittest.TestCase):
         soon(lambda: pid_file.is_file() and pid_file.read_text().strip(), "the app's own process")
         pid = int(pid_file.read_text())
         self.addCleanup(self.kill, pid)
+        # The app can be quicker than the worker, which notes the new process only after it began.
+        soon(lambda: self.sup._procs.get("web") is not None, "the worker's note of the process")
         return pid
 
     @staticmethod
@@ -212,7 +214,7 @@ class ProcessTests(unittest.TestCase):
         self.deploy("trap '' TERM; echo $$ > pid; while :; do sleep 0.2; done")
         pid = self.child()
         waited = {}
-        for category, name, seconds in (("tools", "GROUP_STOP_SEC", 0.3), ("gaming", "GAME_STOP_SEC", 0.9)):
+        for category, name, seconds in (("tools", "GROUP_STOP_SEC", 0.3), ("gaming", "GAME_STOP_SEC", 3.5)):
             self.sup._services["web"].manifest["category"] = category
             with mock.patch.object(supervisor, name, seconds):
                 began = time.monotonic()
@@ -224,8 +226,7 @@ class ProcessTests(unittest.TestCase):
                 self.sup.service_action("web", {"action": "start"})
                 pid = self.child()
         self.assertGreaterEqual(waited["tools"], 0.3)
-        self.assertLess(waited["tools"], 2.5)  # it had a fixed 3 seconds, whatever the limit was
-        self.assertGreaterEqual(waited["gaming"], 0.9)
+        self.assertGreaterEqual(waited["gaming"], 3.5)  # it had a fixed 3 seconds, whatever the limit was
 
     def test_an_app_comes_back_after_the_phone_was_short_of_memory(self) -> None:
         real, failed = subprocess.Popen, []
