@@ -7,6 +7,7 @@
 # MINDUSTRY_VERSION is downloaded once from the project's GitHub release into the data folder and checked
 # against MINDUSTRY_SHA256 before it is ever run; a mismatch stops the start. To change versions, set both
 # values (the SHA-256 is listed on the GitHub release page). Server config, maps and saves live in /data/config.
+# A stop saves the game, and the next start goes on with it; delete /data/config/saves for a new one.
 set -eu
 
 VERSION="${MINDUSTRY_VERSION:-v160.8}"
@@ -47,5 +48,33 @@ if [ ! -f "${JAR}" ] || ! verify "${JAR}"; then
 fi
 
 [ "$#" -ge 1 ] || set -- host
+if [ "$*" = host ]; then
+  # Go on with the newest save. (Not "load" and "host" together: they then get in each other's way and it can hang.)
+  # shellcheck disable=SC2012 # the game names these files
+  SAVE="$(ls -t config/saves/*.msav 2>/dev/null | head -n 1)"
+  if [ -n "${SAVE}" ]; then
+    SAVE="${SAVE##*/}"
+    set -- "load ${SAVE%.msav}"
+  else
+    set -- "config autosave true,host"
+  fi
+fi
+
+# The server saves only when told so on its console. So this script stays process 1 and gets the stop signal.
+PIPES="$(mktemp -d)"
+mkfifo "${PIPES}/console"
+exec 3<>"${PIPES}/console"
+rm -rf "${PIPES}"
+trap 'printf "save phonecluster\nexit\n" >&3' TERM INT
 # shellcheck disable=SC2086 # JAVA_OPTS is a list of JVM flags
-exec java ${JAVA_OPTS:-} -jar "${JAR}" "$@"
+java ${JAVA_OPTS:-} -jar "${JAR}" "$@" <&3 3<&- &
+SERVER=$!
+if [ -n "${SAVE:-}" ]; then  # a damaged save opens no game: begin a new one then (19A7 is port 6567, 0A is "listening")
+  ( sleep 60; grep -q ':19A7 .* 0A ' /proc/net/tcp /proc/net/tcp6 || echo host >&3 ) &
+fi
+rc=0
+while kill -s 0 "${SERVER}" 2>/dev/null; do
+  rc=0
+  wait "${SERVER}" || rc=$?
+done
+exit "${rc}"

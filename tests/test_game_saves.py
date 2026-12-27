@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -74,6 +75,36 @@ class TestGameSaves(unittest.TestCase):
         (config / "save/autosave/autosave3.sav").touch()
         self.assertEqual(start("exit"), "last-autosave")
         self.assertEqual(start("my.sav"), "my.sav")
+
+    def test_mindustry_saves_at_the_end_and_goes_on_with_the_newest_save(self) -> None:
+        (self.tmp / "server-v1.jar").write_bytes(b"jar")
+        self.script("bin/java", 'shift 2\necho "$*" > asked\nwhile read -r line; do\n  echo "$line" >> console\n'
+                                '  [ "$line" != exit ] || exit 0\ndone\n')
+        env = {**os.environ, "PATH": f"{self.tmp}/bin:{os.environ['PATH']}", "MINDUSTRY_DATA": str(self.tmp), "JAVA_OPTS": "",
+               "MINDUSTRY_VERSION": "v1", "MINDUSTRY_SHA256": hashlib.sha256(b"jar").hexdigest()}
+
+        def run() -> str:
+            (self.tmp / "asked").unlink(missing_ok=True)
+            proc = subprocess.Popen(["sh", str(APPS.parent / "scripts/apps/mindustry_start.sh"), "host"], env=env,
+                                    stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                wait_until(lambda: (self.tmp / "asked").exists() and (self.tmp / "asked").read_text(encoding="utf-8"), "the start", 30)
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=30), 0)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            return (self.tmp / "asked").read_text(encoding="utf-8").strip()
+
+        self.assertEqual(run(), "config autosave true,host")
+        self.assertEqual((self.tmp / "console").read_text(encoding="utf-8"), "save phonecluster\nexit\n")
+        saves = self.tmp / "config/saves"
+        saves.mkdir(parents=True)
+        for age, name in enumerate(("auto_maze_1.msav", "phonecluster.msav")):
+            (saves / name).touch()
+            os.utime(saves / name, (1000 - age, 1000 - age))
+        self.assertEqual(run(), "load auto_maze_1")
 
 
 if __name__ == "__main__":
