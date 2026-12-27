@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 config/cluster.json
 config/.cluster.json.lock
+config/selftest_last.json
+config/fieldtest.json
 logs/
 *.jsonl
 .venv/

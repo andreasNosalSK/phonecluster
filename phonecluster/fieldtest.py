@@ -208,7 +208,7 @@ def _offsite(c: Cluster) -> tuple[bool, str]:
 
 
 def _phone_off(c: Cluster) -> tuple[bool, str]:
-    off = [s.node.id for s in c.phones() if not s.online]
+    off = [s.node.id for s in c.phones() if s.node.role != "master" and not s.online]  # a Master may run no worker
     return bool(off), f"not answering: {', '.join(off) or 'none, every phone still answers'}"
 
 

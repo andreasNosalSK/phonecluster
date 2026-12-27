@@ -6,9 +6,13 @@ should **see**, and what to note if you don't. Plan about an hour; parts F to I 
 **You need:** the Master (Pi or PC) with this repository, at least one worker phone (two to test failover), your own
 phone for notifications and remote access, and access to your router's settings. A Zigbee stick only for part I.
 
-**How to report back:** for each step that doesn't match, copy the step number (e.g. `D3`), what you saw and the
-command's output. Things that worked need no notes. "Confusing" counts as a finding too: if you had to guess what a
-screen meant, write that down.
+**The guided way:** `pc fieldtest` on the Master walks you through parts A, B, D and E. It shows one step at a time,
+checks by itself what it can and asks you about the rest. Stop with `q`; the next `pc fieldtest` continues there.
+
+**How to report back:** `pc report` writes one file with the results of the guided test, versions, settings, states and
+recent errors. Passwords, keys, addresses and names are removed; still, look through it before you send it. For each step
+of the other parts that doesn't match, add the step number (e.g. `F3`) and what you saw. Things that worked need no notes.
+"Confusing" counts as a finding too: if you had to guess what a screen meant, write that down.
 
 Commands run on the Master unless the step says otherwise.
 
@@ -128,7 +132,8 @@ Do **one** of these. Tailscale is easier; WireGuard needs a router port and a pu
 ## J. After the test
 
 - Run `pc doctor` again and compare with A2.
-- Send back the list of step numbers that didn't match, plus anything that was confusing.
+- Run `pc report`, look through the file and send it, with the numbers of the steps from the other parts that didn't
+  match and anything that was confusing.
 
 When everything here passes, cut the first signed release (`scripts/release.sh 0.2.0`) so phones update to a verified
 version instead of plain `main`.
