@@ -4464,8 +4464,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps({"services": svcs}, indent=2))
             return 0
+        seen = {(s.get("name"), s.get("node_id")) for s in svcs}
+        silent = [(app, str(r["node_id"])) for app, r in sorted(ctrl.apps.load_apps_state(config_path=cfg_path).items())
+                  if r.get("node_id") and (app, r["node_id"]) not in seen]
         if not svcs:
             print("No supervised services deployed across online nodes.")
+            for app, nid in silent:
+                print(f"  {app} belongs to {nid}, which did not report it just now. If that stays so, see `pc status`")
             return 0
         rows = []
         for s in svcs:
@@ -4486,6 +4491,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 "yes" if s.get("thermal_pausable") else "no",
             ])
         print(_fmt_table(["SERVICE", "NODE", "ADAPTER", "STATUS", "RESTARTS", "UPTIME", "PORTS", "ALLOW FROM", "TH-PAUSE"], rows))
+        for s in svcs:
+            if s.get("status") == "failed":
+                print(f"  {s.get('name')} on {s.get('node_id')}: {s.get('last_error') or 'it does not run'}")
+            elif int(s.get("restarts") or 0) >= 3 and int(s.get("uptime_sec") or 0) < 60:
+                print(f"  {s.get('name')} on {s.get('node_id')} keeps stopping. Its log says why: pc apps logs {s.get('name')}")
+        for app, nid in silent:
+            print(f"  {app} belongs to {nid}, which did not report it just now. If that stays so, see `pc status`")
         return 0
 
     if action == "deploy":
@@ -4537,6 +4549,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print("  (Master ports are served while `pc dashboard` or `pc ingress serve` runs.)")
         for w in warn_lines:
             print(f"  WARN: {w}" if res.get("ok") or res.get("type") == "stack" else w, file=sys.stderr)
+        if not args.no_wait:
+            sys.stdout.flush()
+            good, bad = ctrl.apps.first_look(res)
+            for line in good:
+                print(f"  Check:  {line}.")
+            for line in bad:
+                print(f"  WARN: {line}.", file=sys.stderr)
         return 0 if res.get("ok") else 1
 
     if action in {"start", "stop", "restart", "remove"}:
@@ -8586,6 +8605,7 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
     p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
     p_apps_dep.add_argument("--dry-run", action="store_true", help="Show what would happen and where, without deploying")
+    p_apps_dep.add_argument("--no-wait", action="store_true", help="Do not look for up to 15 seconds whether it stays up and answers")
     p_apps_dep.add_argument("--start-empty", action="store_true",
                             help="With --node: start without the data that this app has on another phone. That data stays there")
     p_apps_dep.add_argument("--reset-settings", action="store_true",

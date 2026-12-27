@@ -114,7 +114,7 @@ def _read_http_error(exc: urllib.error.HTTPError) -> str:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and parsed.get("error"):
-                return str(parsed["error"])[:240]
+                return str(parsed["error"])[:900]  # the worker's errors end with what to do
         except ValueError:
             pass
         return raw[:240]
@@ -933,6 +933,25 @@ def plan_spread(
     return planned
 
 
+_REJECTION_HELP = (  # part of a rejection -> what a person can do about it
+    ("offline", "Switch the phone on and check its Wi-Fi; `pc status` shows whether it answers"),
+    ("overheated", "Let the phone cool down: off the charger, out of its case, out of the sun"),
+    ("insufficient RAM", "Stop an app you do not need there (`pc apps ps`, `pc apps stop <app>`), or add a phone with more memory"),
+    (" incompatible with ", "This app has no version for that processor, so it needs another phone"),
+    ("Docker runtime not detected", "Docker is missing or not running on that phone: `pc doctor` shows what to do"),
+    ("no matching adapter", "This app needs another kind of phone: `pc apps info {name}` shows which"),
+    ("cordoned", "To use a cordoned phone again: `pc node uncordon <phone>`"),
+)
+
+
+def _what_helps(rejections: list[str], name: str) -> str:
+    """At most two next steps for the reasons why no phone can take an app."""
+    if not rejections:
+        return ". Is the phone's name right, and is its worker running? See `pc status`"
+    found = [text.replace("{name}", name) for part, text in _REJECTION_HELP if any(part in r for r in rejections)]
+    return "".join(f". {t}" for t in found[:2])
+
+
 def select_node_for_app(
     profile: dict[str, Any],
     snapshots: list[Any],
@@ -1068,7 +1087,7 @@ def select_node_for_app(
 
     if not scored:
         detail = "; ".join(rejections[:8]) if rejections else "no online nodes"
-        raise ValueError(f"No eligible node found for '{profile['name']}': {detail}")
+        raise ValueError(f"No eligible node found for '{profile['name']}': {detail}{_what_helps(rejections, profile['name'])}")
 
     scored.sort(key=lambda item: item[0])
     _, best_snap, best_adapter, best_reason = scored[0]
@@ -1355,7 +1374,7 @@ class AppManager:
                 next_h, next_p, _ = self.controller.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
-        return 503, {"error": last_err or "worker unreachable"}
+        return 503, {"error": last_err or "worker unreachable", "no_reply": True}
 
     def list_deployed(
         self,
@@ -2314,6 +2333,9 @@ class AppManager:
         if code != 200 or not resp.get("deployed"):
             if released:
                 ingress_manager.sync_with_config()
+            if resp.get("no_reply"):
+                resp["error"] = (f"{node.id} stopped answering during the deploy ({resp['error']}). Check that the phone is on and in "
+                                 f"the network (`pc status`), then run the same command again. `pc apps ps` shows what runs now")
             return {
                 "ok": False,
                 "type": "app",
@@ -2459,6 +2481,59 @@ class AppManager:
                 "or the Login button in Apps & Stacks."
             )
         return result
+
+    def first_look(self, result: dict[str, Any], *, wait_sec: float = 15.0) -> tuple[list[str], list[str]]:
+        """Whether the containers that `deploy` just started stay up and answer: `(good news, warnings)`.
+
+        A container that started says little: it may stop again at once, or never open its port.
+        """
+        steps = [s for s in result.get("services") or [result] if isinstance(s, dict)]
+        waiting = {str(s["name"]): str(s["node_id"]) for s in steps
+                   if s.get("ok") and s.get("adapter") == "tier3_docker" and s.get("node_id") and not s.get("shared")}
+        good: list[str] = []
+        warnings: list[str] = []
+        start = time.monotonic()
+        while waiting:
+            passed = time.monotonic() - start
+            for name, node_id in list(waiting.items()):
+                with self.controller.config_lock:
+                    node = self.controller.config.get_node(node_id)
+                code, resp = self._worker_request(node, "POST", f"/services/{name}/action", payload={"action": "check"},
+                                                  timeout_sec=10.0, max_attempts=1)
+                seen = resp.get("check")
+                if code in (400, 404, 405) or (code == 200 and not isinstance(seen, dict)):
+                    del waiting[name]  # an older worker cannot tell
+                    continue
+                if code != 200 or seen.get("paused"):
+                    hot = code == 200 and seen["paused"] == "too hot"
+                    if hot or passed >= wait_sec:
+                        warnings.append(f"'{name}' waits, because {node_id} is too hot. It starts by itself when the phone has cooled down"
+                                        if hot else f"'{name}' was started, but {node_id} could not say yet how it is doing. Look with `pc apps ps`")
+                        del waiting[name]
+                    continue
+                port, restarts = seen.get("port") or {}, int(seen.get("restarts") or 0)
+                up = seen.get("state") == "running"
+                # "created" after a start: Podman gave up starting it again
+                if restarts >= 2 or seen.get("state") in ("exited", "dead") or (seen.get("state") == "created" and passed >= 4.0):
+                    warnings.append(f"'{name}' was started, but it keeps stopping. Its log says why: pc apps logs {name}. Often a "
+                                    f"setting is missing: pc apps info {name} lists them, --env NAME=VALUE sets one")
+                elif seen.get("health") == "unhealthy":
+                    warnings.append(f"'{name}' runs, but its own health check fails. Its log may say why: pc apps logs {name}")
+                elif up and seen.get("health") != "starting" and (port.get("answers") if port else passed >= min(4.0, wait_sec)):
+                    good.append(f"'{name}' runs" + (f" and answers on port {port['port']}" if port else ""))
+                elif passed >= wait_sec:
+                    if seen.get("health") == "starting":
+                        what = "its own health check has not passed yet"
+                    else:
+                        what = f"it does not answer on port {port['port']} yet" if up and port else f"it is {seen.get('state')} now"
+                    warnings.append(f"'{name}' was started, but {what}. The first start of a big app can take minutes. Look again with "
+                                    f"`pc apps ps`; its log: pc apps logs {name}")
+                else:
+                    continue
+                del waiting[name]
+            if waiting:
+                time.sleep(1.0)
+        return good, warnings
 
     # -- an app that is deployed again ----------------------------------------------
 
@@ -2803,7 +2878,7 @@ class AppManager:
             backups = self.controller.app_backups.old_archives(name)
             if backups:
                 notes.append(f"{len(backups)} backup{'s' if len(backups) != 1 else ''} stay{'s' if len(backups) == 1 else ''} on the Master. "
-                             f"To delete them too: pc backup delete {name}")
+                             f"To delete {'it' if len(backups) == 1 else 'them'} too: pc backup delete {name}")
         except (KeyError, OSError, ValueError) as exc:
             LOG.debug("Nothing to say about what '%s' left behind: %s", name, exc)
         return notes

@@ -445,7 +445,10 @@ them all. An app that keeps data also keeps its version; only `pc apps upgrade` 
 
 With `--node <other phone>`, an app without data starts there and its old copy is removed, also later if that phone is off now.
 An app with data is refused, because it would start empty: move it as shown above, or add `--start-empty` to leave the data
-on the old phone. If a deploy fails, the version that ran before runs again.
+on the old phone. If a deploy fails, the version that ran before runs again. On a phone without free space nothing is changed.
+
+After a deploy, `pc` looks for up to 15 seconds whether the app stays up and answers on its port (`--no-wait` skips that).
+`pc apps ps` says below its table why an app does not run and what to do.
 
 ### 2b. Scheduled, Verified Backups and Automatic Failover (`pc backup`, `pc failover`)
 
