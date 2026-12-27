@@ -28,8 +28,10 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "grafana/grafana-oss:latest",
+      "image": "grafana/grafana:13.4.1",
       "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "install_script": "scripts/apps/grafana_start.sh",
       "entrypoint": "/bin/sh",
       "command": ["/var/lib/grafana/grafana_start.sh"],

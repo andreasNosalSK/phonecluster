@@ -29,7 +29,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "bluenviron/mediamtx:1",
+      "image": "bluenviron/mediamtx:1.23.0",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,
