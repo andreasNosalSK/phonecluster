@@ -25,6 +25,9 @@
     "tier3_docker": {
       "image": "python:3.12-slim",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
       "install_script": "scripts/apps/canbus_analyzer.py",
       "mounts": [{ "subpath": "app", "container": "/app" }],
       "command": ["python3", "/app/canbus_analyzer.py"],

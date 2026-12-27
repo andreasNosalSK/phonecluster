@@ -26,8 +26,11 @@
       "start_cmd": "iperf3 -s -p 5201"
     },
     "tier3_docker": {
-      "image": "networkstatic/iperf3:latest",
+      "image": "networkstatic/iperf3:3.22.1",
       "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 64,
       "mounts": [],
       "command": ["-s", "-p", "5201"],
       "env": {}

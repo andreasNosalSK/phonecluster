@@ -20,8 +20,10 @@
   "env_defaults": {},
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/gchq/cyberchef:latest",
+      "image": "ghcr.io/gchq/cyberchef:11.7.0",
       "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 64,
       "mounts": [],
       "env": {},
       "cap_drop": ["ALL"]

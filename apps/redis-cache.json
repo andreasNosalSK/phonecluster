@@ -22,8 +22,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "redis:7-alpine",
+      "image": "redis:7.4.12-alpine",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "command": ["sh", "-c", "case \"$REDIS_PASSWORD\" in ''|'{{'*) echo 'REDIS_PASSWORD is missing; refusing to expose Redis without a password' >&2; exit 1;; esac; exec docker-entrypoint.sh redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\""],
       "env": {}

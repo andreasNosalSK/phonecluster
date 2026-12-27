@@ -25,6 +25,10 @@
     "tier3_docker": {
       "image": "python:3.12-slim",
       "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "run_as_worker_user": true,
+      "pids_limit": 128,
       "install_script": "scripts/apps/vibration_fft_service.py",
       "mounts": [{ "subpath": "app", "container": "/app" }],
       "command": ["python3", "/app/vibration_fft_service.py"],
