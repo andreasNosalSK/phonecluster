@@ -472,7 +472,8 @@ def renew(controller: Any, node: Any, say: Callable[[str], None] = print, *,
     if status == 404:
         raise HostKeyError(f"{node.id} still runs an older PhoneCluster. Update it with: pc sync --node-id {node.id}")
     if status != 200:
-        raise HostKeyError(f"{node.id} does not answer over its verified connection: {str(now.get('error') or status)[:200]}")
+        raise HostKeyError(f"{node.id} does not answer over its verified connection. Is it on, and does `pc status` show it "
+                           f"as online? ({str(now.get('error') or status)[:200]})")
     if now.get("running") and not now.get("keys") and not now.get("unfinished"):
         raise HostKeyError(f"{node.id}: another SSH server than the one of its PhoneCluster worker answers on port "
                            f"{_phone_port(node)}, so its keys cannot be changed from here.")

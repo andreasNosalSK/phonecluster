@@ -3088,7 +3088,8 @@ def _new_ssh_host_keys(ctrl: Any, node_id: str) -> int:
         wanted = {n for group in groups for n in group} | set(unfinished)
         nodes = [n for n in nodes if n.id in wanted]
         if not nodes:
-            print("No phones that can be reached share an SSH key. To change the keys of one anyway: pc ssh --new-host-keys <phone>")
+            print("No phones share an SSH key. Phones that are off, or that still need `pc sync` after an update, were not checked.\n"
+                  "To change the keys of one anyway: pc ssh --new-host-keys <phone>")
             return 0
     failed = 0
     for node in nodes:

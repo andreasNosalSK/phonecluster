@@ -346,6 +346,12 @@ Some Ubuntu Touch images (read-only rootfs) and minimal ROMs lack it. Such a wor
 - Run the cluster over an encrypted **WireGuard** or **Tailscale** overlay. Put each phone's overlay address (`10.x.y.z` or `100.x.y.z`, or its `*.ts.net` name) in its `host`, and keep it on `pc tls allow-http <id>`. The overlay encrypts and authenticates the traffic, and HMAC request signing still applies. Also turn on `network.enforce_worker_source_ip` with the Master's overlay address, so the worker accepts only the Master.
 - Keep control traffic off Wi-Fi with USB-hub mode (ADB or RNDIS), and still pin where you can: `adb tcpip` (ADB over Wi-Fi) and shared USB hosts are not private.
 
+### SSH keys of the phones
+- `ssh` recognises a phone by its host key. Phones that were set up from one copied Debian image had the same key, so one could pose as another. New ones create their own at the first start. For existing ones, `pc doctor` and "Needs attention" name the phones, and `pc ssh --new-host-keys` gives each its own key. The phones stay reachable while that runs, even if one goes off half way: run the same command again to finish.
+- PhoneCluster reads the keys over the worker's pinned TLS connection, or over the USB cable during a rooted setup, and keeps them in `config/ssh_known_hosts`. `pc ssh`, `pc sync`, `pc copy` and the file from `pc ssh --write-ssh-config` then accept no other key. For a phone whose worker has not answered yet, `ssh` asks as usual.
+- The file from `pc ssh --write-ssh-config --via-master ...` is for another computer, which does not have that list, so `ssh` asks there on first use.
+- The first contact of `pc ssh-setup` has no second channel to check the key. On a network you share with others, compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the phone's own screen.
+
 ### What this does not cover
 - Other service ports, such as llama.cpp RPC `50052`, MQTT `1883`, distcc, and app web UIs, are separate protocols. See [section 7](#7-secure-by-default-app-services-generated-logins--guarded-ports); on shared Wi-Fi, prefer USB-hub mode or a VPN overlay for them.
 - The dashboard (`8080`) and the pairing port (`8767`) still use plain HTTP on the LAN. Pairing protects its secrets with DH + PIN. For the dashboard, use `pc dashboard --require-auth` on shared Wi-Fi and a VPN overlay for remote access.
