@@ -1,9 +1,8 @@
 __pycache__/
 *.py[cod]
-config/cluster.json
-config/.cluster.json.lock
-config/selftest_last.json
-config/fieldtest.json
+# The cluster's settings, tokens and saved state: never part of the repository
+config/*
+!config/cluster.example.json
 logs/
 *.jsonl
 .venv/

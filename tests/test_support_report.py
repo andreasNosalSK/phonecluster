@@ -88,6 +88,27 @@ class ScrubberTests(unittest.TestCase):
             text = text.replace("GET /x?y=hunter2 HTTP/1.1 ", "")
             self.assertNotIn("hunter2", Scrubber().clean(text), text)
 
+    def test_secrets_in_the_messages_of_apps_that_the_master_does_not_know(self) -> None:
+        for line, secret in (
+            ("mqtt: login bob:Tr0ub4dor&3 failed", "Tr0ub4dor"),
+            ("MQTT_PASSWORD=correct horse battery", "horse"),
+            ('WPA passphrase for "Blue House" is kocka123', "kocka123"),
+            ('WPA passphrase for "Blue House" is kocka123', "Blue House"),
+            ("sshpass -p hunter22 ssh pi@10.0.0.4", "hunter22"),
+            ("redis-cli -h db -a Sup3rS3cret ping", "Sup3rS3cret"),
+            ("redis-server --requirepass Abc123", "Abc123"),
+            ("mysql -uroot -pGeheim77 db", "Geheim77"),
+            ("ntfy topic home-alerts-kx92", "kx92"),
+            ("Your code is 482913", "482913"),
+            ("aws wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalr"),
+        ):
+            with self.subTest(line):
+                self.assertNotIn(secret, Scrubber().clean(line))
+        for line in ("exit code is 137", "MQTT_PASSWORD_FILE is unset", "topic zigbee2mqtt/bridge/state", "podman -p 8080:80 run",
+                     "mysql -h db -P 3306 ping", "password for admin is not set", "login failed for admin"):
+            with self.subTest(line):
+                self.assertEqual(Scrubber().clean(line), line)
+
     def test_numbers_that_identify(self) -> None:
         for text, hidden in (
             ("PIN: 482913", "482913"), ("Pairing PIN 482 913", "482"), (f"PIN: {format_pin('482913')}", "913"), ('{"pin":482913,"a":1}', "482913"),

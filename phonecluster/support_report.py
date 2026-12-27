@@ -45,7 +45,7 @@ SET, NOT_SET = "[set, not shown]", "[not set]"
 # --------------------------------------------------------------------------- what must not be in the file
 
 _SECRET_WORD = (
-    r"passw(?:or)?d|passwd|passwort|passphrase|passcode|heslo|pwd|secret|token|credential|cookie|psk|preshared|"
+    r"passw(?:or)?d|passwd|passwort|passphrase|requirepass|masterauth|passcode|heslo|pwd|secret|token|credential|cookie|psk|preshared|"
     r"webhook|api[_-]?key|apikey|access[_-]?code|unlock[_ -]?code|login[_ -]?code|pairing[_ -]?code|pairing[_ -]?pin"
 )
 _SECRET_KEY = re.compile(
@@ -57,6 +57,15 @@ _NAMED_SECRET = re.compile(
     r"(?P<value>\\\"(?:(?!\\\").)*\\\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|-?\d+(?=[ \t]*[,}\]])|[^\n]+)")
 _SECRET_OPTION = re.compile(rf"(?i)((?<![\w-])--?[\w-]{{0,40}}(?:{_SECRET_WORD}|key|pin)[\w-]{{0,40}}[ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|\S+)")
 _USER_OPTION = re.compile(r"((?:^|\s)(?:-u|--user)[ =])\S+:\S+")
+# Programs whose one-letter option is a password: sshpass -p x, redis-cli -a x, mysql -px, mosquitto_pub -P x
+_SHORT_OPTION = re.compile(
+    r"(\b(?:sshpass[^\n|;&]*?[ \t]-p|(?:redis|valkey)-cli[^\n|;&]*?[ \t]-a|(?:mysql|mariadb)[\w-]*[^\n|;&]*?[ \t]-p|"
+    r"mosquitto_(?:pub|sub|rr)[^\n|;&]*?[ \t]-P)[ \t]*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s-]\S*)")
+# "login bob:hunter2", "credentials admin/hunter2"
+_LOGIN_PAIR = re.compile(r"(?i)\b((?:login|credentials?|logged in as|user(?:name)?)[ \t]+(?:for[ \t]+)?[\w.@-]{1,64}[:/])(?!/)([^\s:/\"',;]{4,})")
+# "passphrase for "Home" is hunter2", "your code is 123456", "ntfy topic my-alerts"
+_SECRET_FOR = re.compile(r"(?i)\b((?:passwords?|passphrase|passcode|token|pin|key|code)[ \t]+(?:for|of)[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)[ \t]+(?:is|=|:)[ \t]*)(\S+)")
+_CODE_IS = re.compile(r"(?i)\b((?:code|otp)[ \t]+(?:is|was)[ \t]+|topic[ \t]+)(?=[\w-]*\d)([\w-]{4,})(?![\w/-])")
 # "password is hunter2", "PIN 123456", "token 'abc'": words follow each other without a sign between them
 _SPOKEN_SECRET = re.compile(
     r"(?i)\b(?P<key>passwords?|passwort|passphrase|passcode|pin|token|secret|(?:api|access|secret|private)[ _-]?key|(?:unlock|login|pairing|access) code)"
@@ -75,7 +84,7 @@ _HEADER_LINE = re.compile(r"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie|x-[\
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic|digest)[ \t]+(?=\S*[\d=._+/-]|\S{16})[^\s\"',;]+")
 _PEM = re.compile(r"-----BEGIN [^-\n]+-----.*?(?:-----END [^-\n]+-----|\Z)|^[A-Za-z0-9+/=\n]+\n-----END [^-\n]+-----", re.S | re.M)
 _BASE64_LINE = re.compile(r"(?m)^[ \t]*[A-Za-z0-9+/]{40,}={0,2}[ \t]*$")
-_BASE64_WORD = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42,}={0,2}(?![A-Za-z0-9+/=])")
+_BASE64_WORD = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
 _BASE64_PADDED = re.compile(r"(?<![A-Za-z0-9+/])(?=[A-Za-z+/]*\d|[A-Za-z0-9+/]*[A-Z])[A-Za-z0-9+/]{14,}={1,2}(?![A-Za-z0-9=])")
 _TYPED_KEY = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z2-7]{4}[ -]){5,}[A-Z2-7]{1,4}(?![A-Za-z0-9])")  # pc backup offsite key
 _JWT = re.compile(r"\beyJ[\w-]{6,}(?:\.[\w-]*){1,4}")
@@ -97,6 +106,7 @@ _BY_ID = re.compile(r"(/dev/(?:serial|disk|input)/by-[\w-]+/)[^\s\"',;)]+")
 _SERIAL = re.compile(r"(?i)\b((?:usb_?)?serial(?:[ _-]?(?:number|no))?|serialno|imei|imsi|iccid|meid|android[_ ]id)"
                      r"(\\?[\"']?[ \t]*(?:[=:]|is)[ \t]*\\?[\"']?)([\w.:@-]{4,})")
 _ADB_ROW = re.compile(r"(?m)^([ \t]*)(\S{6,64})([ \t]+(?:device|unauthorized|offline|recovery|sideload)\b)")
+_WIFI_FOR = re.compile(r"(?i)\b((?:wpa\d?|wi-?fi|wlan)[\w -]{0,30}[ \t]for[ \t]+)(\"[^\"\n]*\"|'[^'\n]*')")
 _WIFI = re.compile(r"(?i)\b([be]?ssid|wi-?fi name|wlan name|network name)(\\?[\"']?[ \t]*(?:[=:]|is|[ \t](?=[\"']))[ \t]*)"
                    r"(\\?\"[^\"\n]*\"|'[^'\n]*'|[^\n]+)")
 _HOME = re.compile(r"(?<![\w.])((?:/var)?/home/|/Users/)([^/\s\"',;:)]+)")
@@ -226,10 +236,13 @@ class Scrubber:
         text = _HEADER_LINE.sub(lambda m: m[1] + m[2] + HIDDEN, text)
         text = _URL.sub(self._url, text)
         text = _AUTH_SCHEME.sub(lambda m: f"{m[1]} {HIDDEN}", text)
+        text = _WIFI_FOR.sub(lambda m: m[1] + "<wifi>", text)
         text = _WIFI.sub(lambda m: m[1] + m[2] + "<wifi>", text)
         text = _NAMED_SECRET.sub(_hide_named, text)
         text = _SECRET_OPTION.sub(lambda m: m[0] if m[2].lower() in _NO_SECRET_WORDS else m[1] + HIDDEN, text)
         text = _USER_OPTION.sub(lambda m: m[1] + HIDDEN, text)
+        for pattern in (_SHORT_OPTION, _LOGIN_PAIR, _SECRET_FOR, _CODE_IS):
+            text = pattern.sub(lambda m: m[0] if m[2].strip(".,;").lower() in _NO_SECRET_WORDS else m[1] + HIDDEN, text)
         text = _SPOKEN_SECRET.sub(_hide_spoken, text)
         for pattern in (_TYPED_KEY, _ALERT_TOPIC, _TELEGRAM, _JWT, _BASE64_LINE, _BASE64_WORD, _BASE64_PADDED, _MASKED):
             text = pattern.sub(lambda m: m[0] if pattern is _BASE64_WORD and _is_path(m[0]) else HIDDEN, text)
@@ -360,7 +373,8 @@ def _hide_named(m: "re.Match[str]") -> str:
             return f"{m['key']}{m['sep']}{quote}{HIDDEN}{quote if value.endswith(quote) else ''}" + (
                 "" if not quote or value.endswith(quote) else "")
     if "=" in m["sep"] and not m["gap"] and not m["sep"].endswith((" ", "\t")):  # a=b c=d: only up to the next blank
-        rest = re.split(r"(?=[ \t])", value, maxsplit=1)
+        end = r"(?=[ \t]+[A-Za-z_][\w.-]*=|$)" if m["key"].isupper() else r"(?=[ \t])"
+        rest = re.split(end, value, maxsplit=1)
         return f"{m['key']}{m['sep']}{HIDDEN}" + (_NAMED_SECRET.sub(_hide_named, rest[1]) if len(rest) > 1 else "")
     return f"{m['key']}{m['sep']}{HIDDEN}"
 
