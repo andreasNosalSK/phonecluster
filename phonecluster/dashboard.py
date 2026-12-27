@@ -11601,7 +11601,8 @@ function renderDeployedServices() {
           + '<td><strong>' + esc(s.name) + '</strong>' + (s.thermal_pausable ? ' <span class="pill warn" title="Pauses while the phone is too hot">TH</span>' : '')
           + '<div class="svc-sub mono">' + esc(sub) + '</div></td>'
           + '<td class="mono" data-label="Phone"><button type="button" class="linklike mono" onclick="openPhonePage(' + jsArg(s.node_id) + ')">' + esc(s.node_id) + '</button></td>'
-          + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ')) + '</span></td>'
+          + '<td data-label="Status"><span class="pill ' + stCls + '">' + esc(st.replace(/_/g, ' ')) + '</span>'
+          + (st === 'failed' && s.last_error ? '<div class="svc-sub" style="white-space:normal; overflow-wrap:anywhere; max-width:44ch;">' + esc(s.last_error) + '</div>' : '') + '</td>'
           + '<td class="mono" data-label="Ports">' + portsHtml + '</td>'
           + '<td class="svc-actions" style="white-space:nowrap;">'
           + '<button class="small" onclick="viewAppLogs(' + jsArg(s.name) + ',' + jsArg(s.node_id) + ')">Logs</button> '

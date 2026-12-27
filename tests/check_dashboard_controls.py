@@ -389,6 +389,43 @@ class DashboardControls(unittest.TestCase):
         expect(waiting).to_contain_text("db on w1 and w2")
         expect(waiting.locator("button")).to_have_text(["Check both copies…"])
 
+    def test_a_failed_app_shows_its_reason_as_text_and_fits_a_phone(self):
+        reason = "Port 8080 is already used by 'web' on this phone. <img src=x onerror=boom()> " + "x" * 120
+        self.get_json["/api/apps/deployed"] = {"services": [
+            {"node_id": "phone-a", "name": "blog", "status": "failed", "last_error": reason},
+            {"node_id": "phone-a", "name": "web", "status": "running", "last_error": "old news"}]}
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        self.page.locator("#tab-apps").click()
+        table = self.page.locator("#apps-deployed-table")
+        expect(table).to_contain_text(reason)
+        expect(table).not_to_contain_text("old news")
+        self.assertEqual(table.locator("img").count(), 0)
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= 320"))
+
+    def test_starting_an_app_without_its_data_needs_a_yes(self):
+        self.responses["/api/apps/deploy"] = {"code": "data_elsewhere", "error": "The data of 'db' is on w1."}
+        self.page.locator("#tab-apps").click()
+        asked = []
+        self.page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+        self.page.evaluate("deployCatalogApp('db', false, null)")
+        self.assertIn("The data of 'db' is on w1.", asked[0])
+        sent = [body for path, body in self.calls if path == "/api/apps/deploy"]
+        self.assertEqual([b.get("start_empty") for b in sent], [None])
+        self.page.once("dialog", lambda d: d.accept())
+        self.page.evaluate("deployCatalogApp('db', false, null)")
+        sent = [body for path, body in self.calls if path == "/api/apps/deploy"]
+        self.assertEqual([b.get("start_empty") for b in sent], [None, None, True])
+
+    def test_backups_of_a_removed_app_are_listed_with_the_way_to_delete_them(self):
+        self.get_json["/api/reliability"] = {
+            "can_restore": True, "jobs": [], "failover": {"nodes": {}},
+            "backups": {"enabled": True, "now": 100000, "apps": [
+                {"app": "gone", "deployed": False, "node_id": "w1", "health": "removed", "archives": 2,
+                 "old_archives": 2, "old_size_bytes": 2048}]}}
+        self.page.locator("#tab-apps").click()
+        expect(self.page.locator("#reliability-backups")).to_contain_text("2 kept, 2")
+        expect(self.page.locator("#reliability-backups")).to_contain_text("pc backup delete gone")
+
     def backups_fixture(self, **offsite):
         self.get_json["/api/reliability"] = {
             "can_restore": True, "jobs": [], "failover": {"nodes": {"w1": {"state": "online"}}},
