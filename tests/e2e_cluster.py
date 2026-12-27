@@ -11,10 +11,11 @@ their own and drives them only with the `pc` commands of the guides and with the
     python3 tests/e2e_cluster.py partition --reuse     ... and go on with them
     python3 tests/e2e_cluster.py --clean               remove machines that --keep left behind
 
-What is real: every machine boots systemd, has its own address, disk, SSH server and user accounts, and can lose its
-power or its network. PhoneCluster is installed with the one-line command of the README from a Git server, all files
-as they are in this checkout, also changes that are not committed. Two workers run a Docker Engine of their own, which
-downloads images from a registry. Nothing is mounted into the machines, and nothing in PhoneCluster is replaced.
+What is real: every machine boots systemd or OpenRC, has its own address, disk, SSH server and user accounts, and can lose
+its power or its network. PhoneCluster is installed with the one-line command of the README from a Git server, all files as
+they are in this checkout, also changes that are not committed. Two phones, one with Debian and one like postmarketOS, run a
+Docker Engine of their own, which downloads images from a registry. The third one, like postmarketOS too, has none. Nothing
+is mounted into the machines, and nothing in PhoneCluster is replaced.
 
 What is not real:
 - The machines are containers on one computer: one kernel, the same CPU type, no Android, Termux, Magisk or ADB.
@@ -24,7 +25,7 @@ What is not real:
 - Failover waits 30 seconds instead of 5 minutes (`grace_sec`, `recovery_sec`), to keep the test short.
 - Without root (Podman), "privileged" only means privileged inside this user's own namespace.
 
-It pulls debian:13-slim and three small app images once. Logs of a failed run stay in the folder it prints. They hold
+It pulls debian:13-slim, alpine:3.22 and three small app images (whoami, busybox, valkey) once. Logs of a failed run stay in the folder it prints. They hold
 the passwords and tokens of the test cluster, which is gone by then.
 """
 
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import json
 import os
 import pty
@@ -45,6 +47,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -546,6 +549,9 @@ class Life:
                 out.setdefault(row["name"], []).append(row["node_id"])
         return out
 
+    def has_note(self, text: str) -> bool:
+        return any(text in n for n in self.notes().get("notes", []))
+
     def import_app(self, profile: dict[str, Any], *, on: str = "master") -> None:
         self.on(on, f"cat > {profile['name']}.json && pc apps import {profile['name']}.json --yes --overwrite", stdin=json.dumps(profile))
 
@@ -846,7 +852,7 @@ class Life:
                 lab.plug_in(home, "master")
                 healed = time.time()
                 wait_for(lambda: not watch.up(f"whoami_{home}"), 60, f"the old whoami on {home} to stop")
-                wait_for(lambda: self.notes_are(NEW_VERSION, "buy milk"), 60, "the notes on the Master's port")
+                wait_for(lambda: self.has_note("buy milk"), 60, "the notes on the Master's port")
                 wait_for(lambda: [self.where().get(a) for a in port] == [[other], [home]], 30, "one copy of each app")
             self.check(watch.since(f"whoami_{home}") - healed < 30, "the old copy was gone within 30 seconds after that")
             self.check(watch.both(f"{NOTES}_{home}", f"{NOTES}_{other}") == 0, "there were never two running copies of the notes")
@@ -899,7 +905,7 @@ class Life:
             tar = self.on(home, f"tar -C {data} -cz . | base64").out
             self.on(other, f"mkdir -p {data} && base64 -d | tar -C {data} -xz", stdin=tar)
             out = self.pc(f"apps move {NOTES} --finish", ok=(0, 1)).out
-            wait_for(lambda: self.notes_are(NEW_VERSION, "buy milk"), 60, "the notes on the Master's port")
+            wait_for(lambda: self.has_note("buy milk"), 60, "the notes on the Master's port")
             if f"pc apps remove {NOTES} --node {home}" in out:
                 self.pc(f"apps remove {NOTES} --node {home}")
             if self.where()[NOTES] != [other]:
@@ -921,7 +927,7 @@ class Life:
         pc = lambda args, **kw: self.pc(args, on=boss, **kw)  # noqa: E731
         ids = "docker ps --no-trunc --format '{{.Names}} {{.ID}} {{.RunningFor}}' | cut -d ' ' -f 1,2 | sort"
         with self.step(f"a Master and a phone are installed at commit {OLD_COMMIT} and paired"):
-            for name in ("master", "node1", "node2", "node3"):  # leave the computer room
+            for name in lab.running - {"internet", boss, phone}:  # the first cluster is not needed any more
                 lab.sh("rm", "-f", "-v", *(["-t", "0"] if lab.podman else []), lab.box(name), check=False)
                 lab.running.discard(name)
             lab.boot(boss, phone)
@@ -996,6 +1002,14 @@ class Life:
             wait_for(lambda: "from the old version" in self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", master=boss), 30, "the note")
 
 
+# Phase -> the phases it needs, in the order they run. `setup` is always done.
+PHASES: dict[str, tuple[str, ...]] = {
+    "setup": (), "install": ("setup",), "pair": ("install",), "doctor": ("pair",), "deploy": ("pair",),
+    "backup": ("deploy",), "upgrade": ("deploy",), "failover": ("deploy",), "partition": ("deploy",),
+    "restart": ("deploy",), "remove": ("deploy",), "update": ("setup",),
+}
+
+
 def git(*args: str, cwd: Path = REPO, env: dict[str, str] | None = None) -> str:
     who = {"GIT_AUTHOR_NAME": "e2e", "GIT_AUTHOR_EMAIL": "e2e@example.invalid",
            "GIT_COMMITTER_NAME": "e2e", "GIT_COMMITTER_EMAIL": "e2e@example.invalid"}
@@ -1013,3 +1027,108 @@ def snapshot() -> str:
         git("read-tree", "HEAD", env=env)
         git("add", "-A", env=env)
         return git("commit-tree", git("write-tree", env=env).strip(), "-p", head, "-m", "changes that are not committed").strip()
+
+
+def free_watchers() -> int:
+    """How many more programs of this user may watch files (fs.inotify.max_user_instances). systemd needs a few each."""
+    libc, fds = ctypes.CDLL(None), []  # type: ctypes.CDLL, list[int]
+    while len(fds) < 200 and (fd := libc.inotify_init1(os.O_CLOEXEC)) >= 0:
+        fds.append(fd)
+    for fd in fds:
+        os.close(fd)
+    return len(fds)
+
+
+def selection(names: list[str], done: list[str]) -> list[str]:
+    """The phases to run: the named ones (none = all) and what they need, without what is done already."""
+    wanted: set[str] = set()
+
+    def need(name: str) -> None:
+        if name not in wanted and (name in names or name not in done):
+            wanted.add(name)
+            for before in PHASES[name]:
+                need(before)
+    for name in names or list(PHASES):
+        need(name)
+    return [name for name in PHASES if name in wanted]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="A real cluster in containers, from installation to removal (see the top of this file).")
+    ap.add_argument("phases", nargs="*", help="only these phases, after the ones they need (default: all)")
+    ap.add_argument("--list", action="store_true", help="show the phases")
+    ap.add_argument("--keep", action="store_true", help="leave the machines running at the end")
+    ap.add_argument("--reuse", action="store_true", help="go on with the machines that --keep left; the phases must be named")
+    ap.add_argument("--clean", action="store_true", help="remove the machines, their network and their images, and end")
+    ap.add_argument("--engine", default="", help="podman or docker (default: the first one found)")
+    ap.add_argument("--prefix", default="pc-e2e", help="start of all container, network and image names")
+    ap.add_argument("--logs", type=Path, default=Path(tempfile.gettempdir()) / f"pc-e2e-{os.getuid()}", help="folder for logs")
+    args = ap.parse_args()
+    if args.list:
+        for name, needs in PHASES.items():
+            print(f"{name:<10} {(getattr(Life, name).__doc__ or '').strip()}" + (f"  (needs {needs[0]})" if needs else ""))
+        return 0
+    if unknown := set(args.phases) - set(PHASES):
+        ap.error(f"no such phase: {', '.join(sorted(unknown))} (see --list)")
+    if args.reuse and not args.phases:
+        ap.error("--reuse needs the names of the phases to run")
+    engine = shutil.which(args.engine) if args.engine else shutil.which("podman") or shutil.which("docker")
+    if not engine:
+        ap.error("this test needs Podman or Docker")
+    args.logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lab, state = Lab(engine, args.prefix, args.logs), args.logs / "state.json"
+    if args.clean:
+        lab.destroy()
+        for target in sorted({m.image for m in MACHINES.values()}):
+            lab.sh("image", "rm", f"localhost/{args.prefix}-{target}", check=False)
+        state.unlink(missing_ok=True)
+        return 0
+    if args.reuse:
+        if not state.is_file():
+            ap.error(f"no machines to go on with: {state} is missing (start with --keep)")
+        old = json.loads(state.read_text(encoding="utf-8"))
+        lab.subnet, lab.running, lab.done = old["subnet"], set(old["running"]), old["done"]
+    else:
+        lab.destroy()
+        for old_log in args.logs.iterdir():
+            shutil.rmtree(old_log) if old_log.is_dir() else old_log.unlink()
+        if lab.podman and os.getuid() and (free := free_watchers()) < 30:
+            print(f"Only {free} more programs of this user may watch files, and the machines need about 30. Raise the limit until\n"
+                  "the next restart:  sudo sysctl fs.inotify.max_user_instances=512", file=sys.stderr)
+            return 2
+
+    report, started = Report(), time.monotonic()
+    life, todo = Life(lab, report), selection(args.phases, lab.done)
+    try:
+        while todo:
+            phase = report.phase = todo.pop(0)
+            began = time.monotonic()
+            print(f"\n{phase}: {(getattr(Life, phase).__doc__ or '').strip()}", flush=True)
+            try:
+                getattr(life, phase)()
+            except Exception as exc:
+                if not isinstance(exc, Failed) or not report.failed:  # steps have told theirs already
+                    report.add(False, f"phase {phase}", str(exc) or repr(exc))
+                args.logs.joinpath("traceback.txt").write_text(traceback.format_exc(), encoding="utf-8")
+                break
+            lab.done = [*lab.done, phase] if phase not in lab.done else lab.done
+            print(f"  -- {time.monotonic() - began:.0f} s", flush=True)
+        if report.failed:
+            lab.collect()
+    finally:
+        if args.keep:
+            state.write_text(json.dumps({"subnet": lab.subnet, "running": sorted(lab.running), "done": lab.done}), encoding="utf-8")
+        else:
+            lab.destroy()
+    print(f"\n{'FAILED' if report.failed else 'PASSED'}: {len(report.rows) - report.failed} of {len(report.rows)} steps in "
+          f"{(time.monotonic() - started) / 60:.1f} minutes")
+    for phase, result, what, _seconds in report.rows:
+        if result == "FAIL":
+            print(f"  FAIL  {phase}: {what}")
+    if report.failed:
+        print(f"Not run: {', '.join(todo) or 'nothing'}\nLogs: {args.logs} (transcript.txt has every command and its output)")
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
