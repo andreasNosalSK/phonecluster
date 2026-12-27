@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import leftovers
 from .allowfrom import merge_allow_from, validate_allow_from
 from .config import (
     ENV_KEY_RE,
@@ -837,6 +838,7 @@ def bootstrap_script_requires(
 # Rolling Log File (max 5 MB x 3 rotated backups) + Bounded Tail Reader
 # ---------------------------------------------------------------------------
 
+_ENV_FILE_RE = re.compile(r"run-[a-z0-9_]{8}\.env")
 _APP_LOG_RE = re.compile(r"(?P<app>.+)\.log(\.[1-9])?")
 
 
@@ -1496,6 +1498,7 @@ class ServiceSupervisor:
 
         With `wait=False` the services start in the background, so the worker can answer requests meanwhile.
         """
+        self._sweep_cut_restores()
         with self._lock:
             self._monitor_stop.clear()
             for svc in self._services.values():
@@ -1517,6 +1520,32 @@ class ServiceSupervisor:
                 self._start_thread.start()
         if wait:
             self._start_waiting_apps()
+
+    def _sweep_cut_restores(self) -> None:
+        """Remove what a restore or a container start left behind when the last worker was killed. Nobody writes there yet."""
+        try:
+            for folder in (self.docker_data_root, self.state_dir / "services"):
+                leftovers.sweep_folders(folder, leftovers.RESTORE_FOLDER, min_age_sec=None)
+            leftovers.sweep(self.docker_data_root / DOCKER_ENV_FILE_DIR, _ENV_FILE_RE, min_age_sec=None)  # they hold logins
+            marks = [] if self.restored_dir.is_symlink() else [p.name for p in self.restored_dir.iterdir()]
+        except OSError:
+            return
+        for name in marks:
+            self._sweep_app_data(name)
+            svc = self._services.get(name)
+            if svc is None or svc.adapter != "tier3_docker":  # only a container start removes the mark
+                with contextlib.suppress(OSError):
+                    os.unlink(self.restored_dir / name)
+
+    def _sweep_app_data(self, name: str, persistent_dir: str = "") -> None:
+        """Remove half-written files of a restore from an app's data."""
+        svc = self._services.get(name)
+        with contextlib.suppress(OSError, ValueError):
+            validate_app_name(name)
+            data = resolve_snap_safe_data_dir(persistent_dir or (svc.persistent_dir if svc else "") or name,
+                                              base_root=self.docker_data_root, create=False)
+            for folder in (data, self.state_dir / "services" / name):
+                leftovers.sweep_tree(folder, leftovers.HALF_RESTORE)
 
     def _await_start_locked(self, svc: ManagedService) -> None:
         svc.status = "restarting"
@@ -4371,6 +4400,7 @@ class ServiceSupervisor:
             with self._lock:
                 check_destination()
             dest.parent.mkdir(parents=True, exist_ok=True)
+            leftovers.sweep_folders(dest.parent, re.compile(rf"\.restore-{re.escape(name)}-[a-z0-9_]{{8}}"), min_age_sec=None)
             # A sibling directory gives us a single same-filesystem publication point.
             with tempfile.TemporaryDirectory(prefix=f".restore-{name}-", dir=dest.parent) as tmp:
                 staged = Path(tmp) / "volume"
@@ -4436,6 +4466,7 @@ class ServiceSupervisor:
                 noted.add(sname)
                 self.restored_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (self.restored_dir / sname).touch(mode=0o600)
+                self._sweep_app_data(sname, pdir_map.get(sname, ""))
             bucket = parts[2]
             rel_sub = "/".join(parts[3:])
             if not rel_sub or ".." in parts[3:] or any(p in {"", "."} for p in parts[3:]):
@@ -4467,7 +4498,8 @@ class ServiceSupervisor:
                 continue
 
             target.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+            # A name of our own, because an app may write `.name.random.tmp` files itself.
+            fd, tmp = tempfile.mkstemp(prefix=f".{target.name[:40]}.", suffix=leftovers.RESTORE_MARK, dir=str(target.parent))
             try:
                 with os.fdopen(fd, "wb") as fh:
                     try:

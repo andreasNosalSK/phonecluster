@@ -400,6 +400,7 @@ class WorkerState:
         freed = leftovers.sweep(self.supervisor.state_dir) + self.supervisor.drop_logs_of_removed_apps()
         for folder in filter(None, (Path(self.workdir), _private_script_stage_dir(Path(self.workdir)))):
             freed += leftovers.sweep(folder, leftovers.JOB_SCRIPT, min_age_sec=leftovers.JOB_SCRIPT_MIN_AGE_SEC)
+        leftovers.sweep_temp_folders()
         return freed
 
     def start_health_sampler(self, stop_event: threading.Event) -> None:

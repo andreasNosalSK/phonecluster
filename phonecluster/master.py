@@ -787,6 +787,7 @@ class MasterController:
 
     def sweep_leftovers(self) -> int:
         """Remove files that this Master, or a command, had not finished writing when it was stopped."""
+        leftovers.sweep_temp_folders()
         try:
             return (leftovers.sweep(self.app_backups.config_path().parent) + leftovers.sweep(self.alerts.state_dir)
                     + self.app_backups.sweep_leftovers())

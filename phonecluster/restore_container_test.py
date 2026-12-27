@@ -83,6 +83,13 @@ def run_container_restore_test(
     except (OSError, subprocess.SubprocessError) as exc:
         return {"result": "skipped", "detail": f"{label} is not usable on the Master: {exc}"}
 
+    # A test that was killed leaves its container running. The caller holds this app's lock, so it is not in use.
+    try:
+        found = cli(["ps", "-aq", "--filter", f"name=^/?pc-restoretest-{app}-[0-9a-f]{{6}}$", "--filter", "label=phonecluster.restore-test=true"], 30.0)
+        for old in (found.stdout or "").split() if found.returncode == 0 else []:
+            cli(["rm", "-f", "-v", old], 120.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
     name = f"pc-restoretest-{app}-{secrets.token_hex(3)}"
     cmd: list[str] = ["create", "--name", name, "--network", "none", "--label", "phonecluster.restore-test=true",
                       "--security-opt", "no-new-privileges:true", "--pids-limit", "512"]
