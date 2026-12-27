@@ -107,11 +107,13 @@ class PhoneCallsTest(unittest.TestCase):
                     hub_url="http://127.0.0.1:1", upgrade=upgrade)
                 part = script.split("# 1. Packages\n", 1)[1].split("step packages", 1)[0]
                 log = Path(tmp, "log")
-                prelude = f'CHANNEL=termux; UPGRADE={int(upgrade)}; pkg() {{ echo "$1" >> {log}; }}; fail() {{ exit 9; }}\n'
+                prelude = (f'CHANNEL=termux; UPGRADE={int(upgrade)}; pkg() {{ echo "$1" >> {log}; }}; fail() {{ exit 9; }}\n'
+                           f'dpkg() {{ echo repair >> {log}; false; }}\n')
                 # No termux-wake-lock on this computer, so the packages count as missing.
                 res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=20)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(log.read_text().split(), wanted)
+                # An installation that was cut off has to be finished first, or apt refuses everything.
+                self.assertEqual(log.read_text().split(), ["repair", *wanted])
 
     def test_a_fresh_debian_gets_its_package_lists_first(self) -> None:
         for update_works in (True, False):
@@ -125,10 +127,27 @@ class PhoneCallsTest(unittest.TestCase):
                     "CHANNEL=shell; UPGRADE=0; id() { echo 0; }; fail() { exit 9; }\n"
                     'command() { [ "$2" = apt-get ]; }\n'  # neither python3 nor openssl is there yet
                     f'apt-get() {{ echo "$1" >> {log}; [ "$1" != update ] || {str(update_works).lower()}; }}\n'
+                    f'dpkg() {{ echo repair >> {log}; false; }}\n'
                 )
                 res = subprocess.run(["bash", "-c", prelude + part], capture_output=True, text=True, timeout=20)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(log.read_text().split(), ["update", "install"])
+                self.assertEqual(log.read_text().split(), ["repair", "update", "install"])
+
+    def test_a_setup_that_was_cut_off_does_not_block_the_next_one(self) -> None:
+        script = adb_setup.render_phone_setup_script(
+            run_key="0" * 16, channel="shell", master="127.0.0.1:1", bundle_sha256="0" * 64, bundle_path="/tmp/pc-setup/phonecluster.tar.gz")
+        part = "mkdir -p" + script.split("\nmkdir -p", 1)[1].split("step started", 1)[0] + "\necho goes-on\n"
+        with subprocess.Popen(["true"]) as gone:
+            pass
+        for holder, goes_on in ((str(gone.pid), True), (str(os.getpid()), False), ("", False)):
+            with self.subTest(holder=holder), tempfile.TemporaryDirectory() as tmp:
+                lock = Path(tmp, "work", "lock")
+                lock.mkdir(parents=True)
+                if holder:
+                    (lock / "pid").write_text(holder)
+                res = subprocess.run(["bash", "-c", f'WORK="{tmp}/work"\n{part}'], capture_output=True, text=True, timeout=20)
+                self.assertEqual("goes-on" in res.stdout, goes_on, res.stderr)
+                self.assertEqual(lock.exists(), not goes_on)
 
 
 if __name__ == "__main__":

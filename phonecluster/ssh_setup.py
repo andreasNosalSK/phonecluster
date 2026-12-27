@@ -63,14 +63,15 @@ ip4="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p
 echo "ip=${ip4}"
 """
 
+# On Debian: if the phone went off during an installation, apt refuses all work until dpkg has finished it.
 PACKAGE_COMMANDS = {
     "alpine": "apk add bash python3 openssl tar ca-certificates",
-    "debian": "sh -c 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y bash python3 openssl tar ca-certificates'",
+    "debian": "sh -c 'export DEBIAN_FRONTEND=noninteractive; dpkg --force-confdef --force-confold --configure -a; apt-get update && apt-get install -y bash python3 openssl tar ca-certificates'",
     "fedora": "dnf install -y bash python3 openssl tar ca-certificates",
     "arch": "pacman -S --needed --noconfirm bash python openssl tar ca-certificates",
 }
 DOCKER_COMMANDS = {
-    "debian": "sh -c 'DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io && usermod -aG docker {user}'",
+    "debian": "sh -c 'export DEBIAN_FRONTEND=noninteractive; dpkg --force-confdef --force-confold --configure -a; apt-get install -y docker.io && usermod -aG docker {user}'",
     "fedora": "sh -c 'dnf install -y moby-engine && systemctl enable --now docker && usermod -aG docker {user}'",
     "arch": "sh -c 'pacman -S --needed --noconfirm docker && systemctl enable --now docker && usermod -aG docker {user}'",
 }

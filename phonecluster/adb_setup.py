@@ -491,13 +491,15 @@ fail() {{
 
 mkdir -p "$WORK"
 if ! mkdir "$WORK/lock" 2>/dev/null; then
-  if [ -n "$(find "$WORK/lock" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then
+  HOLDER="$(cat "$WORK/lock/pid" 2>/dev/null || true)"  # gone if the phone went off or Termux was closed meanwhile
+  if [ -n "$HOLDER" ] && ! kill -0 "$HOLDER" 2>/dev/null || [ -n "$(find "$WORK/lock" -maxdepth 0 -mmin +30 2>/dev/null)" ]; then
     rm -rf "$WORK/lock"; mkdir "$WORK/lock"
   else
     echo "Another PhoneCluster setup is already running on this phone." >&2
     exit 0
   fi
 fi
+echo $$ > "$WORK/lock/pid"
 trap 'rm -rf "$WORK/lock"' EXIT
 step started
 
@@ -508,6 +510,8 @@ if [ "$CHANNEL" = termux ]; then
   for c in python3 openssl sshd curl tar termux-wake-lock; do command -v "$c" >/dev/null 2>&1 || NEED=1; done
   if [ "$NEED" = 1 ] || [ "$UPGRADE" = 1 ]; then
     echo "Installing Termux packages (python, openssl-tool, openssh, termux-api)..."
+    # If the phone went off during an installation, apt refuses all work until dpkg has finished it.
+    dpkg --force-confdef --force-confold --configure -a </dev/null || true
     if [ "$UPGRADE" = 1 ]; then  # refreshes the package index itself, like `pkg update`
       pkg upgrade -y -o Dpkg::Options::=--force-confold </dev/null || fail packages "pkg upgrade failed (check Wi-Fi, or run termux-change-repo)"
     else
@@ -518,6 +522,7 @@ if [ "$CHANNEL" = termux ]; then
 else
   if ! command -v python3 >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
     if [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold --configure -a </dev/null || true  # as above
       apt-get update -qq </dev/null || true  # a fresh Debian has no package lists; what is installed may still do
       DEBIAN_FRONTEND=noninteractive apt-get install -y python3 openssl ca-certificates </dev/null \\
         || fail packages "apt-get install python3 openssl failed"
