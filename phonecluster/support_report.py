@@ -462,6 +462,11 @@ def _read_config(path: Path) -> tuple[dict[str, Any] | None, str]:
 _IN_DAMAGED_JSON = re.compile(r"\"([A-Za-z_][\w.-]*)\"\s*:\s*(\"(?:[^\"\\]|\\.)*\"?|\d+)")
 
 
+def _is_public_address(text: str) -> bool:
+    m = re.fullmatch(r"https://([a-z0-9.-]+)/[^\s?#@]*", text)
+    return bool(m) and m[1] in _KEEP_PATH_HOSTS
+
+
 def _known_from_settings(scrub: Scrubber, leaves: Iterable[tuple[str, Any]], saved_state: bool = False) -> None:
     for key, value in leaves:
         if isinstance(value, bool) or value in (None, ""):
@@ -474,6 +479,8 @@ def _known_from_settings(scrub: Scrubber, leaves: Iterable[tuple[str, Any]], sav
             scrub.add_url(text, whole=False) if "://" in text else scrub.add_host(re.sub(r":\d+$", "", text))
         elif key in ("id", "node_id", "target_node"):
             continue
+        elif not _SECRET_KEY.search(key) and _is_public_address(str(value)):
+            continue  # where updates come from: a failed update is no use without it
         elif key == "ssh_user":
             scrub.add_name("user", value, "<user>")
         elif key == "cluster_name":

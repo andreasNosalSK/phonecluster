@@ -160,6 +160,15 @@ class SettingsTests(unittest.TestCase):
         shown = {k for k, v in support_report._leaves(cfg) if isinstance(v, str)} & support_report._SHOWN_TEXT
         self.assertFalse([k for k in shown if support_report._SECRET_KEY.search(k)])
 
+    def test_only_a_plain_public_address_in_the_settings_is_no_secret(self) -> None:
+        text = "update from https://github.com/example/planted.git failed"
+        for url, kept in (("https://github.com/example/planted.git", True), ("https://bob:hunter2@github.com/example/planted.git", False),
+                          ("https://git.bobs-home.org/example/planted.git", False)):
+            scrub = Scrubber()
+            support_report._known_from_settings(scrub, [("source_url", url)])
+            self.assertEqual(scrub.clean(text) == text, kept, url)
+            self.assertNotIn("hunter2", scrub.clean(f"{text} {url} hunter2" if "hunter2" in url else text))
+
 
 class LogTests(unittest.TestCase):
     def test_errors_with_their_traceback_and_the_last_lines(self) -> None:
