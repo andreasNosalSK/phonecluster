@@ -8,7 +8,7 @@
     "psitransfer",
     "stack"
   ],
-  "hardware_notes": "Kanboard shows who brings cables, screens and food. I Hate Money splits the pizza bill, PsiTransfer passes on maps and photos. Change the Kanboard login admin / admin first.",
+  "hardware_notes": "Kanboard shows who brings cables, screens and food. I Hate Money splits the pizza bill, PsiTransfer passes on maps and photos. Kanboard's login: pc apps credentials.",
   "description": "Plan a LAN party: who brings what, shared costs and files",
   "spread": true,
   "services": [

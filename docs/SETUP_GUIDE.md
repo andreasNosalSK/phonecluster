@@ -846,6 +846,8 @@ What happens:
 
 **Big steps** need `--allow-major`, or a second click in the dashboard, and `--all` leaves them out: the app keeps data and the first number of its version changes, below 1.0 also the second, or the size of the step cannot be told. The new version often cannot read the old files then. Read the app's release notes first; many databases need an export and import.
 
+**An app that runs `latest`**, or a whole line such as `postgres:16`, may already be newer than the version the catalog names. The phone compares the two images and never goes back to an older one: `pc apps upgrade` then refuses. Deploying an app with data again always keeps the version that runs; only `pc apps upgrade` changes it.
+
 An upgrade is refused during a power cut, during an unfinished move or failover of the app, and when its phone is off, too hot or has less than 1 GB of free storage. `--all` stops at the first app that fails.
 
 Exit codes: `0` done or nothing to do, `1` failed and needs you, `2` refused and nothing changed, `3` the new version did not work and the old one runs again.

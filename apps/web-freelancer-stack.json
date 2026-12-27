@@ -9,7 +9,7 @@
     "static-site",
     "stack"
   ],
-  "hardware_notes": "Wakapi counts coding hours, Kanboard holds the tasks, DocuSeal gets contracts signed and the static site shows drafts. First change Kanboard's admin / admin login and create the DocuSeal admin.",
+  "hardware_notes": "Wakapi counts coding hours, Kanboard holds the tasks, DocuSeal gets contracts signed and the static site shows drafts. First create the DocuSeal admin. Kanboard's login: pc apps credentials.",
   "description": "Hours, tasks, contracts and a preview page for client work",
   "spread": true,
   "services": [

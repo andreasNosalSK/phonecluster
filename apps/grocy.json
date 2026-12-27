@@ -9,7 +9,7 @@
     "stock",
     "household"
   ],
-  "hardware_notes": "Knows what is in the fridge, what runs out and what to buy, with barcode scanning. Starts with the public login admin / admin: change it right after deploying.",
+  "hardware_notes": "Knows what is in the fridge, what runs out and what to buy, with barcode scanning. Log in as admin with the password from pc apps credentials grocy.",
   "description": "Grocy: groceries, stock and best-before dates (9235/tcp)",
   "arch": "any",
   "arches": [
@@ -44,6 +44,7 @@
   },
   "env_defaults": {
     "TZ": "UTC",
+    "FIRST_PASSWORD": "{{secret:grocy}}",
     "PUID": "1000",
     "PGID": "1000"
   },
@@ -53,11 +54,24 @@
       "network_mode": "bridge",
       "mounts": [
         {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
           "subpath": "config",
           "container": "/config"
         }
       ],
       "env": {},
+      "install_script": "scripts/apps/first_password_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": [
+        "/opt/phonecluster/first_password_start.sh",
+        "/app/www/migrations/0027.php",
+        "password_hash('admin', PASSWORD_ARGON2ID)",
+        "password_hash(getenv('FIRST_PASSWORD') ?: exit(1), PASSWORD_ARGON2ID)",
+        "/init"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
       "cap_drop": [

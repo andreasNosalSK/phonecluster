@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "network",
   "tags": ["dns", "unbound", "dnssec", "resolver", "privacy"],
-  "hardware_notes": "Validating recursive DNS resolver on 5335/tcp+udp (never port 53 / NET_BIND_SERVICE). Configure adguard-home upstream to 127.0.0.1:5335 (or worker LAN IP:5335).",
+  "hardware_notes": "Validating recursive DNS resolver on 5335/tcp+udp (never port 53 / NET_BIND_SERVICE). Configure adguard-home upstream to 127.0.0.1:5335 (or worker LAN IP:5335). No login: limit it with --allow-from and never open it to the internet.",
   "description": "Unbound Validating Recursive DNS Resolver (5335/tcp+udp, upstream for AdGuard Home)",
   "arch": "any",
   "arches": ["arm64", "amd64"],

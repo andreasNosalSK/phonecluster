@@ -9,7 +9,7 @@
     "jellyfin",
     "media"
   ],
-  "hardware_notes": "Media requests for Jellyfin (5055): friends ask for shows and films, Sonarr and Radarr fetch them. The setup wizard signs in with a Jellyfin admin, so finish it right after deploying.",
+  "hardware_notes": "Media requests for Jellyfin, now named Seerr (5055): friends ask for shows and films, Sonarr and Radarr fetch them. The setup wizard signs in with a Jellyfin admin, so finish it right after deploying.",
   "description": "Jellyseerr Media Requests for Jellyfin (5055/tcp, setup on first visit)",
   "arch": "any",
   "arches": [
@@ -42,7 +42,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "fallenbagel/jellyseerr:2.7.3",
+      "image": "seerr/seerr:v3.5.2",
       "network_mode": "bridge",
       "mounts": [
         {

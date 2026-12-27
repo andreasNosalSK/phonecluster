@@ -8,7 +8,7 @@
     "sftpgo",
     "stack"
   ],
-  "hardware_notes": "Uptime Kuma watches the sites, Kanboard lists the work and clients send texts and pictures through SFTPGo. Change Kanboard's admin / admin login first, then add a user per client in SFTPGo.",
+  "hardware_notes": "Uptime Kuma watches the sites, Kanboard lists the work and clients send texts and pictures through SFTPGo. Add a user per client in SFTPGo. Kanboard's login: pc apps credentials.",
   "description": "Look after your clients' websites: outages, tasks and files",
   "spread": true,
   "services": [

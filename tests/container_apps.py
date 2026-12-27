@@ -44,6 +44,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -791,6 +792,17 @@ def check_forgejo(ctx: Ctx) -> None:
                settings.get("INSTALL_LOCK") == "true" and settings.get("SECRET_KEY") == ctx.env["SECRET_KEY"]
                and settings.get("DISABLE_REGISTRATION") == "true",
                ", ".join(f"{k}={'<generated>' if k == 'SECRET_KEY' else v}" for k, v in settings.items()))
+    if ctx.container:
+        # Git over SSH: the server locks each login into an empty folder and then becomes the git user
+        name = f"pc-probe-{secrets.token_hex(4)}"
+        key = ctx.exec(["sh", "-c", f"ssh-keygen -q -t ed25519 -N '' -f /tmp/{name} && cat /tmp/{name}.pub"])
+        codes = [http("POST", base + path, body, headers=admin)[0] for path, body in (
+            ("/api/v1/user/keys", {"title": name, "key": key.stdout.strip()}),
+            ("/api/v1/user/repos", {"name": name, "auto_init": True}))]
+        res = ctx.exec(["sh", "-c", f"GIT_SSH_COMMAND='ssh -i /tmp/{name} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'"
+                        f" git ls-remote ssh://git@127.0.0.1:22/{ctx.env['FORGEJO_ADMIN_USER']}/{name}.git"])
+        ctx.expect("git over SSH works with a stored key", codes == [201, 201] and "refs/heads/" in res.stdout,
+                   f"HTTP {codes} {(res.stdout + res.stderr)[-200:]}")
 
 
 def check_filebrowser(ctx: Ctx) -> None:
@@ -3688,6 +3700,47 @@ def saved_check(internal: int, needle: str, *files: str, path: str = "/", wait: 
     return web_check(internal, needle, path=path, wait=wait, also=also)
 
 
+def _own_login_form(ctx: Ctx, internal: int, page: str, action: str, form: dict[str, str], inside: str, sign_in: str) -> Callable[[str], bool]:
+    """Try a password in the app's own login form: `form` has {password}, `inside` is a page only for users."""
+    def login(password: str) -> bool:
+        web = WebSession(ctx.base(internal))
+        tokens = dict(re.findall(r'name="(csrf\w*)"[^>]*value="([^"]+)"', web.call("GET", page)[1]))
+        web.call("POST", action, form={**tokens, **{k: v.format(password=password) for k, v in form.items()}})
+        code, body, url = web.call("GET", inside)
+        return code == 200 and sign_in not in body and "login" not in url
+    return login
+
+
+def _no_public_login(ctx: Ctx, login: Callable[[str], bool], public: str, generated: str) -> None:
+    ctx.expect(f"the public login admin / {public} is refused", not login(public))
+    ctx.expect("admin logs in with the generated password", login(ctx.env[generated]))
+
+
+def check_kanboard(ctx: Ctx) -> None:
+    saved_check(80, "form-login", "/var/www/app/data/db.sqlite", path="/login")(ctx)
+    _no_public_login(ctx, _own_login_form(ctx, 80, "/login", "/?controller=AuthController&action=check",
+                                      {"username": "admin", "password": "{password}"}, "/dashboard", "form-login"),
+                     "admin", "KANBOARD_ADMIN_PASSWORD")
+
+
+def check_grocy(ctx: Ctx) -> None:
+    saved_check(80, "grocy", "/config/data/grocy.db", path="/login")(ctx)
+    _no_public_login(ctx, _own_login_form(ctx, 80, "/login", "/login", {"username": "admin", "password": "{password}"},
+                                      "/stockoverview", 'name="password"'), "admin", "FIRST_PASSWORD")
+
+
+def check_babybuddy(ctx: Ctx) -> None:
+    saved_check(8000, "baby buddy", "/config/data/db.sqlite3", path="/login/")(ctx)
+    _no_public_login(ctx, _own_login_form(ctx, 8000, "/login/", "/login/", {"username": "admin", "password": "{password}"},
+                                      "/user/settings/", 'name="password"'), "admin", "FIRST_PASSWORD")
+
+
+def check_calibre_web(ctx: Ctx) -> None:
+    saved_check(8083, "calibre-web", "/config/app.db")(ctx)
+    _no_public_login(ctx, _own_login_form(ctx, 8083, "/login", "/login", {"username": "admin", "password": "{password}"},
+                                      "/admin/view", 'name="password"'), "admin123", "FIRST_PASSWORD")
+
+
 def check_domoticz(ctx: Ctx) -> None:
     saved_check(8080, "domoticz", "/opt/domoticz/userdata/domoticz.db")(ctx)
     api = ctx.base(8080) + "/json.htm?type=command&param="
@@ -4251,7 +4304,7 @@ BATCH9_SPECS: dict[str, AppSpec] = {
     "pigallery2": AppSpec(check=saved_check(8080, "pigallery", "/app/data/config/config.json", "/app/data/db/sqlite.db")),
     "swingmusic": AppSpec(check=saved_check(1970, "swing", "/config/.swingmusic/swingmusic.db"), settle=240),
     "sabnzbd": AppSpec(check=saved_check(8080, "sabnzbd", "/config/sabnzbd.ini")),
-    "calibre-web": AppSpec(check=saved_check(8083, "calibre-web", "/config/app.db")),
+    "calibre-web": AppSpec(check=check_calibre_web),
     "tautulli": AppSpec(check=saved_check(8181, "tautulli", "/config/config.ini", "/config/tautulli.db")),
     "gimp": AppSpec(check=selkies_web_check("GIMP"), settle=300),
     "siyuan": AppSpec(check=web_check(6806, "siyuan", path="/check-auth", also=_siyuan)),
@@ -4270,17 +4323,17 @@ BATCH9_SPECS: dict[str, AppSpec] = {
     "docuseal": AppSpec(check=saved_check(3000, "docuseal", "/data/docuseal/db.sqlite3", path="/setup"), settle=240),
     "wbo-whiteboard": AppSpec(check=page_check(8080, "board")),
     "plantuml": AppSpec(check=web_check(8080, "plantuml", also=_plantuml)),
-    "kanboard": AppSpec(check=saved_check(80, "form-login", "/var/www/app/data/db.sqlite", path="/login")),
+    "kanboard": AppSpec(check=check_kanboard),
     "super-productivity": AppSpec(check=page_check(80, "super productivity")),
     "tasks-md": AppSpec(check=page_check(8080, "<html")),
-    "babybuddy": AppSpec(check=saved_check(8000, "baby buddy", "/config/data/db.sqlite3", path="/login/")),
+    "babybuddy": AppSpec(check=check_babybuddy),
     "ihatemoney": AppSpec(check=web_check(8000, "money", also=_ihatemoney)),
     "element-web": AppSpec(check=page_check(8080, "element")),
     "ergo-irc": AppSpec(check=check_ergo),
     "beaver-habits": AppSpec(check=web_check(8080, "beaver", path="/demo", also=_beaver)),
     "ezbookkeeping": AppSpec(check=web_check(8080, "ezbookkeeping", also=_ezbookkeeping)),
     "wishlist": AppSpec(check=saved_check(3280, "wishlist", "/usr/src/app/data/prod.db"), settle=240),
-    "grocy": AppSpec(check=saved_check(80, "grocy", "/config/data/grocy.db", path="/login")),
+    "grocy": AppSpec(check=check_grocy),
     "homer": AppSpec(check=saved_check(8080, "homer", "/www/assets/config.yml")),
     "glance": AppSpec(check=saved_check(8080, "glance", "/app/config/glance.yml")),
     "flame": AppSpec(check=web_check(5005, "flame", also=_flame)),

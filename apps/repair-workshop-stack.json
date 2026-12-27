@@ -8,7 +8,7 @@
     "ezbookkeeping",
     "stack"
   ],
-  "hardware_notes": "Kanboard shows each repair as a card, Homebox knows where parts and tools are, ezBookkeeping records money in and out. First change Kanboard's public login admin / admin.",
+  "hardware_notes": "Kanboard shows each repair as a card, Homebox knows where parts and tools are, ezBookkeeping records money in and out. Kanboard's login: pc apps credentials.",
   "description": "Repair shop: open jobs, spare parts and the cash book",
   "spread": true,
   "services": [

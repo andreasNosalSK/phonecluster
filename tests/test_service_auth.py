@@ -310,7 +310,7 @@ class TestDockerEntrypointOption(unittest.TestCase):
                 ok, err = sup._start_docker_service("syncthing")
             self.assertTrue(ok, err)
             run = next(c for c in calls if "run" in c)
-            image_at = run.index("syncthing/syncthing:latest")
+            image_at = run.index(prof["adapters"]["tier3_docker"]["image"])
             self.assertEqual(run[image_at - 2 : image_at], ["--entrypoint", "/bin/entrypoint.sh"])
             self.assertEqual(run[image_at + 1 :], ["/bin/sh", "/var/syncthing/config/syncthing_start.sh", "/var/syncthing/config"])
             staged = Path(td) / "docker-data" / "syncthing" / "config" / "syncthing_start.sh"
@@ -362,7 +362,7 @@ class TestDockerEnvFile(unittest.TestCase):
             self.assertEqual(seen["dir_mode"], 0o700)
             self.assertIn(f"REDIS_PASSWORD={secret}\n", seen["content"])
             self.assertFalse(seen["path"].exists())
-            self.assertLess(argv.index("--env-file"), argv.index("redis:7-alpine"))
+            self.assertLess(argv.index("--env-file"), next(i for i, a in enumerate(argv) if a.startswith("redis:")))
             # A value with a line break cannot live in an env file and stays an argument.
             self.assertIn("MULTI=line1\nline2", argv)
             self.assertNotIn("MULTI", seen["content"])

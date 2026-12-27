@@ -37,8 +37,10 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "prom/prometheus:latest",
+      "image": "prom/prometheus:v3.17.0",
       "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "mounts": [
         {
           "subpath": "data",

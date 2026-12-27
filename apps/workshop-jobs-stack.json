@@ -8,7 +8,7 @@
     "papra",
     "stack"
   ],
-  "hardware_notes": "Each job is a card in Kanboard; first change its public login admin / admin. Draw in Excalidraw, save the sketch as a file and attach it to the card. Papra stores delivery notes.",
+  "hardware_notes": "Each job is a card in Kanboard; its login: pc apps credentials kanboard. Draw in Excalidraw, save the sketch as a file and attach it to the card. Papra stores delivery notes.",
   "description": "Small workshop: open jobs, sketches and delivery notes",
   "spread": true,
   "services": [

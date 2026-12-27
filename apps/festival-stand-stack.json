@@ -8,7 +8,7 @@
     "static-site",
     "stack"
   ],
-  "hardware_notes": "Grocy counts drinks and food, ezBookkeeping records takings and purchases, the static site shows your price list on a tablet. All work on a local router. First change Grocy's public login admin / admin.",
+  "hardware_notes": "Grocy counts drinks and food, ezBookkeeping records takings and purchases, the static site shows your price list on a tablet. All work on a local router. Grocy's login: pc apps credentials.",
   "description": "Festival stand: stock, takings and a price list on a screen",
   "spread": true,
   "services": [

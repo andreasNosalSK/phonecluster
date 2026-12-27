@@ -8,7 +8,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "Kiwix shows guides without internet, Grocy counts the food, Kanboard has the duty board. Load .zim files into Kiwix before you leave. Change admin / admin in Grocy and Kanboard. Bring a Wi-Fi router.",
+  "hardware_notes": "Kiwix shows guides without internet, Grocy counts the food, Kanboard has the duty board. Load .zim files into Kiwix before you leave. Their logins: pc apps credentials. Bring a Wi-Fi router.",
   "description": "Scout camp: field guides, food stores and patrol duties",
   "spread": true,
   "services": [

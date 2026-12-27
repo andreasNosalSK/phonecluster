@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "gaming",
   "tags": ["minecraft", "velocity", "proxy", "gaming"],
-  "hardware_notes": "Lightweight 512 MB proxy; pairs with minecraft-paper over USB/LAN.",
+  "hardware_notes": "Lightweight 512 MB proxy; pairs with minecraft-paper over USB/LAN. Anyone with a real Minecraft account can join: limit it with --allow-from.",
   "description": "PaperMC Velocity Minecraft Reverse Proxy (routes players across cluster game servers)",
   "arch": "arm64",
   "min_ram_mb": 512,
@@ -23,8 +23,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/mc-proxy:latest",
+      "image": "itzg/mc-proxy:2026.12.1-java25",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "mounts": [{ "subpath": "server", "container": "/server" }],
       "env": { "TYPE": "VELOCITY" },
       "command": ["/usr/bin/run-bungeecord.sh", "--port", "25577"]

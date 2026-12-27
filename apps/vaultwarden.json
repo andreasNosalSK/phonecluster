@@ -25,7 +25,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "vaultwarden/server:latest",
+      "image": "vaultwarden/server:1.38.0",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",

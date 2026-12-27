@@ -30,8 +30,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "codeberg.org/forgejo/forgejo:9",
+      "image": "codeberg.org/forgejo/forgejo:15.0.15",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_RAW", "SETFCAP", "SETPCAP"],
+      "no_new_privileges": true,
+      "pids_limit": 512,
       "entrypoint": "/bin/sh",
       "install_script": "scripts/apps/forgejo_start.sh",
       "command": ["/opt/phonecluster/forgejo_start.sh", "/usr/bin/entrypoint"],

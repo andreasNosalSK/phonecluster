@@ -15,7 +15,8 @@ Only stable versions count.  Pre-releases (rc, beta, alpha, dev, nightly, ...)
 are ignored, and so are tags whose variant suffix differs from the pin's
 (``-alpine``, ``-rootless``, ``-ls123``, ...).  Registry tags must also have as
 many version parts as the pin, because registries mix exact tags with floating
-ones (``2``, ``2.8``, ``2.8.4``).
+ones (``2``, ``2.8``, ``2.8.4``).  Tags that only count builds (``server-b13728``,
+``latest-ls92``) are compared by that number.
 
 The check never edits a pin; bumps go together with a real-container re-test.
 A source that fails is reported and the run goes on.  Standard library only
@@ -32,7 +33,7 @@ import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Protocol, Union
 
@@ -63,6 +64,10 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,16384}")
 
 _VERSION_RE = re.compile(r"(?P<prefix>[vV]?)(?P<nums>[0-9]+(?:\.[0-9]+){0,4})(?P<rest>.*)")
+# Tags with a name before the version: tshock-1.4.5.8-6.2.1. Or with only a build number: server-b13728, latest-ls92,
+# alpine-xfce-16a5146e-ls9 (the hexadecimal part names the source code and has no order).
+_NAMED_VERSION_RE = re.compile(r"(?P<name>[a-z]+(?:-[a-z]+)*-)(?P<version>[0-9]+(?:\.[0-9]+)+.*)")
+_BUILD_RE = re.compile(r"(?P<name>[a-z]+(?:-[a-z]+)*-)(?:[0-9a-f]{7,12}-)?(?P<kind>b|ls)(?P<build>[0-9]{1,9})")
 _PRERELEASE_WORDS = frozenset({
     "alpha", "beta", "rc", "dev", "nightly",
     "a", "b", "pre", "preview", "snapshot", "canary", "edge", "next", "unstable", "test", "testing",
@@ -245,7 +250,12 @@ def parse_version(tag: str) -> Optional[Version]:
         return None
     m = _VERSION_RE.fullmatch(tag)
     if m is None:
-        return None
+        build = _BUILD_RE.fullmatch(tag)
+        if build is not None:
+            return Version(tag, "", (0,), 0, f"{build['name']}{build['kind']}#", (int(build["build"]),), False)
+        named = _NAMED_VERSION_RE.fullmatch(tag)
+        inner = parse_version(named["version"]) if named is not None else None
+        return replace(inner, tag=tag, family=named["name"] + inner.family) if named is not None and inner is not None else None
     nums = tuple(int(part) for part in m.group("nums").split("."))
     rest = m.group("rest")
     if re.fullmatch(r"[a-z]", rest):

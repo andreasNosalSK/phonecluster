@@ -9,7 +9,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "LanguageTool checks your letters through its browser add-on, Mazanoke shrinks the photo, BentoPDF joins it all, Kanboard tracks each application. First change Kanboard's public login admin / admin.",
+  "hardware_notes": "LanguageTool checks your letters through its browser add-on, Mazanoke shrinks the photo, BentoPDF joins it all, Kanboard tracks each application. Kanboard's login: pc apps credentials.",
   "description": "Job hunting: clean letters, one PDF and a list of applications",
   "spread": true,
   "services": [

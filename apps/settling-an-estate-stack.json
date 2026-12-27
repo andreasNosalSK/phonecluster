@@ -9,7 +9,7 @@
     "ihatemoney",
     "stack"
   ],
-  "hardware_notes": "Kanboard holds the tasks, Papra the papers, Homebox the belongings and who gets them, I Hate Money the costs. First change Kanboard's admin / admin login.",
+  "hardware_notes": "Kanboard holds the tasks, Papra the papers, Homebox the belongings and who gets them, I Hate Money the costs. Kanboard's login: pc apps credentials.",
   "description": "After a death: what to do, papers, belongings and shared costs",
   "spread": true,
   "services": [

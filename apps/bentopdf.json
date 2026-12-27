@@ -48,7 +48,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "bentopdf/bentopdf:v1.15.3",
+      "image": "bentopdfteam/bentopdf:v2.8.12",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

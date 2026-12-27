@@ -8,7 +8,7 @@
     "readeck",
     "stack"
   ],
-  "hardware_notes": "Readeck stores web articles to read later without adverts. Change Calibre-Web's public default login first.",
+  "hardware_notes": "Readeck stores web articles to read later without adverts. Calibre-Web's login: pc apps credentials calibre-web.",
   "description": "Books, comics and saved articles",
   "services": [
     {
