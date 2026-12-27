@@ -27,8 +27,9 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "stirlingtools/stirling-pdf:latest",
+      "image": "stirlingtools/stirling-pdf:3.6.3",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
       "no_new_privileges": true,
       "pids_limit": 256,
       "mounts": [
