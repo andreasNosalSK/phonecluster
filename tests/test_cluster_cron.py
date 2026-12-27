@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -125,8 +126,16 @@ class CommandJobTests(CronCase):
     def test_the_time_limit_stops_a_command(self) -> None:
         self.add("slow", "sleep 300", timeout_sec=5)
         started = time.monotonic()
-        self.tick()
-        job = self.result("slow")
+        run_single, asked = self.ctrl.run_single, []
+
+        def sooner(spec, **kw):  # 5 s is the shortest limit a job can have
+            asked.append(spec.timeout_sec)
+            return run_single(dataclasses.replace(spec, timeout_sec=0.5), **kw)
+
+        with mock.patch.object(self.ctrl, "run_single", sooner):
+            self.tick()
+            job = self.result("slow")
+        self.assertEqual(asked, [5])
         self.assertLess(time.monotonic() - started, 60)
         self.assertEqual((job["last_ok"], job["last_error"]), (False, "stopped at the time limit of 5 s"))
 

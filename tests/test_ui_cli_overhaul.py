@@ -897,7 +897,8 @@ class TestBtopRenderer(unittest.TestCase):
             fake = _summary([_node("phone-a")])
             with mock.patch.object(MasterController, "cluster_summary", return_value=fake), \
                     mock.patch.object(MasterController, "get_all_jobs", return_value=[]), \
-                    mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 35))):
+                    mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((120, 35))), \
+                    mock.patch.dict(os.environ, {"LC_ALL": "C.UTF-8", "TERM": "xterm"}):  # not those of this computer
                 rc, out, _ = _run_cli(["--config", str(cfg_path), "top", "--once"])
             self.assertEqual(rc, 0)
             self.assertIn("¹cpu", out)

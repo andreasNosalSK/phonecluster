@@ -120,7 +120,7 @@ class FakeLinuxPhone:
 
 
 def _fast_sleep(sec: float) -> None:
-    time.sleep(min(sec, 0.2))
+    time.sleep(min(sec, 0.05))
 
 
 class TestEndToEnd(unittest.TestCase):

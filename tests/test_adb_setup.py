@@ -53,7 +53,7 @@ ALL_APPS = ["com.termux", "com.termux.boot", "com.termux.api"]
 
 
 def _fast_sleep(sec: float) -> None:
-    time.sleep(min(sec, 0.2))
+    time.sleep(min(sec, 0.05))
 
 
 class FakePhones:
