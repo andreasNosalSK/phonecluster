@@ -20,6 +20,7 @@ from unittest import mock
 
 from phonecluster import cli
 from phonecluster.config import create_default_config, load_config, save_config
+from phonecluster.ssh_host_keys import set_known
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -63,8 +64,16 @@ class TestSyncConnections(unittest.TestCase):
 
     def test_each_phone_gets_one_connection_that_is_closed_again(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "Ab" * 21 + "A"
+            set_known(Path(tmp) / "ssh_known_hosts", "node1", [key])
             code, calls = self._sync(Path(tmp))
             self.assertEqual(code, 0)
+            for call in calls:  # only the phone whose key is known is held to it
+                known = any(a.endswith("192.0.2.11") for a in call["argv"])
+                for option in ("HostKeyAlias=node1.phonecluster", f'UserKnownHostsFile="{tmp}/ssh_known_hosts"',
+                               "StrictHostKeyChecking=yes"):
+                    if "-O" not in call["argv"]:
+                        self.assertEqual(option in call["argv"], known, call)
             for host in ("192.0.2.11", "192.0.2.12"):
                 mine = [c for c in calls if any(a.endswith(host) for a in c["argv"])]
                 self.assertEqual([c["new"] for c in mine], [True, False, False, False])

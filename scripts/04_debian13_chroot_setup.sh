@@ -197,8 +197,16 @@ if [[ ! -d "${CHROOT_DIR}/etc" || -e "${UNPACKING}" ]]; then
     fi
     exit 1
   fi
+  # Every phone that uses this image would get the same ones, and could then pose as the others.
+  rm -f "${CHROOT_DIR}"/etc/ssh/ssh_host_* "${CHROOT_DIR}/etc/machine-id"
   sync
   rm -f "${UNPACKING}" "${ROOTFS}" "${ROOTFS_FROM}"
+fi
+
+if [[ ! -s "${CHROOT_DIR}/etc/machine-id" ]]; then
+  tr -d '-' < /proc/sys/kernel/random/uuid > "${CHROOT_DIR}/etc/.machine-id.new"
+  chmod 444 "${CHROOT_DIR}/etc/.machine-id.new"
+  mv -f "${CHROOT_DIR}/etc/.machine-id.new" "${CHROOT_DIR}/etc/machine-id"
 fi
 
 # Basic DNS & Android group compatibility inside Debian chroot (unlink symlinked resolv.conf first!)
@@ -221,6 +229,8 @@ mountpoint -q "\${CHROOT}/dev"     || mount -o bind /dev "\${CHROOT}/dev"
 mkdir -p "\${CHROOT}/dev/pts" "\${CHROOT}/dev/shm"
 mountpoint -q "\${CHROOT}/dev/pts" || mount -t devpts devpts "\${CHROOT}/dev/pts"
 mountpoint -q "\${CHROOT}/dev/shm" || mount -t tmpfs -o size=256M tmpfs "\${CHROOT}/dev/shm"
+# An image that came with an SSH server: this phone's own keys, before anybody can start it (does nothing if they exist).
+[ ! -x "\${CHROOT}/usr/sbin/sshd" ] || PATH=/usr/sbin:/usr/bin:/sbin:/bin:\$PATH chroot "\${CHROOT}" /usr/bin/ssh-keygen -A
 EOF
 chmod +x /data/local/linux/mount_debian13.sh
 

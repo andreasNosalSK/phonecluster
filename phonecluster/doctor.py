@@ -363,6 +363,20 @@ def _host_tuning_checks(snaps: list[Any]) -> list[CheckResult]:
     return out
 
 
+def _ssh_host_key_check(snaps: list[Any]) -> CheckResult | None:
+    """Phones that cannot be told apart over SSH, and those that did not finish changing their keys."""
+    from .ssh_host_keys import RENEW_COMMAND, SHARED_KEY_TEXT, UNFINISHED_TEXT, key_problems, snapshot_entries
+
+    groups, unfinished = key_problems(snapshot_entries(snaps))
+    if groups:
+        return CheckResult("SSH Host Keys", "warn", f"{'; '.join(' = '.join(g) for g in groups)}. {SHARED_KEY_TEXT}",
+                           f"Run `{RENEW_COMMAND}`: it gives each of them its own key. You can go on using them meanwhile.")
+    if unfinished:
+        return CheckResult("SSH Host Keys", "warn", f"The change of the SSH keys on {', '.join(unfinished)} is not finished. "
+                           f"{UNFINISHED_TEXT}", f"Run `{RENEW_COMMAND}`.")
+    return None
+
+
 def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
     """Does the Master's own worker come back after a reboot? Only on the Master itself, and only with systemd."""
     from .autostart import boot_status, linger_note
@@ -1228,6 +1242,9 @@ def run_doctor(
         checks.extend(_live_tls_checks(snaps))
         checks.extend(_worker_setup_checks(cfg, snaps))
         checks.extend(_host_tuning_checks(snaps))
+        key_check = _ssh_host_key_check(snaps)
+        if key_check is not None:
+            checks.append(key_check)
         if adb_check is not None:
             checks.append(adb_check)
 

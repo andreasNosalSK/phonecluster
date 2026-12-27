@@ -3015,12 +3015,16 @@ def _cmd_transport(args: argparse.Namespace) -> int:
 
 @_needs("master")
 def _cmd_ssh(args: argparse.Namespace) -> int:
+    from . import ssh_host_keys
     from .ssh_helper import build_ssh_command, run_ssh_session, write_ssh_config
 
     cfg = load_config(args.config)
     ctrl = MasterController(cfg)
+    if getattr(args, "new_host_keys", False):
+        return _new_ssh_host_keys(ctrl, str(getattr(args, "node_id", "") or "").strip())
     via_master = str(getattr(args, "via_master", "") or "").strip() or None
     if getattr(args, "write_ssh_config", False):
+        ssh_host_keys.learn(ctrl, cfg.nodes)
         try:
             res = write_ssh_config(ctrl, via_master=via_master)
         except (ValueError, OSError) as exc:
@@ -3029,7 +3033,7 @@ def _cmd_ssh(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
             return 0
-        print(f"Wrote SSH config ({res.get('host_count', 0)} host(s)) to {res['config_path']} (mode 0600).")
+        print(f"Wrote SSH config ({len(res['hosts_written'])} host(s)) to {res['path']} (mode 0600).")
         if res.get("warning"):
             print(f"Warning: {res['warning']}", file=sys.stderr)
         return 0
@@ -3041,6 +3045,7 @@ def _cmd_ssh(args: argparse.Namespace) -> int:
     plane_opt = getattr(args, "plane", "auto") or "auto"
     chroot = bool(getattr(args, "chroot", False))
     remote_cmd = list(getattr(args, "remote_cmd", None) or [])
+    ssh_host_keys.learn(ctrl, [n for n in cfg.nodes if n.id == node_id])
     try:
         if getattr(args, "print_cmd", False):
             cmd = build_ssh_command(
@@ -3051,7 +3056,7 @@ def _cmd_ssh(args: argparse.Namespace) -> int:
                 plane=plane_opt,
                 remote_cmd=remote_cmd or None,
             )
-            print(" ".join(cmd))
+            print(shlex.join(cmd))
             return 0
         return int(
             run_ssh_session(
@@ -3068,7 +3073,38 @@ def _cmd_ssh(args: argparse.Namespace) -> int:
         return 2
 
 
+def _new_ssh_host_keys(ctrl: Any, node_id: str) -> int:
+    """`pc ssh --new-host-keys [phone]`: without a name, all phones that share a key or did not finish changing it."""
+    from . import ssh_host_keys
+
+    nodes = list(ctrl.config.nodes)
+    if node_id:
+        nodes = [n for n in nodes if n.id == node_id]
+        if not nodes:
+            print(f"Error: there is no phone {node_id!r}. Check pc status.", file=sys.stderr)
+            return 2
+    else:
+        groups, unfinished = ssh_host_keys.key_problems(ssh_host_keys.snapshot_entries(ctrl.poll_health()))
+        wanted = {n for group in groups for n in group} | set(unfinished)
+        nodes = [n for n in nodes if n.id in wanted]
+        if not nodes:
+            print("No phones share an SSH key. Phones that are off, or that still need `pc sync` after an update, were not checked.\n"
+                  "To change the keys of one anyway: pc ssh --new-host-keys <phone>")
+            return 0
+    failed = 0
+    for node in nodes:
+        try:
+            ssh_host_keys.renew(ctrl, node)
+        except (ssh_host_keys.HostKeyError, OSError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            failed = 1
+    return failed
+
+
+@_needs("master")
 def _cmd_copy(args: argparse.Namespace) -> int:
+    from . import ssh_host_keys
+
     cfg = load_config(args.config)
     src = Path(args.source)
     if not src.exists():
@@ -3093,11 +3129,13 @@ def _cmd_copy(args: argparse.Namespace) -> int:
     if ":" in src_arg and not src.is_absolute() and not src_arg.startswith(("./", "../")):
         src_arg = f"./{src_arg}"
 
+    ssh_host_keys.learn(MasterController(cfg), nodes)
     rc_all = 0
     for node in nodes:
         host_scp = format_host_for_url(node.host)
         target = f"{node.ssh_user}@{host_scp}" if node.ssh_user else host_scp
         scp_cmd = ["scp", "-o", "ConnectTimeout=10", "-P", str(node.ssh_port)]  # not 2 minutes for a phone that is off
+        scp_cmd.extend(ssh_host_keys.ssh_options(node.id, ssh_host_keys.known_hosts_path(cfg)))
         if src.is_dir():
             scp_cmd.append("-r")
         scp_cmd.extend(["--", src_arg, f"{target}:{args.dest}"])
@@ -8207,6 +8245,7 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_ssh.add_argument("--plane", choices=["auto", "usb", "wifi"], default="auto", help="Transport plane to use (default: auto control plane)")
     p_ssh.add_argument("--chroot", action="store_true", help="Enter Tier 2 Debian chroot interactively (-t PTY)")
     p_ssh.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/phonecluster (0600) with active cluster endpoints")
+    p_ssh.add_argument("--new-host-keys", action="store_true", help="Give a phone new SSH host keys; without a node ID, all phones that share theirs")
     p_ssh.add_argument("--via-master", default="", help="Optional ProxyJump target (<user>@<host>[:port]) for external laptop export")
     p_ssh.add_argument("--print-cmd", action="store_true", help="Print the resolved SSH command without executing it")
     p_ssh.add_argument("--json", action="store_true", help="Output raw JSON (for --write-ssh-config)")
