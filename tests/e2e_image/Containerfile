@@ -1,0 +1,38 @@
+# The machines of tests/e2e_cluster.py.
+
+# A Raspberry Pi or another Debian machine with systemd and SSH.
+FROM docker.io/library/debian:13-slim AS plain
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd \
+      openssh-server openssh-client sudo git python3 openssl curl ca-certificates tar procps iproute2 iptables \
+ && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* \
+ && systemctl mask proc-sys-fs-binfmt_misc.automount sys-kernel-config.mount sys-kernel-debug.mount \
+      sys-kernel-tracing.mount systemd-modules-load.service apt-daily.timer apt-daily-upgrade.timer \
+      systemd-timesyncd.service getty.target console-getty.service \
+ && useradd --create-home --shell /bin/bash pi && echo 'pi:raspberry' | chpasswd && usermod -aG sudo pi \
+ && printf 'UseDNS no\nMaxStartups 100\n' > /etc/ssh/sshd_config.d/e2e.conf
+COPY machine-init /usr/local/sbin/machine-init
+CMD ["/usr/local/sbin/machine-init"]
+
+# The same with a Docker Engine of its own. The engine asks `internet` first for every image.
+FROM plain AS docker
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends docker.io docker-cli docker-registry \
+ && rm -rf /var/lib/apt/lists/* \
+ && systemctl disable docker-registry.service \
+ && usermod -aG docker pi \
+ && mkdir -p /etc/docker /etc/containerd \
+ && echo '{"registry-mirrors": ["http://internet:5000"]}' > /etc/docker/daemon.json \
+ && printf 'version = 2\ndisabled_plugins = ["io.containerd.grpc.v1.cri"]\n' > /etc/containerd/config.toml
+
+# A phone with postmarketOS: Alpine with OpenRC, BusyBox and doas.
+FROM docker.io/library/alpine:3.22 AS openrc
+RUN apk add --no-cache openrc openssh doas bash python3 openssl tar ca-certificates iproute2 iptables curl \
+ && rm -f /etc/ssh/ssh_host_* \
+ && adduser -D -s /bin/ash pi && echo 'pi:raspberry' | chpasswd && addgroup pi wheel \
+ && echo 'permit persist :wheel' > /etc/doas.d/wheel.conf \
+ && printf 'rc_sys=""\nrc_provide="net"\nrc_cgroup_mode="unified"\n' >> /etc/rc.conf \
+ && printf '::sysinit:/sbin/openrc sysinit\n::sysinit:/sbin/openrc boot\n::wait:/sbin/openrc default\n' > /etc/inittab \
+ && rc-update add sshd default
+COPY machine-init /usr/local/sbin/machine-init
+CMD ["/usr/local/sbin/machine-init"]
