@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "notes",
   "tags": ["linkding", "bookmarks", "archive", "knowledge"],
-  "hardware_notes": "Minimal Python/SQLite bookmark manager & web archiver (9092/tcp, ~120 MB RAM). Log in as the generated superuser (`pc apps credentials linkding-bookmarks`).",
+  "hardware_notes": "Minimal Python/SQLite bookmark manager & web archiver (9092/tcp, ~250 MB RAM). Log in as the generated superuser (`pc apps credentials linkding-bookmarks`).",
   "description": "Linkding Self-Hosted Bookmark Manager & Offline Snapshot Archiver (9092/tcp, ARM64)",
   "arch": "arm64",
   "min_ram_mb": 256,
