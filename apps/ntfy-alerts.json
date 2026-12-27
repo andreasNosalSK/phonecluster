@@ -29,7 +29,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "binwiederhier/ntfy:latest",
+      "image": "binwiederhier/ntfy:v2.39.0",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD",
