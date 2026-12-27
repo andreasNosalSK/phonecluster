@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import pty
 import shutil
@@ -14,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from phonecluster import attention, cli, doctor, pairing, telemetry, worker
+from phonecluster import attention, cli, doctor, pairing, supervisor, telemetry, worker
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
 from phonecluster.master import NodeSnapshot
 
@@ -106,6 +107,52 @@ class SetupScript(unittest.TestCase):
                 res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((root / "sshd.log").read_text(), "started\n")
+
+
+class AppPackages(unittest.TestCase):
+    def _install(self, *, apt_says: str = "") -> list[list[str]]:
+        calls: list[list[str]] = []
+
+        def run(cmd: list[str], **_kw) -> subprocess.CompletedProcess:
+            calls.append(cmd)
+            if cmd[0] == "dpkg-query":
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return subprocess.CompletedProcess(cmd, 100 if apt_says and cmd[0] == "pkg" else 0, "", apt_says)
+
+        with mock.patch.object(supervisor.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"):
+            supervisor.bootstrap_script_requires({"pkg": ["mosquitto"]}, env={}, state_dir=Path("unused"), runner=run)
+        return calls
+
+    def test_a_phone_that_went_off_while_installing_is_repaired_first(self) -> None:
+        calls = [c for c in self._install() if c[0] != "dpkg-query"]
+        self.assertEqual([c[0] for c in calls], ["dpkg", "pkg"], "apt refuses all work until dpkg has finished")
+        self.assertEqual(calls[0][-2:], ["--configure", "-a"])
+        self.assertIn("-oDpkg::Options::=--force-confold", calls[1])  # nobody can answer a question about a file
+
+    def test_the_error_is_the_reason_and_not_the_warnings(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            self._install(apt_says="\nWARNING: apt does not have a stable CLI interface. Use with caution in scripts.\n" * 5
+                                   + "E: Unable to locate package mosquitto")
+        self.assertIn("Unable to locate package", str(ctx.exception))
+        self.assertNotIn("stable CLI", str(ctx.exception))
+
+    def test_the_llama_server_comes_ready_built(self) -> None:
+        # It used to install a compiler, and then start a program that only you could have built.
+        profile = json.loads((REPO / "apps/llama-server.json").read_text(encoding="utf-8"))["adapters"]["tier1_termux"]
+        self.assertEqual(profile["pkg"], ["llama-cpp"])
+        with tempfile.TemporaryDirectory() as tmp:
+            tools, own = Path(tmp, "bin"), Path(tmp, "llama.cpp/build/bin")
+            tools.mkdir()
+            _command(tools, "llama-server", "echo package")
+
+            def started() -> str:
+                return subprocess.run(["sh", "-c", profile["start_cmd"]], env={"HOME": tmp, "PATH": f"{tools}:/usr/bin:/bin"},
+                                      capture_output=True, text=True, timeout=30).stdout.strip()
+
+            self.assertEqual(started(), "package")
+            own.mkdir(parents=True)
+            _command(own, "llama-server", "echo own build")
+            self.assertEqual(started(), "own build", "who has built it keeps using that")
 
 
 class JoiningAFreshPhone(unittest.TestCase):

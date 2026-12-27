@@ -818,16 +818,24 @@ def bootstrap_script_requires(
                     continue
                 missing_t.append(p)
             if missing_t:
+                pkg_env = {**env, "DEBIAN_FRONTEND": "noninteractive"}
+                keep = ["--force-confdef", "--force-confold"]
+                # If the phone went off during an installation, apt refuses all work until this has run.
+                run_fn(["dpkg", *keep, "--configure", "-a"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       env=pkg_env, timeout=300.0)
                 res = run_fn(
-                    ["pkg", "install", "-y", *missing_t],
+                    ["pkg", "install", "-y", *(f"-oDpkg::Options::={opt}" for opt in keep), "-oAPT::Get::Fix-Broken=true",
+                     *missing_t],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    env=env,
+                    env=pkg_env,
                     timeout=300.0,
                 )
                 if res.returncode != 0:
-                    raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {(res.stderr or res.stdout)[:300]}")
+                    said = [ln for ln in f"{res.stdout or ''}\n{res.stderr or ''}".splitlines()
+                            if ln.strip() and "stable CLI interface" not in ln]
+                    raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {' '.join(said)[-300:]}")
                 logs.append(f"pkg installed: {', '.join(missing_t)}")
 
     return venv_python, logs

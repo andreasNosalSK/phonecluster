@@ -40,8 +40,8 @@
       "start_cmd": "llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
     },
     "tier1_termux": {
-      "pkg": ["clang", "cmake"],
-      "start_cmd": "~/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
+      "pkg": ["llama-cpp"],
+      "start_cmd": "S=~/llama.cpp/build/bin/llama-server; [ -x \"$S\" ] || S=llama-server; exec \"$S\" --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
     }
   }
 }
