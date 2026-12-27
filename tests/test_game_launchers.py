@@ -75,7 +75,7 @@ class TestSteamLaunchers(unittest.TestCase):
 
     def test_a_game_behind_its_own_start_script_saves_when_it_is_stopped(self) -> None:
         self.script("data/server/start.sh", f'"{sys.executable}" "{self.tmp}/game.py"\nexit 0\n')
-        for app_id, saves_on in (("896660", "ctrl-c"), ("380870", "quit")):
+        for app_id, saves_on in (("896660", "ctrl-c"), ("380870", "quit"), ("1169370", "stop")):
             with self.subTest(app_id=app_id):
                 self.stop_running_game("steamcmd_server.sh", app_id, "start.sh", saves_on)
                 for name in ("started", "saved"):

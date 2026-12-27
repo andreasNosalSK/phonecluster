@@ -101,14 +101,19 @@ cd "$(dirname "${DATA}/server/${BIN}")"
 # This script stays process 1 of the container. There a game never gets a stop signal that it does not handle, and
 # its own start script would not pass one on: it was killed after 10 seconds, with all since its last autosave.
 SERVER=
+STOP_COMMAND=
+case "${APP_ID}" in  # these save only when told so on their console
+  380870) STOP_COMMAND=quit ;;   # Project Zomboid
+  1169370) STOP_COMMAND=stop ;;  # Necesse: Ctrl-C ends it without saving
+esac
 stop_server() {
   trap '' TERM INT
   [ -n "${SERVER}" ] || exit 0
   echo "phonecluster: stopping the game so that it can save."
   case "${APP_ID}" in
-    380870) echo quit >&3 ;;  # Project Zomboid saves on this console command
-    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Necesse, Satisfactory, Palworld
-    232130|343050|896660|1169370|1690800|2394010) kill -s INT -- "-${SERVER}" 2>/dev/null || true ;;
+    380870|1169370) echo "${STOP_COMMAND}" >&3 ;;
+    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Satisfactory, Palworld
+    232130|343050|896660|1690800|2394010) kill -s INT -- "-${SERVER}" 2>/dev/null || true ;;
     *) kill -s TERM -- "-${SERVER}" 2>/dev/null || true ;;
   esac
   while kill -s 0 -- "-${SERVER}" 2>/dev/null; do sleep 0.2; done
@@ -116,13 +121,13 @@ stop_server() {
 }
 trap stop_server TERM INT
 
-if [ "${APP_ID}" = 380870 ]; then
+if [ -n "${STOP_COMMAND}" ]; then
   PIPES="$(mktemp -d)"
   mkfifo "${PIPES}/console"
   exec 3<>"${PIPES}/console"
   rm -rf "${PIPES}"
   # Its first start asks for the password of "admin", twice, and waits for ever for an answer.
-  if [ -n "${ZOMBOID_ADMIN_PASSWORD:-}" ] && ! ls "${HOME}"/Zomboid/db/*.db >/dev/null 2>&1; then
+  if [ "${APP_ID}" = 380870 ] && [ -n "${ZOMBOID_ADMIN_PASSWORD:-}" ] && ! ls "${HOME}"/Zomboid/db/*.db >/dev/null 2>&1; then
     printf '%s\n%s\n' "${ZOMBOID_ADMIN_PASSWORD}" "${ZOMBOID_ADMIN_PASSWORD}" >&3
   fi
   unset ZOMBOID_ADMIN_PASSWORD
