@@ -259,12 +259,16 @@ class ProcessTests(unittest.TestCase):
         soon(lambda: self.sup._prefetch_thread is None and not self.sup._prefetch_queue, "the download ahead of time")
 
     def test_an_app_without_a_thread_is_not_shown_as_running(self) -> None:
+        self.deploy("exec sleep 300")
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
             try:
-                self.deploy("exec sleep 300")
+                self.sup.service_action("web", {"action": "restart"})
             except RuntimeError:
                 pass
-        self.assertEqual(self.sup._services["web"].status, "failed")
+            self.assertEqual(self.sup._services["web"].status, "failed")
+            self.sup.service_action("web", {"action": "remove"})
+            code, _ = self.deploy("exec sleep 300")
+        self.assertEqual((code, self.sup._services), (500, {}), "an app that is new is not kept either")
 
     def test_nothing_starts_any_more_once_the_worker_stops(self) -> None:
         self.sup.stop()

@@ -437,6 +437,19 @@ If a destination check fails, correct the reported problem and retry `--finish`.
 
 Profiles declaring Docker data mounts require the explicit restore steps by default. Custom profiles can set `"move_requires_restore": true` for native data and `false` for a disposable deployment. `pc node drain` and `pc stack apply` report apps that need operator restoration. A profile without persistent state can still move in one command.
 
+#### Deploying an app again
+
+Each app exists once in the cluster. `pc apps deploy <app>` again keeps it on its phone and keeps the settings you gave
+before: `--env`, passwords, `--allow-from`, `--no-expose` and limits. New values replace old ones. `--reset-settings` forgets
+them all. An app that keeps data also keeps its version; only `pc apps upgrade` changes that.
+
+With `--node <other phone>`, an app without data starts there and its old copy is removed, also later if that phone is off now.
+An app with data is refused, because it would start empty: move it as shown above, or add `--start-empty` to leave the data
+on the old phone. If a deploy fails, the version that ran before runs again. On a phone without free space nothing is changed.
+
+After a deploy, `pc` looks for up to 15 seconds whether the app stays up and answers on its port (`--no-wait` skips that).
+`pc apps ps` says below its table why an app does not run and what to do.
+
 ### 2b. Scheduled, Verified Backups and Automatic Failover (`pc backup`, `pc failover`)
 
 The Master daemon (`pc dashboard`, or its systemd service) can back up every app's data on a schedule, prove
@@ -513,6 +526,11 @@ pc backup verify homeassistant # test-restore its newest backup now
 pc backup verify               # check every app's newest backup
 pc backup verify /path/to/snap-....tar.gz   # check one archive file (the older archive-level check)
 ```
+
+**Removed apps.** Removing an app keeps its backups, because they may be the last copy of its data. `pc backup status` and the
+dashboard list them. When the same app is installed again, new backups replace each other as usual, and one good copy of each
+earlier installation stays. `pc backup delete <app>` shows such old copies and deletes them after you have typed the app's name.
+It never deletes a backup of the app that is installed now.
 
 The dashboard shows the same per-app table, including last backup and last verified time, under
 **Apps → Backups & failover**, with **Back up now** and **Check** buttons per app (these need the dashboard token).
@@ -616,7 +634,7 @@ Old archives lack proof of complete collection and installation identity. Keep t
 offline recovery. They cannot qualify for failover, even by snapshot ID. A new backup
 assigns an ID to an existing installation. Normal moves and updates preserve it. Removing
 and installing the same app again starts a separate backup history for restore selection.
-The retention limit still applies to the whole app name.
+The retention limit applies to each installation, and one copy of every earlier one is kept.
 
 Even a manually selected snapshot needs its own successful verification. A legacy
 record with only one verified ID can vouch for that ID alone. Verification checks

@@ -639,7 +639,7 @@ class UpgradeTests(MasterFixture):
         for key in ("pending_move", "previous_copy"):
             with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
                 records["web"][key] = {"node_id": "w2"}
-            expect("unfinished move")
+            expect("unfinished move" if key == "pending_move" else "pc apps remove web --node w2")
             with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
                 del records["web"][key]
         self.sup.service_action("web", {"action": "stop"})
@@ -877,6 +877,7 @@ class OlderWorkerTests(MasterFixture):
     def setUp(self) -> None:
         super().setUp()
         self.features = ["port_allow_from", "power_hold"]
+        self.sup._undo_failed_deploy = lambda *_: ""  # an older worker left the failed version in place
 
     def test_upgrade_and_way_back(self) -> None:
         self.deploy("web")

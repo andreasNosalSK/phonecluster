@@ -669,6 +669,7 @@ def summarize_deploy(res: dict[str, Any], master_host: str = "") -> tuple[list[s
             out.append(f"  {str(s.get('name') or '?'):<24} {s.get('node_id', '?')} ({s.get('adapter', '-')}) {state}")
             for r in _routes(s):
                 out.append(f"      open {r}")
+            out.extend(f"      {n}" for n in s.get("notes") or [])
             warn.extend(f"{s.get('name')}: {w}" for w in s.get("warnings") or [])
         if any(s.get("generated_secrets") for s in services):
             out.append(f"  Logins: pc apps credentials {name}")
@@ -682,6 +683,7 @@ def summarize_deploy(res: dict[str, Any], master_host: str = "") -> tuple[list[s
     out.append(f"Deployed '{name}' on {res.get('node_id')} ({tier_txt}).")
     if res.get("placement_reason"):
         out.append(f"  Why:    {res['placement_reason']}")
+    out.extend(f"  Note:   {n}" for n in res.get("notes") or [])
     for r in _routes(res):
         out.append(f"  Open:   {r}")
     if res.get("generated_secrets") or res.get("credentials_hint"):

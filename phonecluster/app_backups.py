@@ -374,6 +374,15 @@ def same_installation(arc: dict[str, Any], record: dict[str, Any]) -> bool:
     return bool(isinstance(identity, str) and identity and arc.get("installation_id") == identity)
 
 
+def _old_copies(entry: dict[str, Any], record: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Archives of a removed app or of an earlier installation of a deployed one."""
+    archives = list(entry.get("archives") or [])
+    if record is None:
+        return archives
+    # A record from before installations had an ID gets one with its next backup. Until then nothing counts as old.
+    return [a for a in archives if not same_installation(a, record)] if record.get("installation_id") else []
+
+
 def _schedule_entry(entry: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """An old installation cannot satisfy today's backup slot or delay the first attempt."""
     archives = entry.get("archives") or []
@@ -820,8 +829,18 @@ class AppBackupManager:
 
     @staticmethod
     def _prune(archives: list[dict[str, Any]], retention: int, keep_snapshot: Any) -> list[dict[str, Any]]:
-        """Drop the oldest archives beyond `retention`, never the newest verified-good one."""
-        keep = list(archives)
+        """Drop the oldest archives beyond `retention`, never the newest verified-good one.
+
+        Earlier installations of the app (it was removed, or started empty elsewhere) keep one copy each: it may
+        be all that is left of that data, and only a person can tell. See `delete_old`.
+        """
+        current = archives[-1].get("installation_id") if archives else None
+        earlier: dict[Any, dict[str, Any]] = {}
+        for arc in archives:
+            identity = arc.get("installation_id")
+            if identity != current and (arc.get("verified_ok") is True or earlier.get(identity, {}).get("verified_ok") is not True):
+                earlier[identity] = arc
+        keep = [a for a in archives if a.get("installation_id") == current]
         if not keep_snapshot:  # the last good one failed a later check, so the one before it is the last good one now
             keep_snapshot = next((a.get("snapshot_id") for a in reversed(keep) if a.get("verified_ok") is True), None)
         while len(keep) > retention:
@@ -829,7 +848,50 @@ class AppBackupManager:
             if victim_idx is None or victim_idx == len(keep) - 1:
                 break
             keep.pop(victim_idx)
-        return keep
+        return [a for a in archives if any(a is k for k in (*earlier.values(), *keep))]
+
+    # -- copies of removed apps and earlier installations -------------------
+
+    def old_archives(self, app: str) -> list[dict[str, Any]]:
+        """Copies that no backup run replaces any more, because their installation is gone. Oldest first."""
+        app = validate_app_name(app)
+        records = self.controller.apps.load_apps_state(config_path=self.config_path(), strict=True)
+        entry = self.store().load(strict=True)["apps"].get(app) or {}
+        return _old_copies(entry, records.get(app))
+
+    def delete_old(self, app: str, snapshot_ids: list[str]) -> dict[str, Any]:
+        """Delete exactly these old copies, which the caller has shown to a person. Copies elsewhere are not touched."""
+        app = validate_app_name(app)
+        with self._job_lock, self.controller.apps._app_operation(app, self.config_path()):
+            victims = self.old_archives(app)
+            if not victims or sorted(str(a.get("snapshot_id")) for a in victims) != sorted(snapshot_ids):
+                raise ValueError(f"The backups of '{app}' changed in the meantime. Nothing was deleted. Look at them again")
+            gone = {a.get("path") for a in victims}
+            deployed = app in self.deployed_apps()
+
+            def _apply(entry: dict[str, Any]) -> None:
+                entry["archives"] = [a for a in entry.get("archives") or [] if a.get("path") not in gone]
+                _discard_invalid_verification(entry)
+
+            entry = self.store().update_app(app, _apply)  # first the list: a file too many does less harm than one too few
+            folder = self.target_dir() / app
+            left: list[str] = []
+            for arc in victims:
+                path = Path(str(arc.get("path") or ""))
+                try:
+                    if path.is_symlink() or path.parent != folder:
+                        if path.exists():
+                            left.append(str(path))
+                        continue
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    LOG.warning("Could not delete old backup %s: %s", path, exc)
+                    left.append(str(path))
+            if not deployed and not entry["archives"]:
+                with contextlib.suppress(OSError):
+                    folder.rmdir()  # only when it is empty
+            return {"ok": True, "app": app, "deleted": len(victims) - len(left), "not_deleted": left,
+                    "freed_bytes": sum(int(a.get("size_bytes") or 0) for a in victims if str(a.get("path")) not in left)}
 
     # -- verification -----------------------------------------------------
 
@@ -871,10 +933,14 @@ class AppBackupManager:
             res["error"] = f"'{app}' has no backup yet. Run `pc backup run {app}` first"
             return res
         res["snapshot_id"] = arc.get("snapshot_id")
+        rec = self.deployed_apps().get(app)
+        if rec is None:  # that says nothing about the copy, which may be all that is left of its data
+            res["error"] = f"'{app}' is not deployed any more, so its backups are kept as they are and not checked"
+            return res
         try:
             if not _collection_confirmed(arc):
                 raise ValueError(f"Backup completeness unconfirmed for '{app}'. Make a fresh backup")
-            if not same_installation(arc, self.deployed_apps().get(app) or {}):
+            if not same_installation(arc, rec):
                 raise ValueError(f"Backup does not match the current installation of '{app}'. Make a fresh backup")
             res.update(verify_archive_by_restore(
                 self.read_archive_plain(arc), app, stateful=self._is_stateful(app),
@@ -943,6 +1009,9 @@ class AppBackupManager:
         for app in sorted(set(deployed) | set(data)):
             entry = data.get(app, {})
             archive_count = len(entry.get("archives") or [])
+            old = _old_copies(entry, deployed.get(app))
+            if app not in deployed and not old:
+                continue  # removed, and nothing is left of it
             if app in deployed:
                 entry = _schedule_entry(entry, deployed[app])
             try:
@@ -955,7 +1024,9 @@ class AppBackupManager:
             verified_id = usable.get("snapshot_id") if usable else None
             stale = bool(apol.enabled and apol.stale_after_sec and app in deployed
                          and (now - (last_ok or _known_time(entry.get("first_seen_at"), now) or now)) > apol.stale_after_sec)
-            if not apol.enabled:
+            if app not in deployed:
+                health = "removed"
+            elif not apol.enabled:
                 health = "off"
             elif entry.get("last_verify_ok") is False or (entry.get("last_error") and not last_ok):
                 health = "failing"
@@ -989,6 +1060,10 @@ class AppBackupManager:
                 "container_test": apol.container_test,
                 "last_container_test": entry.get("last_container_test"),
                 "archives": archive_count,
+                # Copies of a removed app or of an earlier installation: `pc backup delete` removes them.
+                "old_archives": len(old),
+                "old_size_bytes": sum(int(a.get("size_bytes") or 0) for a in old),
+                "old_newest_at": max((int(a.get("created_at") or 0) for a in old), default=0) or None,
                 "next_due_at": int(slot + interval) if (apol.enabled and slot) else None,
                 "stale": stale,
             })

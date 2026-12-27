@@ -3963,6 +3963,7 @@ def _apps_info(
     target_node: str | None = None,
     target_tier: int | None = None,
     as_json: bool = False,
+    start_empty: bool = False,
     config_path: Path | None = None,
 ) -> int:
     """`pc apps info` / `pc apps deploy --dry-run`: describe a profile and where it would run."""
@@ -3981,7 +3982,8 @@ def _apps_info(
     placement = None
     if ctrl is not None:
         placement = ctrl.apps.preview_placement(
-            profile["name"], target_node=target_node, target_tier=target_tier, config_path=config_path)
+            profile["name"], target_node=target_node, target_tier=target_tier, start_empty=start_empty,
+            config_path=config_path)
     info = build_app_info(profile, get_profile=catalog.get_profile, placement=placement)
     if as_json:
         print(json.dumps(info, indent=2))
@@ -4469,6 +4471,7 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             target_node=(getattr(args, "node", "") or None),
             target_tier=getattr(args, "tier", None),
             as_json=bool(getattr(args, "json", False)),
+            start_empty=bool(getattr(args, "start_empty", False)),
             config_path=cfg_path,
         )
 
@@ -4499,8 +4502,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps({"services": svcs}, indent=2))
             return 0
+        seen = {(s.get("name"), s.get("node_id")) for s in svcs}
+        silent = [(app, str(r["node_id"])) for app, r in sorted(ctrl.apps.load_apps_state(config_path=cfg_path).items())
+                  if r.get("node_id") and (app, r["node_id"]) not in seen]
         if not svcs:
             print("No supervised services deployed across online nodes.")
+            for app, nid in silent:
+                print(f"  {app} belongs to {nid}, which did not report it just now. If that stays so, see `pc status`")
             return 0
         rows = []
         for s in svcs:
@@ -4521,6 +4529,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 "yes" if s.get("thermal_pausable") else "no",
             ])
         print(_fmt_table(["SERVICE", "NODE", "ADAPTER", "STATUS", "RESTARTS", "UPTIME", "PORTS", "ALLOW FROM", "TH-PAUSE"], rows))
+        for s in svcs:
+            if s.get("status") == "failed":
+                print(f"  {s.get('name')} on {s.get('node_id')}: {s.get('last_error') or 'it does not run'}")
+            elif int(s.get("restarts") or 0) >= 3 and int(s.get("uptime_sec") or 0) < 60:
+                print(f"  {s.get('name')} on {s.get('node_id')} keeps stopping. Its log says why: pc apps logs {s.get('name')}")
+        for app, nid in silent:
+            print(f"  {app} belongs to {nid}, which did not report it just now. If that stays so, see `pc status`")
         return 0
 
     if action == "deploy":
@@ -4538,7 +4553,9 @@ def _cmd_apps(args: argparse.Namespace) -> int:
                 target_tier=args.tier,
                 env_overrides=env_map,
                 allow_from=allow_from,
-                expose=not args.no_expose,
+                expose=False if args.no_expose else None,
+                start_empty=args.start_empty,
+                keep_settings=not args.reset_settings,
                 ingress_manager=ingress_mgr,
                 save_config_fn=lambda: save_config(ctrl.config, cfg_path),
                 start_ingress_listener=False,
@@ -4570,6 +4587,13 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print("  (Master ports are served while `pc dashboard` or `pc ingress serve` runs.)")
         for w in warn_lines:
             print(f"  WARN: {w}" if res.get("ok") or res.get("type") == "stack" else w, file=sys.stderr)
+        if not args.no_wait:
+            sys.stdout.flush()
+            good, bad = ctrl.apps.first_look(res)
+            for line in good:
+                print(f"  Check:  {line}.")
+            for line in bad:
+                print(f"  WARN: {line}.", file=sys.stderr)
         return 0 if res.get("ok") else 1
 
     if action in {"start", "stop", "restart", "remove"}:
@@ -4591,6 +4615,8 @@ def _cmd_apps(args: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2))
         elif res.get("ok"):
             print(f"Action '{action}' succeeded for '{args.name}' on {res.get('node_id')}.")
+            for note in res.get("notes") or []:
+                print(f"  {note}")
         else:
             print(f"Action '{action}' failed for '{args.name}': {res.get('error')}", file=sys.stderr)
         return 0 if res.get("ok") else 1
@@ -6894,12 +6920,15 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
             print(json.dumps(st, indent=2))
             return 0
         now = float(st["now"])
+        old = [r for r in st["apps"] if r["old_archives"]]
+        st["apps"] = [r for r in st["apps"] if r["deployed"]]
         if st.get("policy_error"):
             print(f"Backup settings problem: {st['policy_error']}", file=sys.stderr)
         off_hint = 'OFF (turn on with "backups": {"enabled": true} in cluster.json)'
         print(f"Scheduled backups: {'ON' if st['enabled'] else off_hint}")
         if not st["apps"]:
             print("No deployed apps yet.")
+            _print_old_backups(old, now)
             _print_offsite_line(ctrl.offsite.status())
             return 0
         rows = [[
@@ -6917,6 +6946,7 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
             ct = r.get("last_container_test") or {}
             if r.get("container_test") and ct.get("result") in {"passed", "skipped"}:
                 print(f"  {r['app']}: container test {ct['result']}: {str(ct.get('detail') or '').splitlines()[0]}")
+        _print_old_backups(old, now)
         _print_offsite_line(ctrl.offsite.status())
         return 0
 
@@ -6928,7 +6958,7 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
         if action == "run":
             apps = mgr.manual_candidates()
         else:
-            apps = [r["app"] for r in st["apps"] if r["archives"]]
+            apps = [r["app"] for r in st["apps"] if r["archives"] and r["deployed"]]
         if not apps:
             print("Nothing to do: no apps with data are deployed." if action == "run" else "No app backups recorded yet.")
             return 0
@@ -6944,6 +6974,66 @@ def _cmd_app_backups(args: argparse.Namespace, action: str) -> int:
     if as_json:
         print(json.dumps({"results": results}, indent=2))
     return 0 if all(r.get("ok") for r in results) else 1
+
+
+def _print_old_backups(rows: list[dict[str, Any]], now: float) -> None:
+    from .app_backups import describe_size
+
+    if not rows:
+        return
+    print("\nBackups of removed apps and earlier installations. They stay until you delete them:")
+    for r in rows:
+        n = r["old_archives"]
+        print(f"  {r['app']}: {n} backup{'s' if n != 1 else ''}, {describe_size(r['old_size_bytes'])}, newest "
+              f"{_ts_text(r['old_newest_at'], now) if r['old_newest_at'] else 'unknown'}"
+              f"{' (installed again since)' if r['deployed'] else ''}. Delete: pc backup delete {r['app']}")
+
+
+def _cmd_backup_delete(args: argparse.Namespace) -> int:
+    """`pc backup delete <app>`: only copies of a removed app or an earlier installation, after a yes."""
+    from .app_backups import describe_size
+
+    ctrl, _cfg_path = _reliability_ctrl(args)
+    mgr = ctrl.app_backups
+    try:
+        app = validate_app_name(args.app)
+        old = mgr.old_archives(app)
+        row = next((r for r in mgr.status()["apps"] if r["app"] == app), {})
+        if not old:
+            why = (f"The backups of '{app}' belong to the app that is installed now. Older ones are replaced by themselves "
+                   "(\"retention\" in the backup settings)" if row.get("archives") else f"There are no backups of '{app}'")
+            print(f"{why}. Nothing was deleted.", file=sys.stderr)
+            return 1
+        now = time.time()
+        if not args.json:
+            print(f"Backups of '{app}' from {'an earlier installation' if row.get('deployed') else 'before it was removed'}:")
+            for arc in reversed(old):
+                checked = "test-restored" if arc.get("verified_ok") is True else "check failed" if arc.get("verified_ok") is False else "not checked"
+                print(f"  {_ts_text(arc.get('created_at'), now)}  {describe_size(arc.get('size_bytes'))}  from {arc.get('node_id') or '?'}  {checked}")
+            offsite = sum(1 for a in old if a.get("offsite_synced_at"))
+            print("They may be the last copy of that data. Deleting them cannot be undone."
+                  + (f" Offsite copies of {offsite} of them are not touched." if offsite else ""))
+        if not args.yes:
+            if args.json or not sys.stdin.isatty():
+                print("Nothing was deleted. Add --yes to delete them without a question.", file=sys.stderr)
+                return 1
+            if input(f"Type the name of the app ({app}) to delete them: ").strip() != app:
+                print("Nothing was deleted.")
+                return 1
+        res = mgr.delete_old(app, [str(a.get("snapshot_id")) for a in old])
+    except (EOFError, KeyboardInterrupt):
+        print("\nNothing was deleted.")
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Deleted {res['deleted']} backup{'s' if res['deleted'] != 1 else ''} of '{app}' ({describe_size(res['freed_bytes'])}).")
+        for path in res["not_deleted"]:
+            print(f"  Not in the backup folder of today, or not deletable. Delete it by hand: {path}", file=sys.stderr)
+    return 1 if res["not_deleted"] else 0
 
 
 def _print_offsite_line(st: dict[str, Any]) -> None:
@@ -7170,6 +7260,8 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     action = getattr(args, "backup_action", None) or "status"
     if action in {"status", "run"}:
         return _cmd_app_backups(args, action)
+    if action == "delete":
+        return _cmd_backup_delete(args)
     if action == "offsite":
         return _cmd_backup_offsite(args)
     from .backup_verify import sync_backups_offsite, verify_backup_archive, verify_vault_backups
@@ -8576,6 +8668,11 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_apps_dep.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE (repeatable)")
     p_apps_dep.add_argument("--no-expose", action="store_true", help="Skip auto-registering Master Ingress ports")
     p_apps_dep.add_argument("--dry-run", action="store_true", help="Show what would happen and where, without deploying")
+    p_apps_dep.add_argument("--no-wait", action="store_true", help="Do not look for up to 15 seconds whether it stays up and answers")
+    p_apps_dep.add_argument("--start-empty", action="store_true",
+                            help="With --node: start without the data that this app has on another phone. That data stays there")
+    p_apps_dep.add_argument("--reset-settings", action="store_true",
+                            help="Forget the --env, --allow-from, --no-expose and limits of earlier deploys, which are kept otherwise")
     p_apps_dep.add_argument(
         "--allow-from",
         action="append",
@@ -9326,6 +9423,10 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_bak_v.add_argument("--sha256", default="", help="Expected archive SHA-256 hex digest")
     p_bak_v.add_argument("--key-file", default="", help="External 0600 keyfile for PCENC1 encrypted archives")
     p_bak_v.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_bak_d = bak_sub.add_parser("delete", help="Delete the backups that a removed app or an earlier installation left on the Master")
+    p_bak_d.add_argument("app", help="App name (see the end of `pc backup status`)")
+    p_bak_d.add_argument("--yes", action="store_true", help="Do not ask")
+    p_bak_d.add_argument("--json", action="store_true", help="Output raw JSON")
     p_bak_o = bak_sub.add_parser(
         "offsite", help="Encrypted, checked copies of the app backups on a drive, an SFTP server or S3 storage")
     off_sub = p_bak_o.add_subparsers(dest="offsite_action")

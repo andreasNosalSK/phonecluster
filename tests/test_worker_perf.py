@@ -111,11 +111,11 @@ class DockerSocketTests(TempDirCase):
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(sup._services["two"].restarts, 1)
 
-    def test_a_missing_container_is_reported_as_before(self) -> None:
+    def test_a_missing_container_is_reported(self) -> None:
         sup, run = self.refresh("gone")
         self.assertEqual(run.call_count, 1)
         self.assertEqual(sup._last_inspect_ok, {"gone": False})
-        self.assertEqual(sup._services["gone"].status, "running")
+        self.assertEqual(sup._services["gone"].status, "failed")
 
     def test_unreachable_socket_raises_oserror(self) -> None:
         with self.assertRaises(OSError):
