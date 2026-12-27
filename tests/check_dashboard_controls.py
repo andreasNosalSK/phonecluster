@@ -771,6 +771,72 @@ class DashboardControls(unittest.TestCase):
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= 320 && "
                                            "document.querySelector('#upgrade-modal .modal-card').scrollWidth <= 320"))
 
+    def test_the_keyboard_reaches_all_of_a_dialog_and_stays_in_it(self):
+        page = self.page
+        page.locator("#tab-deploy").click()
+        page.locator("#btn-split-app").click()
+        expect(page.locator("#split-yaml")).to_be_focused()
+        walk = "() => { const at = document.activeElement; return [at.id || at.getAttribute('aria-label') || at.textContent.trim(), Boolean(at.closest('#split-modal'))]; }"
+        for folded in (True, False):
+            if not folded:
+                page.locator("#split-form details").first.evaluate("fold => { fold.open = true; }")
+            for key in ("Tab", "Shift+Tab"):
+                seen = []
+                for _ in range(16):
+                    page.keyboard.press(key)
+                    seen.append(page.evaluate(walk))
+                self.assertTrue(all(inside for _, inside in seen), seen)
+                names = {name for name, _ in seen}
+                self.assertLessEqual({"split-yaml", "The app has a .env file", "split-name", "btn-split-preview", "Close this window"}, names)
+                self.assertEqual("split-env" in names, not folded)
+
+    def test_a_dialog_gives_the_focus_back_where_a_click_does_not_focus(self):
+        # Safari does not focus a button that is clicked.
+        self.page.evaluate("document.addEventListener('mousedown', e => e.preventDefault())")
+        for opener, dialog in ((self.page.locator("[data-action='page']"), "#phone-modal"), (self.page.locator("#btn-search"), "#search-modal"),
+                               (self.page.locator("#btn-shortcuts"), "#shortcuts-modal")):
+            self.page.evaluate("document.activeElement.blur()")
+            opener.click()
+            expect(self.page.locator(dialog)).to_be_visible()
+            self.page.keyboard.press("Escape")
+            expect(self.page.locator(dialog)).to_be_hidden()
+            expect(opener).to_be_focused()
+
+    def test_a_lost_connection_is_read_aloud_once(self):
+        self.page.route("**/api/live*", lambda route: route.abort())
+        self.page.evaluate("refreshLive().then(() => refreshLive())")
+        expect(self.page.locator("#conn-banner")).to_be_visible()
+        self.assertEqual(self.page.evaluate("""async () => {
+            const seen = [];
+            new MutationObserver(all => seen.push(...all.map(m => m.type))).observe(document.getElementById('conn-banner'),
+                { childList: true, characterData: true, subtree: true });
+            for (let i = 0; i < 3; i++) await refreshLive({ fresh: false });
+            await new Promise(done => setTimeout(done, 0));
+            return seen;
+        }"""), [])
+
+    def test_text_beside_a_tick_box_flows_like_a_sentence(self):
+        # A label that is a flex box makes a column of its own of every piece of code in its text.
+        self.assertEqual(self.page.evaluate("""() => Array.from(document.querySelectorAll('label'))
+            .filter(l => getComputedStyle(l).display.includes('flex') && l.querySelector(':scope > code')).map(l => l.textContent.trim())"""), [])
+
+    def test_the_folded_buttons_of_an_app_stand_in_one_row_on_a_phone(self):
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        self.open_apps_with_upgrades()
+        self.page.locator(".svc-more > summary").click()
+        tops = [self.page.locator(".svc-more").get_by_role("button", name=n, exact=True).bounding_box()["y"] for n in ("Info", "Login", "Remove")]
+        self.assertEqual(len(set(tops)), 1, tops)
+
+    def test_the_page_follows_a_larger_text_size_of_the_browser(self):
+        self.use_phones(5)
+        self.assertEqual(self.page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--font-size').trim()"), "100%")
+        self.page.add_style_tag(content="html { font-size: 200% !important; }")  # what a browser setting of 32 px comes to
+        for width in (1280, 768, 390):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            for tab in ("overview", "apps", "deploy", "logs", "settings", "terminal", "jobs", "workloads", "network", "setup", "ingress"):
+                self.page.evaluate("tab => selectTab(tab)", tab)
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width, tab)
+
     def test_updates_are_a_quiet_notice(self):
         self.page.evaluate("renderAttentionPanel([{id: 'app-updates', severity: 'info', title: '3 apps have updates', tab: 'apps'}])")
         expect(self.page.locator("#attention-title")).to_have_text("All good")
@@ -1460,6 +1526,8 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("refreshLive()")
         expect(shelf).to_have_count(5)
         expect(cards).to_have_count(0)
+        # WebKit left the shelf blank with "auto" when it was the first thing it had to draw.
+        self.assertIn(shelf.first.evaluate("phone => getComputedStyle(phone).contentVisibility"), ("visible", None))
         expect(shelf.first).to_have_accessible_name("phone-a, Ready, 31°, CPU 10%, runs web. Open phone page")
         self.page.locator("#phone-view").get_by_role("button", name="Cards").click()
         expect(cards).to_have_count(5)
