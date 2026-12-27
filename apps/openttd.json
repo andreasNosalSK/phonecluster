@@ -10,7 +10,7 @@
     "multiplayer",
     "gaming"
   ],
-  "hardware_notes": "OpenTTD dedicated server (3979 tcp+udp). Light: fits 2 GB phones. Resumes the exit save, else starts a new game. Config and saves persist in config/. Not listed publicly by default. Anyone who reaches the port can join: limit it with --allow-from.",
+  "hardware_notes": "OpenTTD dedicated server (3979 tcp+udp). Light: fits 2 GB phones. Resumes the exit save, else starts a new game. Config and saves persist in config/. Not listed publicly by default. Anyone can join: limit it with --allow-from.",
   "description": "OpenTTD Dedicated Multiplayer Server (3979 tcp+udp)",
   "arch": "any",
   "arches": [
