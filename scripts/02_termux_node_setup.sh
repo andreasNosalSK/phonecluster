@@ -117,7 +117,8 @@ if [[ "${BOOT_ONLY}" -eq 0 ]]; then
 fi
 # Also after `pc join` (--boot-only): the Master sends updates over SSH, and not only after the next reboot.
 if command -v sshd >/dev/null 2>&1; then
-  pgrep -x sshd >/dev/null 2>&1 || sshd || echo "Warning: the SSH server did not start. Run in Termux: sshd" >&2
+  # openssh makes its host keys while it is installed. If that was cut off, sshd refuses to start; -A adds missing ones.
+  pgrep -x sshd >/dev/null 2>&1 || { ssh-keygen -A >/dev/null 2>&1; sshd; } || echo "Warning: the SSH server did not start. Run in Termux: sshd" >&2
 fi
 
 echo "[3/4] Creating ~/.termux/boot/00-start-cluster.sh for automatic startup on reboot..."

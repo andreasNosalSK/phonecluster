@@ -95,7 +95,9 @@ class SetupScript(unittest.TestCase):
             root = Path(tmp)
             tools = root / "bin"
             tools.mkdir()
-            _command(tools, "sshd", f"echo started >> '{root}/sshd.log'")
+            # Like the real one without host keys, which are missing when the installation of openssh was cut off.
+            _command(tools, "sshd", f"test -e '{root}/hostkey' && echo started >> '{root}/sshd.log'")
+            _command(tools, "ssh-keygen", f"[ \"$1\" = -A ] && touch '{root}/hostkey'")
             _command(tools, "pgrep", f"test -e '{root}/sshd.log'")
             for name in ("termux-wake-lock", "termux-battery-status"):
                 _command(tools, name, "exit 0")
@@ -110,13 +112,14 @@ class SetupScript(unittest.TestCase):
 
 
 class AppPackages(unittest.TestCase):
-    def _install(self, *, apt_says: str = "") -> list[list[str]]:
+    def _install(self, *, apt_says: str = "", installed: tuple[str, ...] = ()) -> list[list[str]]:
         calls: list[list[str]] = []
 
         def run(cmd: list[str], **_kw) -> subprocess.CompletedProcess:
             calls.append(cmd)
             if cmd[0] == "dpkg-query":
-                return subprocess.CompletedProcess(cmd, 1, "", "")
+                there = cmd[-1] in installed
+                return subprocess.CompletedProcess(cmd, 0 if there else 1, "install ok installed\n" if there else "", "")
             return subprocess.CompletedProcess(cmd, 100 if apt_says and cmd[0] == "pkg" else 0, "", apt_says)
 
         with mock.patch.object(supervisor.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"):
@@ -128,6 +131,13 @@ class AppPackages(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["dpkg", "pkg"], "apt refuses all work until dpkg has finished")
         self.assertEqual(calls[0][-2:], ["--configure", "-a"])
         self.assertIn("-oDpkg::Options::=--force-confold", calls[1])  # nobody can answer a question about a file
+
+    def test_a_new_app_gets_the_openssl_it_was_built_with(self) -> None:
+        # Real case: mosquitto needed libssl.so.4, and a phone that had openssl 3 kept it.
+        self.assertEqual(self._install(installed=("openssl",))[-1][-2:], ["mosquitto", "openssl"])
+        self.assertEqual(self._install()[-1][-1], "mosquitto")
+        self.assertFalse([c for c in self._install(installed=("openssl", "mosquitto")) if c[0] != "dpkg-query"],
+                         "nothing to install, so nothing may be updated either")
 
     def test_the_error_is_the_reason_and_not_the_warnings(self) -> None:
         with self.assertRaises(RuntimeError) as ctx:

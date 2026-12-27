@@ -818,6 +818,9 @@ def bootstrap_script_requires(
                     continue
                 missing_t.append(p)
             if missing_t:
+                # Termux only moves forward as a whole: a new package can need the newest openssl, asks for "any", and
+                # then cannot start on a phone set up before that. Installing it by name also updates it.
+                also = [p for p in ("openssl",) if p not in missing_t and _dpkg_is_installed(p)]
                 pkg_env = {**env, "DEBIAN_FRONTEND": "noninteractive"}
                 keep = ["--force-confdef", "--force-confold"]
                 # If the phone went off during an installation, apt refuses all work until this has run.
@@ -825,7 +828,7 @@ def bootstrap_script_requires(
                        env=pkg_env, timeout=300.0)
                 res = run_fn(
                     ["pkg", "install", "-y", *(f"-oDpkg::Options::={opt}" for opt in keep), "-oAPT::Get::Fix-Broken=true",
-                     *missing_t],
+                     *missing_t, *also],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
