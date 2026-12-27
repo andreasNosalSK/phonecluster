@@ -1,21 +1,25 @@
 """Optional browser checks. Run with PYTHONPATH=. python3 tests/check_dashboard_controls.py.
 
-PC_PLAYWRIGHT_BUNDLED=1 uses Playwright's own pinned Chromium instead of a `chromium` on PATH.
+PC_BROWSER=firefox or PC_BROWSER=webkit runs them there instead of in Chromium (see tests/browser_choice.py).
 PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uploads them on failure).
 """
 
 import os
 import re
-import shutil
+import sys
 import threading
 import unittest
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_choice import launch  # noqa: E402
 
 PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
@@ -25,8 +29,7 @@ class DashboardControls(unittest.TestCase):
     def setUpClass(cls):
         cls.driver = sync_playwright().start()
         cls.addClassCleanup(cls.driver.stop)
-        bundled = bool(os.environ.get("PC_PLAYWRIGHT_BUNDLED"))
-        cls.browser = cls.driver.chromium.launch(executable_path=None if bundled else shutil.which("chromium"))
+        cls.browser = launch(cls.driver)
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):

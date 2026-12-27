@@ -1,12 +1,10 @@
 """Optional browser checks of the print lab page. Run with PYTHONPATH=. python3 tests/check_print_page.py.
 
-PC_PLAYWRIGHT_BUNDLED=1 uses Playwright's own pinned Chromium instead of a `chromium` on PATH.
+PC_BROWSER=firefox or PC_BROWSER=webkit runs them there instead of in Chromium (see tests/browser_choice.py).
 """
 
 from __future__ import annotations
 
-import os
-import shutil
 import sys
 import threading
 import unittest
@@ -15,6 +13,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_choice import launch  # noqa: E402
 from print_page_fake import TOKEN, FakeHub, make_server  # noqa: E402
 
 VIEWS = ("printers", "queue", "history", "cameras", "settings")
@@ -47,8 +46,7 @@ class PrintPage(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.driver = sync_playwright().start()
         cls.addClassCleanup(cls.driver.stop)
-        bundled = bool(os.environ.get("PC_PLAYWRIGHT_BUNDLED"))
-        cls.browser = cls.driver.chromium.launch(executable_path=None if bundled else shutil.which("chromium"))
+        cls.browser = launch(cls.driver)
         cls.addClassCleanup(cls.browser.close)
 
     def open(self, printers: int = 7, *, new: bool = True, token: str = TOKEN, view: str = "printers", width: int = 1280, **more: object) -> None:
