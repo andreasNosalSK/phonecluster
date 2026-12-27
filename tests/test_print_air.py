@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.util
 import json
 import random
@@ -422,6 +423,20 @@ class TestMqtt(_HubCase):
         hub.tick()
         self.assertFalse(hub.status()["sanitizers"]["ozone"]["active"])  # its longest time still ends it
 
+    def test_a_cycle_ends_when_nobody_can_report_over_mqtt_any_more(self) -> None:
+        hub = self._sanitizer("arm", "start")
+        with mock.patch("builtins.print"):
+            self.broker.sock.shutdown(socket.SHUT_RDWR)
+            self.broker.sock.close()
+            self.broker.hang_up()
+            self.assertTrue(_wait_for(lambda: hub.status()["occupancy"] == "unknown"))
+            self.now += 45
+            self.assertTrue(hub.tick()["sanitizers"]["ozone"]["active"])
+            self.now += 30
+            st = hub.tick()["sanitizers"]["ozone"]
+            self.assertEqual((st["active"], st["state"]), (False, "purging"))
+            self.assertIn("MQTT", st["last_abort_reason"])
+
     def test_empty_that_did_not_come_over_mqtt_does_not_depend_on_the_connection(self) -> None:
         hub = self._sanitizer()
         hub.set_occupancy("empty")
@@ -539,6 +554,104 @@ class TestHomeAssistantDiscovery(_HubCase):
         self.assertLessEqual(used, {c["default_entity_id"] for _t, c in self._hub().build_ha_discovery_configs()})
 
 
+class TestSanitizerLock(_HubCase):
+    OZONE = {"id": "ozone", "type": "air_sanitizer", "sanitizer_type": "ozone_open", "transport": "http_rest", "url": "http://127.0.0.1:9/ozone"}
+
+    def _ready(self, **kwargs: Any) -> Any:
+        hub = self._hub(**{"http_dispatch_fn": lambda *_a: (200, ""), **kwargs})
+        hub.register_device(self.OZONE)
+        return hub
+
+    def test_a_sensor_that_sees_nobody_does_not_outweigh_one_that_does(self) -> None:
+        hub = self._ready()
+        hub.ingest({"zone": "door", "occupancy": "occupied"})
+        hub.ingest({"zone": "corner", "occupancy": "empty", "tvoc_ppb": 5})
+        with self.assertRaisesRegex(PermissionError, "'occupied'"):
+            hub.control_sanitizer("ozone", "arm")
+        hub.ingest({"zone": "door", "occupancy": "empty"})
+        self.assertEqual(hub.status()["occupancy"], "empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        hub.ingest({"zone": "door", "occupancy": "occupied"})
+        self.assertFalse(hub.status()["sanitizers"]["ozone"]["active"])
+        self.assertEqual(hub.set_occupancy("empty")["occupancy"], "empty")  # a person who says so knows better
+        for number in range(200):
+            hub.ingest({"zone": f"z{number}", "occupancy": "occupied"})
+        self.assertLessEqual(len(hub._occupied_by), AIR.MAX_ZONES + 1)
+
+    def test_empty_does_not_count_once_its_sensor_is_silent(self) -> None:
+        hub = self._ready()
+        hub.ingest({"zone": "lab", "occupancy": "empty", "tvoc_ppb": 5})
+        hub.control_sanitizer("ozone", "arm")
+        self.now += 6 * MINUTE
+        with self.assertRaisesRegex(PermissionError, "sensor lab .* silent"):
+            hub.control_sanitizer("ozone", "start")
+        hub.ingest({"zone": "lab", "occupancy": "empty", "tvoc_ppb": 5})
+        hub.control_sanitizer("ozone", "start")
+
+    def test_the_type_cannot_be_changed_while_it_may_still_run(self) -> None:
+        reached = True
+        hub = self._ready(http_dispatch_fn=lambda *_a: (200, "") if reached else (503, ""))
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.register_device({**self.OZONE, "name": "other"})
+        self.assertFalse(hub.status()["sanitizers"]["ozone"]["armed"])  # what was armed is not what would start
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        reached = False
+        hub.control_sanitizer("ozone", "stop")
+        self._later(hub, 40 * MINUTE)
+        for change in ({"sanitizer_type": "hepa_uvc_enclosed"}, {"type": "pwm_fan"}):
+            with self.assertRaisesRegex(PermissionError, "may still run"):
+                hub.register_device({**self.OZONE, **change})
+        self.assertFalse(hub.status()["safe_to_enter"])
+        hub.register_device({**self.OZONE, "url": "http://127.0.0.1:10/ozone"})  # it moved: OFF goes to the new address
+        self.assertFalse(hub.status()["safe_to_enter"])
+
+    def test_off_reaches_the_sanitizer_while_another_device_trickles_its_answer(self) -> None:
+        def trickle(listener: socket.socket) -> None:
+            with contextlib.suppress(OSError):
+                conn, _addr = listener.accept()
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nX-Long: ")
+                while True:
+                    time.sleep(0.02)
+                    conn.sendall(b"x")
+
+        off = threading.Event()
+
+        def ozone(listener: socket.socket) -> None:
+            with contextlib.suppress(OSError):
+                while True:
+                    conn, _addr = listener.accept()
+                    with conn:
+                        got = b""
+                        while b"}" not in got:
+                            got += conn.recv(65536)
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        if b'"on": false' in got:
+                            off.set()
+
+        ports = []
+        for serve in (trickle, ozone):
+            listener = socket.create_server(("127.0.0.1", 0))
+            self.addCleanup(listener.close)
+            ports.append(listener.getsockname()[1])
+            threading.Thread(target=serve, args=(listener,), daemon=True).start()
+        hub = self._hub(async_dispatch=True)
+        hub.register_device({**self.OZONE, "url": f"http://127.0.0.1:{ports[1]}/"})
+        hub.set_occupancy("empty")
+        hub.control_sanitizer("ozone", "arm")
+        hub.control_sanitizer("ozone", "start")
+        self.assertTrue(_wait_for(lambda: hub._device_answers.get("ozone")))
+        hub.register_device({**TestCommandsToDevices.FAN, "url": f"http://127.0.0.1:{ports[0]}/"})
+        with mock.patch.object(AIR, "SLOW_ANSWER_FACTOR", 0.1):
+            hub.ingest({"tvoc_ppb": 600})
+            hub.set_occupancy("occupied")
+            self.assertTrue(off.wait(20))
+            self.assertTrue(_wait_for(lambda: hub._device_answers.get("fan") is False))  # and the fan's turn ends
+
+
 class TestCommandsToDevices(_HubCase):
     FAN = {"id": "fan", "type": "pwm_fan", "transport": "http_rest", "url": "http://127.0.0.1:9/fan"}
 
@@ -596,8 +709,9 @@ class TestCommandsToDevices(_HubCase):
         calls: list[tuple[str, Any]] = []
 
         def http(_m: str, url: str, _h: Any, body: bytes) -> tuple[int, str]:
-            first.set()
-            busy.wait(10)
+            if not url.endswith("/ozone"):
+                first.set()
+                busy.wait(30)
             calls.append((url.rsplit("/", 1)[-1], json.loads(body)))
             return 200, ""
 
@@ -615,10 +729,10 @@ class TestCommandsToDevices(_HubCase):
         hub.ingest({"tvoc_ppb": 230})
         hub.ingest({"tvoc_ppb": 600})
         hub.set_occupancy("occupied")
-        busy.set()
+        self.assertTrue(_wait_for(lambda: calls))
+        self.assertEqual([(name, command["on"]) for name, command in calls], [("ozone", False)])  # though "a" still hangs
+        busy.set()  # and the start that waited is gone
         self.assertTrue(_wait_for(lambda: len(calls) >= 5))
-        self.assertEqual([name for name, _ in calls[:2]], ["a", "ozone"])
-        self.assertFalse(calls[1][1]["on"])  # and the start that waited behind it is gone
         self.assertEqual([c["target_pct"] for name, c in calls if name == "b"], [100])
         self.assertEqual(sum(name == "ozone" for name, _ in calls), 1)
 
@@ -686,6 +800,47 @@ class TestPage(_HubCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_foreign_web_pages_cannot_read_along(self) -> None:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), AIR.make_handler(self._hub(), api_token="t"))
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        def ask(path: str, **headers: str) -> tuple[int, bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.request("GET", path, headers=headers)
+            answer = conn.getresponse()
+            with contextlib.closing(conn):
+                return answer.status, answer.read()
+
+        for path in ("/", "/api/view", "/api/status", "/api/devices", "/api/report", "/api/events", "/metrics"):
+            code, text = ask(path, Host="evil.example:8182")
+            self.assertEqual(code, 403, path)
+            self.assertIn(b"IP address", text)
+        for host in ("192.168.1.5:8182", "phone1", "air.local", "[fd00::1]:8182"):
+            self.assertEqual(ask("/api/status", Host=host)[0], 200)
+        self.assertEqual(ask("/metrics", Host="evil.example", Authorization="Bearer t")[0], 200)
+
+    def test_many_connections_do_not_become_many_threads(self) -> None:
+        with mock.patch.object(AIR, "MAX_CONNECTIONS", 3):
+            srv = AIR._HardenedHTTPServer(("127.0.0.1", 0), AIR.make_handler(self._hub(), api_token="t"))
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        conns = [socket.create_connection(srv.server_address, timeout=8) for _ in range(5)]
+        for conn in conns:
+            self.addCleanup(conn.close)
+        self.assertEqual([conn.recv(1) for conn in conns[3:]], [b"", b""])
+        for conn in conns[:3]:
+            conn.close()
+
+        def answers() -> bool:
+            with contextlib.suppress(OSError):
+                return bool(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/status", timeout=10).status == 200)
+            return False
+
+        self.assertTrue(_wait_for(answers))
 
     def test_the_answer_comes_first_and_without_a_script(self) -> None:
         hub = self._hub()

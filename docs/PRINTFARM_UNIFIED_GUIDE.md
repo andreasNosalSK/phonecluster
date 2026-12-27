@@ -217,7 +217,9 @@ loses its Wi-Fi in mid-print stays "printing", so an automation that switches th
 - **The fan has to be registered** as a device of the air hub (Home Assistant, WLED, Tuya, a plain web address), or listen
   to the MQTT topic `printfarm/fan/cmd`. Without either, the hub only shows what it would do.
 - **Ozone and UV-C devices** start only while the room is reported empty. After a lost MQTT connection the room must be
-  reported empty again. **Never rely on this alone to protect people or animals**: use a door switch or a key as well.
+  reported empty again, and a running cycle ends after a minute without it. With several sensors, all that saw somebody must
+  say "empty"; one that fell silent does not count. **Never rely on this alone to protect people or animals**: use a door
+  switch or a key as well.
 - **Use either the print hub or `printfarm-ai-watcher` for your printers.** If both report to one air hub, the last one wins.
 
 ---
