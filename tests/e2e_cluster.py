@@ -821,7 +821,7 @@ class Life:
             home, other = self.two_phones()
             self.failover_on()
             wait_for(self.notes, 30, "the notes page on the Master's port")
-            events = self.pc("failover events").out
+            moves = self.pc("failover events").out.count("was moved")
         with self.step("a cut of 15 seconds, shorter than grace_sec, moves nothing"):
             lab.unplug(home, "master")
             time.sleep(15)
@@ -829,7 +829,7 @@ class Life:
             self.online(home)
             wait_for(self.notes, 30, "the notes page on the Master's port")
             where, now = self.where(), self.pc("failover events").out
-            if where["whoami"] != [home] or where[NOTES] != [home] or f"whoami' moved" in now.replace(events.partition("\n")[2], ""):
+            if where["whoami"] != [home] or where[NOTES] != [home] or now.count("was moved") != moves:
                 raise Failed(f"`pc apps ps` shows {where}\n{now}")
         port = {"whoami": WHOAMI_PORT, NOTES: f"{NOTES_PORT}/cgi-bin/{NOTES}"}
         urls = {f"{app}_{node}": f"http://{lab.ip(node)}:{port[app]}" for app in port for node in (home, other)}
