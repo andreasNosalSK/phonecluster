@@ -89,6 +89,7 @@ once so Android lets it start the worker after a reboot.
 | `unauthorized` in `pc adb list` | Unlock the phone and tap **Allow USB debugging** (tick *Always allow*). |
 | "Termux did not run the setup command" | Open Termux once, wait for its first-start install to finish, keep the screen on, run `pc adb setup` again. |
 | The phone goes offline after a while or after a reboot | Settings → Apps → Termux → Battery → **Unrestricted**; open **Termux:Boot** once; run `pc adb setup` again. |
+| In Termux, almost every command says `CANNOT LINK EXECUTABLE` | The phone went off while a library was being replaced. Type `cd $PREFIX/lib; for f in *.dpkg-tmp; do sed '' "$f" > "${f%.dpkg-tmp}"; done`, then run the setup command again. |
 
 **Battery:** a phone on a charger all the time should stay between 45% and 60%. Without root, that needs a smart plug
 or a switchable USB hub port: see `pc charge-loop`. Or [remove the battery](#phones-without-a-battery).
