@@ -392,5 +392,47 @@ class TestSecrets(unittest.TestCase):
             self.assertEqual("maker-secret" in str(seen[-1][1]), gets_it, camera)
 
 
+class TestForeignPages(server_tests.ServerCase):
+    def test_a_page_whose_name_points_to_the_hub_cannot_read_along(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {"ALLOWED_HOSTS": "prints.example.org"}):
+            self.hub = self.make_hub()
+            self.add_printer(self.hub, camera_url="http://127.0.0.1:9/a.jpg")
+            self.serve(self.hub)
+        paths = ("/api/status", "/api/printers", "/api/printers/a", "/api/queue", "/api/history", "/api/history.csv", "/api/alerts",
+                 "/api/printers/a/snapshot", "/slicer/a/api/version", "/slicer/a/printer/info", "/api/settings")
+        for path in paths:
+            for host in ("evil.example", "192.168.1.5.evil.example:8185", "evil.example."):
+                code, _headers, raw = self.ask("GET", path, Host=host)
+                self.assertEqual(code, 403, path)
+                self.assertIn("IP address", json.loads(raw)["error"])
+        for host in ("127.0.0.1:8185", "[fd00::5]:8185", "phone1", "hub.local:8185", "hub.fritz.box", "a.b.ts.net", "Prints.example.org"):
+            self.assertEqual(self.ask("GET", "/api/status", Host=host)[0], 200, host)
+        self.assertEqual(self.ask("GET", "/api/status", Host="evil.example", Authorization="Bearer test-token")[0], 200)
+        self.assertEqual(self.ask("GET", "/", Host="evil.example")[0], 200)  # the page is there to say what is wrong
+
+    def test_nothing_is_changed_without_the_token(self) -> None:
+        """Every way of asking, as a form of another web page can do it too."""
+        self.hub = self.make_hub()
+        self.add_printer(self.hub)
+        self.serve(self.hub)
+        job = self.hub.handle_upload("a", "a.gcode", b"G28", enqueue=True)["job"]["id"]
+        before = json.dumps([self.hub.list_printers(), self.hub.list_queue(), self.hub.settings], default=str)
+        paths = (
+            "/api/printers", "/api/printers/a", "/api/printers/a/command", "/api/printers/a/poll", "/api/printers/a/upload?print=1&filename=x.gcode",
+            "/api/printers/a/bed-clear", "/api/printers/a/serviced", "/api/printers/a/ai-check", "/api/queue", f"/api/queue/{job}",
+            f"/api/queue/{job}/start", f"/api/queue/{job}/move", f"/api/queue/{job}/again", "/api/settings", "/api/ai/workers", "/api/ai/briefing",
+            "/api/materials/usage", "/slicer/a/api/files/local", "/slicer/a/server/files/upload", "/slicer/a/printer/gcode/script?script=G28",
+        )
+        for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+            for path in paths:
+                for kind in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=B", "application/json"):
+                    code = self.ask(method, path, b'{"action": "estop"}', Content_Type=kind, Origin="http://evil.example")[0]
+                    self.assertIn(code, (401, 501), (method, path, kind))
+        self.assertEqual(json.dumps([self.hub.list_printers(), self.hub.list_queue(), self.hub.settings], default=str), before)
+        for path in paths:  # and a plain link changes nothing either
+            self.ask("GET", path)
+        self.assertEqual(self.hub.list_queue()[0]["status"], "queued")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -318,6 +318,30 @@ def split_basic_auth(url: str) -> tuple[str, str]:
     return clean, f"Basic {token}"
 
 
+_HOME_NAMES = (
+    ".local", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".localdomain", ".localhost", ".cluster", ".ts.net", ".fritz.box",
+)
+
+
+def is_home_address(host_header: str | None, more: tuple[str, ...] = ()) -> bool:
+    """Whether a page asked under an address that only this network has.
+
+    A web page elsewhere can let its own name point to this hub for a moment (DNS rebinding). The browser then takes the
+    hub for a part of that page and hands over what it answers. An IP address or a name of the home network cannot be
+    used like that.
+    """
+    raw = str(host_header or "").strip().lower()
+    name = raw[1:].partition("]")[0] if raw.startswith("[") else raw.partition(":")[0]
+    name = name.rstrip(".")
+    if not name or "." not in name or name.endswith(_HOME_NAMES) or name in more:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
 def _same_origin(url_a: str, url_b: str) -> bool:
     """Return True when two HTTP(S) URLs share the exact same scheme, host, and effective port."""
     if not url_a or not url_b:
@@ -10434,7 +10458,7 @@ main{padding-top:16px;}
       S.wait = Math.min(30000, S.wait * 1.6);
       document.body.classList.add("lost");
       put($("live-say"), S.since ? "No answer since " + clock(S.since) : "The hub does not answer");
-      if (!S.status) { put($("sum"), "Waiting for the hub"); }
+      if (!S.status) { put($("sum"), e.code === 403 ? e.message : "Waiting for the hub"); }
     }).then(function(){
       clearTimeout(late);
       asking = false;
@@ -10554,6 +10578,7 @@ def _truthy_flag(val: Any) -> bool:
 
 def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     write_token = resolve_api_token(api_token, env_key="APP_API_TOKEN")
+    allowed_hosts = tuple(name.strip().lower() for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip())
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -10658,6 +10683,16 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: send {hint}"})
             return False
 
+        def _may_read(self) -> bool:
+            host = self.headers.get("Host")
+            if is_home_address(host, allowed_hosts) or bearer_matches(self.headers.get("Authorization"), write_token):
+                return True
+            name = re.sub(r"[^A-Za-z0-9.:-]", "", str(host))[:100]
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": (
+                f"The hub does not know the address {name} and shows nothing there without the access token, because foreign web pages could "
+                f"read along. Open the hub by its IP address, or set ALLOWED_HOSTS={name.partition(':')[0]} for it.")})
+            return False
+
         def _send_continue_if_expected(self) -> None:
             if str(self.headers.get("Expect") or "").strip().lower() == "100-continue":
                 try:
@@ -10752,6 +10787,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
+            if path not in {"/", "/health"} and not self._may_read():
+                return
             if path == "/":
                 self._send_page(
                     "text/html; charset=utf-8",
