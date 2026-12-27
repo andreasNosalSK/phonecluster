@@ -314,8 +314,9 @@ if [[ "${DRY_RUN}" -eq 0 && "${HAS_REMOTE_NODES}" -eq 1 ]]; then
   while IFS='|' read -r NODE_ID _ _ _ _ IS_LOCAL_MASTER; do
     [[ "${IS_LOCAL_MASTER}" == "1" ]] || REMOTE_IDS+=("${NODE_ID}")
   done <<< "${NODES_PSV}"
+  # The options go first: before Python 3.13, argparse refuses node IDs that follow an option.
   KNOWN_HOST_KEYS="$(PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
-    python3 -m phonecluster.ssh_host_keys sync-list --config "${CONFIG_PATH}" -- "${REMOTE_IDS[@]}" || true)"
+    python3 -m phonecluster.ssh_host_keys --config "${CONFIG_PATH}" -- sync-list "${REMOTE_IDS[@]}" || true)"
 fi
 
 # Sets SSH_KEY_CHECK to the ssh options that accept only the known keys of the current node.
