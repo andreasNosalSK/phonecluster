@@ -66,7 +66,8 @@
         "/data-metastore:rw,nosuid,nodev,mode=1777"
       ],
       "command": [
-        "-config.file=/etc/pyroscope/config.yaml"
+        "-config.file=/etc/pyroscope/config.yaml",
+        "-self-profiling.disable-push=true"
       ]
     }
   }
