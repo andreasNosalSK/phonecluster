@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -257,6 +259,44 @@ class TestBuildOrGetDebianRootfs(unittest.TestCase):
             self.assertTrue(res["cached"])
             self.assertEqual(res["path"], str(cache_file))
 
+    def test_a_saved_image_with_shared_keys_loses_them_before_it_is_used_again(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / "image.tar.gz"
+
+            def save(names: list[str]) -> None:
+                with tarfile.open(image, "w:gz") as tf:
+                    for name in names:
+                        info = tarfile.TarInfo(name)
+                        info.uid, info.gid, info.mode, info.size = 0, 42, 0o640, 5
+                        if name.endswith("/"):
+                            info.type, info.size = tarfile.DIRTYPE, 0
+                        tf.addfile(info, io.BytesIO(b"data\n") if info.size else None)
+                    link = tarfile.TarInfo("./bin")
+                    link.type, link.linkname = tarfile.SYMTYPE, "usr/bin"
+                    tf.addfile(link)
+
+            clean = ["./etc/", "./etc/ssh/", "./etc/ssh/sshd_config", "./etc/shadow"]
+            save([*clean, "./etc/ssh/ssh_host_rsa_key", "./etc/ssh/ssh_host_rsa_key.pub", "./etc/machine-id"])
+            before = image.read_bytes()
+            res = build_or_get_debian_rootfs(node_id="usb1", cache_path=image)
+            self.assertTrue(res["cached"])
+            self.assertEqual(res["sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+            with tarfile.open(image) as tf:
+                self.assertEqual([m.name for m in tf], [*(n.rstrip("/") for n in clean), "./bin"])
+                shadow = tf.getmember("./etc/shadow")
+                self.assertEqual((shadow.gid, shadow.mode), (42, 0o640))
+                self.assertEqual(tf.extractfile(shadow).read(), b"data\n")
+                self.assertEqual(tf.getmember("./bin").linkname, "usr/bin")
+            # A clean image stays as it is
+            inode = image.stat().st_ino
+            build_or_get_debian_rootfs(node_id="usb2", cache_path=image)
+            self.assertEqual(image.stat().st_ino, inode)
+            # A damaged one is not handed to a phone, and the message says what to do
+            image.write_bytes(before[: len(before) // 2])
+            with self.assertRaisesRegex(RuntimeError, "Delete that file"):
+                build_or_get_debian_rootfs(node_id="usb1", cache_path=image)
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["image.tar.gz"])
+
     def test_arm64_native_build_applies_all_android414_fixes_and_cleans_tmp(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -276,7 +316,12 @@ class TestBuildOrGetDebianRootfs(unittest.TestCase):
                 if argv[0] == "debootstrap":
                     # Simulate debootstrap creating a dangling symlink /etc/resolv.conf
                     staged = Path(argv[-2])
-                    (staged / "etc").mkdir(parents=True, exist_ok=True)
+                    (staged / "etc" / "ssh").mkdir(parents=True, exist_ok=True)
+                    # Debian's packages create these while they are installed
+                    for name in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub", "ssh_host_rsa_key"):
+                        (staged / "etc" / "ssh" / name).write_text("SHARED\n", encoding="utf-8")
+                    (staged / "etc" / "machine-id").write_text("0" * 32 + "\n", encoding="utf-8")
+                    (staged / "etc" / "machine-id").chmod(0o444)
                     os.symlink("/run/systemd/resolve/stub-resolv.conf", staged / "etc" / "resolv.conf")
                     return _cp(argv, 0)
                 if argv[0] == "tar":
@@ -284,6 +329,8 @@ class TestBuildOrGetDebianRootfs(unittest.TestCase):
                     tmp_dir = Path(argv[argv.index("-C") + 1])
                     out_tar = Path(argv[argv.index("-czf") + 1])
                     inspected["tmp_dir"] = tmp_dir
+                    inspected["ssh_files"] = sorted(p.name for p in (tmp_dir / "etc/ssh").iterdir())
+                    inspected["machine_id"] = (tmp_dir / "etc/machine-id").exists()
                     inspected["apt_sandbox"] = (tmp_dir / "etc/apt/apt.conf.d/99-android-chroot").read_text(encoding="utf-8")
                     inspected["debian_chroot"] = (tmp_dir / "etc/debian_chroot").read_text(encoding="utf-8")
                     inspected["hostname"] = (tmp_dir / "etc/hostname").read_text(encoding="utf-8")
@@ -335,7 +382,10 @@ class TestBuildOrGetDebianRootfs(unittest.TestCase):
             self.assertTrue(any(c[0] == "chroot" and c[2:] == ["groupadd", "-f", "-g", "3003", "aid_inet"] for c in calls))
             self.assertTrue(any(c[0] == "chroot" and c[2:] == ["groupadd", "-f", "-g", "3004", "aid_net_raw"] for c in calls))
             self.assertTrue(any(c[0] == "chroot" and c[2:] == ["usermod", "-aG", "aid_inet,aid_net_raw", "_apt"] for c in calls))
-            self.assertTrue(any(c[0] == "chroot" and c[2:] == ["ssh-keygen", "-A"] for c in calls))
+            # The image must not carry an identity: every phone gets this same image
+            self.assertFalse(any(c[0] == "chroot" and "ssh-keygen" in c for c in calls))
+            self.assertEqual(inspected["ssh_files"], ["sshd_config.d"])
+            self.assertFalse(inspected["machine_id"])
 
             # Verify staged Android 4.14 files and permissions
             self.assertEqual(inspected["apt_sandbox"], 'APT::Sandbox::User "root";\n')
@@ -445,8 +495,8 @@ class TestBuildOrGetDebianRootfs(unittest.TestCase):
                 if argv[0] == "debootstrap":
                     created_tmp.append(Path(argv[-2]))
                     return _cp(argv, 0)
-                if argv[0] == "chroot" and "ssh-keygen" in argv:
-                    return _cp(argv, 1, stderr="simulated hostkey failure")
+                if argv[0] == "chroot" and "groupadd" in argv:
+                    return _cp(argv, 1, stderr="simulated groupadd failure")
                 return _cp(argv, 0)
 
             with self.assertRaises(RuntimeError):
@@ -553,6 +603,34 @@ class TestRenderTier2MagiskBootScript(unittest.TestCase):
                 timeout=180,
             )
             self.assertEqual(chk.returncode, 0, msg=f"sh -n failed (dual_plane={dual_plane}): {chk.stderr}")
+
+    @unittest.skipUnless(shutil.which("ssh-keygen") and Path("/proc/sys/kernel/random/uuid").exists(), "needs ssh-keygen")
+    def test_two_phones_from_one_image_create_their_own_identity_before_sshd_starts(self) -> None:
+        script = render_tier2_magisk_boot_script(1, node_id="usb1")
+        start = script.split("start_debian_services() {", 1)[1]
+        self.assertLess(start.index("create_own_identity"), start.index('chroot "$CHROOT_DIR" /usr/sbin/sshd'))
+        found = re.search(r"create_own_identity\(\) \{[\s\S]*?\n\}", script)
+        assert found is not None
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # `chroot DIR ssh-keygen -A` without being root: ssh-keygen can create the keys under another folder itself
+            (root / "chroot").write_text('#!/bin/sh\nd="$1"; shift; exec "$@" -f "$d"\n')
+            (root / "chroot").chmod(0o755)
+            code = found.group(0).replace("PATH=/usr/local/sbin", f"PATH={root}:/usr/local/sbin")
+            identities = []
+            for phone in ("a", "b", "a"):  # the last one is a second start of the first phone
+                (root / phone / "etc" / "ssh").mkdir(parents=True, exist_ok=True)
+                env = {**os.environ, "CHROOT_DIR": str(root / phone), "LOG_FILE": str(root / "log")}
+                run = subprocess.run(["sh", "-c", f"log_step() {{ echo \"$1\"; }}\n{code}\ncreate_own_identity"],
+                                     env=env, capture_output=True, text=True, timeout=180)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""), (root / "log").read_text())
+                etc = root / phone / "etc"
+                self.assertRegex((etc / "machine-id").read_text(), r"\A[0-9a-f]{32}\n\Z")
+                identities.append({(etc / "machine-id").read_text(),
+                                   *(p.read_text() for p in (etc / "ssh").glob("ssh_host_*.pub"))})
+                self.assertGreaterEqual(len(identities[-1]), 3)
+            self.assertFalse(identities[0] & identities[1])
+            self.assertEqual(identities[0], identities[2])
 
     def test_uid0_proc_filter_ignores_non_root_termux_pids(self) -> None:
         """Execute the rendered `has_root_proc` function in real `/bin/sh` against a fake `/proc` tree."""

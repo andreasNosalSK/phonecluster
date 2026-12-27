@@ -19,6 +19,7 @@ Provides:
 from __future__ import annotations
 
 import copy
+import gzip
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ import tarfile
 import tempfile
 import time
 import urllib.parse
+import zlib
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -362,6 +364,41 @@ def _compute_file_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+_SHARED_IDENTITY_RE = re.compile(r"(?:\./)?etc/(?:ssh/ssh_host_[^/]*|machine-id)")
+
+
+def _remove_shared_identity(image: Path) -> bool:
+    """Take the SSH host keys and the machine-id out of an image built by an older version. True if it had any."""
+    with image.open("rb") as fh:
+        if fh.read(2) != b"\x1f\x8b":
+            return False  # not an image at all: unpacking it on the phone will say so
+    tmp_path: Path | None = None
+    try:
+        # gzip.open, since tarfile alone takes a file that was cut off for a complete one.
+        with gzip.open(str(image)) as gz, tarfile.open(fileobj=gz, mode="r|") as scan:
+            if not any(_SHARED_IDENTITY_RE.fullmatch(m.name) for m in scan):
+                return False
+        LOG.info("Removing the shared SSH host keys from %s (once, takes a moment)", image)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{image.name}.", suffix=".tmp", dir=str(image.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        with gzip.open(str(image)) as gz, tarfile.open(fileobj=gz, mode="r|") as src, \
+                tarfile.open(str(tmp_path), "w:gz", format=tarfile.GNU_FORMAT, compresslevel=6) as dst:
+            for member in src:
+                if not _SHARED_IDENTITY_RE.fullmatch(member.name):
+                    dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+        os.chmod(str(tmp_path), 0o644)
+        os.replace(str(tmp_path), str(image))
+        return True
+    except (OSError, EOFError, zlib.error, tarfile.TarError) as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"The saved Debian image {image} could not be checked for SSH keys that all phones would share, or they "
+            f"could not be removed ({exc}). Delete that file and run this again: the image is then built anew."
+        ) from exc
+
+
 def _ensure_master_ssh_pubkey(
     *,
     ssh_pubkey: str,
@@ -469,6 +506,8 @@ def build_or_get_debian_rootfs(
 
     # Cache hit check
     if raw_cache.is_file() and not rebuild:
+        if not dry_run:
+            _remove_shared_identity(raw_cache)
         digest = _compute_file_sha256(raw_cache)
         return {
             "ok": True,
@@ -528,7 +567,7 @@ def build_or_get_debian_rootfs(
         "/etc/resolv.conf -> nameserver 1.1.1.1 / 9.9.9.9",
         "dirs: /run/sshd, /root/.ssh (0700), /root/phonecluster/logs, /srv/phonecluster",
         "/etc/ssh/sshd_config.d/99-phonecluster.conf (Port 22, PermitRootLogin prohibit-password, PasswordAuthentication no, PubkeyAuthentication yes, UsePAM no)",
-        "chroot <rootfs> ssh-keygen -A",
+        "no SSH host keys and no machine-id in the image: every phone creates its own on its first start",
         "/root/.ssh/authorized_keys (0600, 0:0)",
     ]
 
@@ -582,7 +621,6 @@ def build_or_get_debian_rootfs(
             [
                 ["chroot", placeholder_dir, "groupadd", "-f", "-g", "3003", "aid_inet"],
                 ["chroot", placeholder_dir, "usermod", "-aG", "aid_inet", "_apt"],
-                ["chroot", placeholder_dir, "ssh-keygen", "-A"],
                 ["tar", "--numeric-owner", "-czf", placeholder_tar, "-C", placeholder_dir, "."],
             ]
         )
@@ -734,13 +772,11 @@ def build_or_get_debian_rootfs(
             mode=0o644,
         )
 
-        # Generate SSH host keys inside chroot
-        hostkey_cmd = ["chroot", str(tmp_dir), "ssh-keygen", "-A"]
-        executed_commands.append(hostkey_cmd)
-        r_hk = _run_host_cmd(hostkey_cmd, cmd_runner=cmd_runner, timeout=120.0)
-        if r_hk.returncode != 0:
-            err = (r_hk.stderr or r_hk.stdout or f"rc={r_hk.returncode}").strip()[:240]
-            raise RuntimeError(f"chroot ssh-keygen -A failed: {err}")
+        # Installing openssh-server and systemd just created host keys and a machine-id. All phones share this image,
+        # so with these any phone could pose as any other. The boot script lets each phone create its own.
+        for hostkey in (tmp_dir / "etc" / "ssh").glob("ssh_host_*"):
+            hostkey.unlink()
+        (tmp_dir / "etc" / "machine-id").unlink(missing_ok=True)
 
         # Write Master SSH authorized_keys (0600, 0:0)
         root_ssh_dir = tmp_dir / "root" / ".ssh"
@@ -946,12 +982,25 @@ mount_debian() {{
   return 0
 }}
 
+# The image holds no SSH host keys and no machine-id, because all phones get the same image.
+create_own_identity() {{
+  if [ ! -s "$CHROOT_DIR/etc/machine-id" ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > "$CHROOT_DIR/etc/.machine-id.new" \\
+      && chmod 444 "$CHROOT_DIR/etc/.machine-id.new" \\
+      && mv -f "$CHROOT_DIR/etc/.machine-id.new" "$CHROOT_DIR/etc/machine-id"
+  fi
+  # Creates the kinds of keys that are missing and leaves the others alone.
+  env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
+    chroot "$CHROOT_DIR" ssh-keygen -A >> "$LOG_FILE" 2>&1 || log_step "WARN: could not create SSH host keys"
+}}
+
 start_debian_services() {{
   if [ ! -d "$CHROOT_DIR/etc" ]; then
     log_step "Cannot start Debian services: $CHROOT_DIR/etc missing"
     return 1
   fi
   if ! has_root_proc '/usr/sbin/sshd'; then
+    create_own_identity
     log_step "Starting UID-0 Debian sshd in $CHROOT_DIR"
     env -i HOME=/root USER=root PHONECLUSTER_IN_CHROOT=1 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=xterm-256color \\
       chroot "$CHROOT_DIR" /usr/sbin/sshd >> "$LOG_FILE" 2>&1 || true
@@ -1993,7 +2042,7 @@ def provision_tier2_debian(
     boot_exec = adb_run_root(
         clean_serial,
         f"sh {shlex.quote(DEFAULT_MAGISK_USB_BOOT_PATH)} --now\n",
-        timeout=60.0,
+        timeout=180.0,  # the first start creates SSH keys, which takes an old phone a while
         mount_master=True,
         cmd_runner=cmd_runner,
     )
@@ -2443,7 +2492,7 @@ def migrate_termux_to_debian(
     boot_exec = adb_run_root(
         clean_serial,
         f"sh {shlex.quote(DEFAULT_MAGISK_USB_BOOT_PATH)} --now\n",
-        timeout=60.0,
+        timeout=180.0,  # the first start creates SSH keys, which takes an old phone a while
         mount_master=True,
         cmd_runner=cmd_runner,
     )
