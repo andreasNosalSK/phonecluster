@@ -106,13 +106,78 @@ case "${APP_ID}" in  # these save only when told so on their console
   380870) STOP_COMMAND=quit ;;   # Project Zomboid
   1169370) STOP_COMMAND=stop ;;  # Necesse: Ctrl-C ends it without saving
 esac
+ADMIN_PASSWORD="${PALWORLD_ADMIN_PASSWORD:-${SATISFACTORY_ADMIN_PASSWORD:-}}"
+unset PALWORLD_ADMIN_PASSWORD SATISFACTORY_ADMIN_PASSWORD
+case "${ADMIN_PASSWORD}" in
+  *[!A-Za-z0-9\ ._!%+=@:,-]*)
+    echo "phonecluster: not using the admin password: it may only have letters, digits, spaces and . _ ! % + = @ : , -"
+    ADMIN_PASSWORD= ;;
+esac
+# Palworld saves on no signal, only through its REST API. That needs the admin password from its settings, and
+# answers inside this container only (no port of it is published).
+PAL_INI="${DATA}/server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini"
+palworld_settings() {
+  [ -n "${ADMIN_PASSWORD}" ] || return 0
+  mkdir -p "${PAL_INI%/*}"
+  grep -q 'OptionSettings=(' "${PAL_INI}" 2>/dev/null ||
+    printf '[/Script/Pal.PalGameWorldSettings]\nOptionSettings=(RESTAPIEnabled=False)\n' >> "${PAL_INI}"
+  ( umask 077; sed -f /dev/stdin "${PAL_INI}" > "${PAL_INI}.tmp" ) <<EOF
+s/RESTAPIEnabled=[Ff]alse/RESTAPIEnabled=True/
+/RESTAPIEnabled=/!s/OptionSettings=(/&RESTAPIEnabled=True,/
+s/AdminPassword=""/AdminPassword="${ADMIN_PASSWORD}"/
+/AdminPassword=/!s/OptionSettings=(/&AdminPassword="${ADMIN_PASSWORD}",/
+EOF
+  mv -f "${PAL_INI}.tmp" "${PAL_INI}"
+}
+palworld_save() {
+  port="$(sed -n 's/.*RESTAPIPort=\([0-9]*\).*/\1/p' "${PAL_INI}")"
+  sed -n 's/.*AdminPassword="\([^"]*\)".*/user = "admin:\1"/p' "${PAL_INI}" |
+    curl -fsS -m 20 -K - -X POST -d '' "http://127.0.0.1:${port:-8212}/v1/api/save"
+}
+
+# Satisfactory does not save when it stops either. Its API does, for the admin. So the server is claimed with our
+# generated password on its first start; one that a player had claimed before keeps that player's password.
+satisfactory_api() {  # request on stdin, answer on stdout; $1: login token, $2: seconds to wait
+  port="$(printf '%s' "${ARGS}" | sed -n 's/.*-Port=\([0-9]*\).*/\1/p')"
+  login=
+  [ -z "$1" ] || login="header = \"Authorization: Bearer $1\""
+  curl -fsSk -m "${2:-8}" -H 'Content-Type: application/json' --data-binary @- -K /dev/fd/4 "https://127.0.0.1:${port:-7777}/api/v1" 4<<EOF
+${login}
+EOF
+}
+satisfactory_token() { sed -n 's/.*"authenticationToken": *"\([^"]*\)".*/\1/p'; }
+satisfactory_claim() {
+  while sleep 5; do
+    answer="$(echo '{"function":"PasswordlessLogin","data":{"MinimumPrivilegeLevel":"InitialAdmin"}}' | satisfactory_api "" 2>/dev/null)" ||
+      continue
+    token="$(printf '%s' "${answer}" | satisfactory_token)"
+    [ -n "${token}" ] || return 0  # it has an admin password
+    printf '{"function":"ClaimServer","data":{"ServerName":"PhoneCluster","AdminPassword":"%s"}}' "${ADMIN_PASSWORD}" |
+      satisfactory_api "${token}" >/dev/null 2>&1 || true
+  done
+}
+satisfactory_save() {
+  token="$(printf '{"function":"PasswordLogin","data":{"MinimumPrivilegeLevel":"Administrator","Password":"%s"}}' "${ADMIN_PASSWORD}" |
+    satisfactory_api "" | satisfactory_token)"
+  [ -n "${token}" ] || return 1
+  state="$(echo '{"function":"QueryServerState"}' | satisfactory_api "${token}")" || return 1
+  case "${state}" in *'"isGameRunning":true'*) ;; *) return 0 ;; esac  # nobody has begun a game yet
+  session="$(printf '%s' "${state}" | sed -n 's/.*"activeSessionName": *"\([^"]*\)".*/\1/p')"
+  answer="$(printf '{"function":"SaveGame","data":{"SaveName":"%s_stopped"}}' "${session}" | satisfactory_api "${token}" 20)" && [ -z "${answer}" ]
+}
+
 stop_server() {
   trap '' TERM INT
   [ -n "${SERVER}" ] || exit 0
   echo "phonecluster: stopping the game so that it can save."
   case "${APP_ID}" in
+    2394010) palworld_save || echo "phonecluster: Palworld did not save when asked. The last 30 seconds may be lost." ;;
+    1690800) satisfactory_save || echo "phonecluster: Satisfactory did not save when asked, so the last 5 minutes may be lost." \
+      "It needs the admin password: if you chose your own, set SATISFACTORY_ADMIN_PASSWORD to it in the app's settings." ;;
+  esac
+  case "${APP_ID}" in
     380870|1169370) echo "${STOP_COMMAND}" >&3 ;;
-    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim, Satisfactory, Palworld
+    # These save and stop on Ctrl-C: Killing Floor 2, Don't Starve Together, Valheim. Palworld and Satisfactory only stop
     232130|343050|896660|1690800|2394010) kill -s INT -- "-${SERVER}" 2>/dev/null || true ;;
     *) kill -s TERM -- "-${SERVER}" 2>/dev/null || true ;;
   esac
@@ -121,6 +186,10 @@ stop_server() {
 }
 trap stop_server TERM INT
 
+case "${APP_ID}" in
+  2394010) palworld_settings ;;
+  1690800) [ -z "${ADMIN_PASSWORD}" ] || satisfactory_claim & ;;
+esac
 if [ -n "${STOP_COMMAND}" ]; then
   PIPES="$(mktemp -d)"
   mkfifo "${PIPES}/console"
