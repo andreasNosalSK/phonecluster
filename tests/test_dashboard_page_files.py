@@ -103,7 +103,7 @@ class TestSplitPage(unittest.TestCase):
     def test_page_waits_for_no_other_file(self) -> None:
         page = _split_dashboard_page(_DASHBOARD_UTF8)["/"][1].decode("utf-8")
         self.assertNotIn('rel="stylesheet"', page)
-        self.assertLess(page.index("overflow-x: hidden;"), page.index("--font-size: 16px"), "same order of styles")
+        self.assertLess(page.index("overflow-x: hidden;"), page.index("--font-size: 100%"), "same order of styles")
         self.assertEqual(re.findall(r"<script[^>]*src=", page), ["<script defer src="])
         self.assertIn("function scriptMissing()", page)
 

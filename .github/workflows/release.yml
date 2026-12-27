@@ -122,9 +122,15 @@ jobs:
     if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/container-tests.yml
 
+  browsers:
+    name: Browser checks
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/dashboard-browser.yml
+
   release:
     name: Publish ${{ needs.plan.outputs.tag }}
-    needs: [plan, test, containers]
+    needs: [plan, test, containers, browsers]
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:

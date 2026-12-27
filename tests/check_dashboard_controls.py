@@ -1,21 +1,25 @@
 """Optional browser checks. Run with PYTHONPATH=. python3 tests/check_dashboard_controls.py.
 
-PC_PLAYWRIGHT_BUNDLED=1 uses Playwright's own pinned Chromium instead of a `chromium` on PATH.
+PC_BROWSER=firefox or PC_BROWSER=webkit runs them there instead of in Chromium (see tests/browser_choice.py).
 PC_PLAYWRIGHT_TRACE_DIR=<dir> records a Playwright trace per test there (CI uploads them on failure).
 """
 
 import os
 import re
-import shutil
+import sys
 import threading
 import unittest
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 from phonecluster.dashboard import _DASHBOARD_UTF8, _split_dashboard_page
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_choice import BROWSER, frames_drawn, launch  # noqa: E402
 
 PAGE_FILES = _split_dashboard_page(_DASHBOARD_UTF8)  # what a browser really gets
 
@@ -25,8 +29,7 @@ class DashboardControls(unittest.TestCase):
     def setUpClass(cls):
         cls.driver = sync_playwright().start()
         cls.addClassCleanup(cls.driver.stop)
-        bundled = bool(os.environ.get("PC_PLAYWRIGHT_BUNDLED"))
-        cls.browser = cls.driver.chromium.launch(executable_path=None if bundled else shutil.which("chromium"))
+        cls.browser = launch(cls.driver)
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
@@ -38,7 +41,7 @@ class DashboardControls(unittest.TestCase):
             self.addCleanup(self.save_trace, trace_dir)
         self.page = self.context.new_page()
         self.addCleanup(self.page.close)
-        self.page.set_default_timeout(2500)
+        self.page.set_default_timeout(10000)  # WebKit takes seconds for its first picture
         self.page_errors = []
         self.page.on("pageerror", lambda exc: self.page_errors.append(str(exc)))
         self.nodes = [{"id": "phone-a", "role": "worker", "tier": 1, "host": "phone-a.test"}]
@@ -60,6 +63,10 @@ class DashboardControls(unittest.TestCase):
         }
         self.page.route("**/*", self.handle)
         self.page.add_init_script("sessionStorage.setItem('pc_token', 'fixture')")
+        if BROWSER == "webkit":  # see answer_304()
+            self.page.add_init_script("""const send = window.fetch;
+                window.fetch = (...args) => send(...args).then(r => (r.headers.get('X-Test-Status')
+                    ? new Response(null, { status: Number(r.headers.get('X-Test-Status')), headers: r.headers }) : r));""")
         self.page.goto("http://dashboard.test/")
         expect(self.page.locator("article[data-node-id='phone-a']")).to_have_count(1)
         self.page.locator("#poll-select").select_option("0")
@@ -94,6 +101,13 @@ class DashboardControls(unittest.TestCase):
                 route.fulfill(json=self.responses.get(path, {}))
         else:
             route.fulfill(json={})
+
+    def answer_304(self, route, headers=None):
+        """Playwright cannot send a 304 in WebKit, so there the page's own fetch() turns a marked answer into one."""
+        if BROWSER == "webkit":
+            route.fulfill(headers={**(headers or {}), "X-Test-Status": "304"})
+        else:
+            route.fulfill(status=304, headers=headers or {})
 
     def open_advanced_tab(self, name):
         toggle = self.page.locator("#btn-advanced-toggle")
@@ -794,6 +808,72 @@ class DashboardControls(unittest.TestCase):
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= 320 && "
                                            "document.querySelector('#upgrade-modal .modal-card').scrollWidth <= 320"))
 
+    def test_the_keyboard_reaches_all_of_a_dialog_and_stays_in_it(self):
+        page = self.page
+        page.locator("#tab-deploy").click()
+        page.locator("#btn-split-app").click()
+        expect(page.locator("#split-yaml")).to_be_focused()
+        walk = "() => { const at = document.activeElement; return [at.id || at.getAttribute('aria-label') || at.textContent.trim(), Boolean(at.closest('#split-modal'))]; }"
+        for folded in (True, False):
+            if not folded:
+                page.locator("#split-form details").first.evaluate("fold => { fold.open = true; }")
+            for key in ("Tab", "Shift+Tab"):
+                seen = []
+                for _ in range(16):
+                    page.keyboard.press(key)
+                    seen.append(page.evaluate(walk))
+                self.assertTrue(all(inside for _, inside in seen), seen)
+                names = {name for name, _ in seen}
+                self.assertLessEqual({"split-yaml", "The app has a .env file", "split-name", "btn-split-preview", "Close this window"}, names)
+                self.assertEqual("split-env" in names, not folded)
+
+    def test_a_dialog_gives_the_focus_back_where_a_click_does_not_focus(self):
+        # Safari does not focus a button that is clicked.
+        self.page.evaluate("document.addEventListener('mousedown', e => e.preventDefault())")
+        for opener, dialog in ((self.page.locator("[data-action='page']"), "#phone-modal"), (self.page.locator("#btn-search"), "#search-modal"),
+                               (self.page.locator("#btn-shortcuts"), "#shortcuts-modal")):
+            self.page.evaluate("document.activeElement.blur()")
+            opener.click()
+            expect(self.page.locator(dialog)).to_be_visible()
+            self.page.keyboard.press("Escape")
+            expect(self.page.locator(dialog)).to_be_hidden()
+            expect(opener).to_be_focused()
+
+    def test_a_lost_connection_is_read_aloud_once(self):
+        self.page.route("**/api/live*", lambda route: route.abort())
+        self.page.evaluate("refreshLive().then(() => refreshLive())")
+        expect(self.page.locator("#conn-banner")).to_be_visible()
+        self.assertEqual(self.page.evaluate("""async () => {
+            const seen = [];
+            new MutationObserver(all => seen.push(...all.map(m => m.type))).observe(document.getElementById('conn-banner'),
+                { childList: true, characterData: true, subtree: true });
+            for (let i = 0; i < 3; i++) await refreshLive({ fresh: false });
+            await new Promise(done => setTimeout(done, 0));
+            return seen;
+        }"""), [])
+
+    def test_text_beside_a_tick_box_flows_like_a_sentence(self):
+        # A label that is a flex box makes a column of its own of every piece of code in its text.
+        self.assertEqual(self.page.evaluate("""() => Array.from(document.querySelectorAll('label'))
+            .filter(l => getComputedStyle(l).display.includes('flex') && l.querySelector(':scope > code')).map(l => l.textContent.trim())"""), [])
+
+    def test_the_folded_buttons_of_an_app_stand_in_one_row_on_a_phone(self):
+        self.page.set_viewport_size({"width": 320, "height": 640})
+        self.open_apps_with_upgrades()
+        self.page.locator(".svc-more > summary").click()
+        tops = [self.page.locator(".svc-more").get_by_role("button", name=n, exact=True).bounding_box()["y"] for n in ("Info", "Login", "Remove")]
+        self.assertEqual(len(set(tops)), 1, tops)
+
+    def test_the_page_follows_a_larger_text_size_of_the_browser(self):
+        self.use_phones(5)
+        self.assertEqual(self.page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--font-size').trim()"), "100%")
+        self.page.add_style_tag(content="html { font-size: 200% !important; }")  # what a browser setting of 32 px comes to
+        for width in (1280, 768, 390):
+            self.page.set_viewport_size({"width": width, "height": 800})
+            for tab in ("overview", "apps", "deploy", "logs", "settings", "terminal", "jobs", "workloads", "network", "setup", "ingress"):
+                self.page.evaluate("tab => selectTab(tab)", tab)
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width, tab)
+
     def test_updates_are_a_quiet_notice(self):
         self.page.evaluate("renderAttentionPanel([{id: 'app-updates', severity: 'info', title: '3 apps have updates', tab: 'apps'}])")
         expect(self.page.locator("#attention-title")).to_have_text("All good")
@@ -931,7 +1011,7 @@ class DashboardControls(unittest.TestCase):
         expect(updated).to_have_text(re.compile(r"^Updated just now · \d+/1 phones connected$"))
         self.page.evaluate("_lastSampleRecvMs = Date.now() - 125000; renderLastUpdated()")
         expect(updated).to_have_text(re.compile(r"^Updated 2 min ago"))
-        self.assertTrue(updated.get_attribute("title").startswith("Sampled "))
+        expect(updated).to_have_attribute("title", re.compile("^Sampled "))
         self.page.route("**/api/live*", lambda route: route.abort())
         self.page.evaluate("refreshLive()")
         expect(updated).to_contain_text("Connection error")
@@ -1483,6 +1563,8 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate("refreshLive()")
         expect(shelf).to_have_count(5)
         expect(cards).to_have_count(0)
+        # WebKit left the shelf blank with "auto" when it was the first thing it had to draw.
+        self.assertIn(shelf.first.evaluate("phone => getComputedStyle(phone).contentVisibility"), ("visible", None))
         expect(shelf.first).to_have_accessible_name("phone-a, Ready, 31°, CPU 10%, runs web. Open phone page")
         self.page.locator("#phone-view").get_by_role("button", name="Cards").click()
         expect(cards).to_have_count(5)
@@ -1666,7 +1748,7 @@ class DashboardControls(unittest.TestCase):
             tag = route.request.headers.get("if-none-match")
             asked.append((urlsplit(route.request.url).query, tag, "authorization" in route.request.headers))
             if tag == '"one"':
-                route.fulfill(status=304, headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": age[0]})
+                self.answer_304(route, {"ETag": '"one"', "X-PhoneCluster-Sample-Age": age[0]})
             else:
                 route.fulfill(headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "3"}, json=sample)
 
@@ -1706,9 +1788,9 @@ class DashboardControls(unittest.TestCase):
 
     def test_a_header_that_says_the_same_is_not_written_again(self):
         sample = self.page.evaluate("lastLive")
-        self.page.route("**/api/live*", lambda route: route.fulfill(
-            status=304 if route.request.headers.get("if-none-match") else 200, json=sample,
-            headers={"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}))
+        headers = {"ETag": '"one"', "X-PhoneCluster-Sample-Age": "200"}
+        self.page.route("**/api/live*", lambda route: self.answer_304(route, headers)
+                        if route.request.headers.get("if-none-match") else route.fulfill(json=sample, headers=headers))
         self.page.evaluate("refreshLive({fresh: false})")
         expect(self.page.locator("#last-updated")).to_contain_text("Updated 3 min ago")
         writes = self.page.evaluate("""async () => {
@@ -1751,7 +1833,7 @@ class DashboardControls(unittest.TestCase):
         self.assertEqual(self.page.evaluate(times), [[1, 2, 3], [2, 3], None])
 
     def test_a_304_nobody_asked_for_is_an_error_not_a_sample(self):
-        self.page.route("**/api/live*", lambda route: route.fulfill(status=304))
+        self.page.route("**/api/live*", lambda route: self.answer_304(route))
         self.page.evaluate("refreshLive({fresh: false})")
         expect(self.page.locator("#last-updated")).to_contain_text("Dashboard error (HTTP 304)")
 
@@ -2041,6 +2123,7 @@ class DashboardControls(unittest.TestCase):
         page.evaluate("refreshLive()")
         self.assertEqual(asked, [])
         page.set_viewport_size({"width": 320, "height": 640})
+        frames_drawn(page)  # the cards above change their height, and the click would miss
         page.locator("#topo-card > summary").click()
         expect(page.locator(".topo-svg")).to_be_visible()
         self.assertEqual(len(asked), 1)

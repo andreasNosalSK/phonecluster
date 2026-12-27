@@ -865,7 +865,7 @@ function scriptMissing() {
      old standby screen, every phone is drawn as a small handset, and buttons are keypad keys (green = go, red = stop).
      Tokens first; every component below uses only these names. */
   :root {
-    --font-size: 16px;
+    --font-size: 100%;  /* of the size chosen in the browser */
     --bg: #101920;
     --surface: #18242d;
     --surface-2: #213039;
@@ -1011,8 +1011,8 @@ function scriptMissing() {
   [data-theme="light"][data-lcd="amber"] { --lcd: #dfb767; --lcd-lo: #cfa655; --lcd-ink: #2a1b06; --lcd-ghost: rgba(42, 27, 6, 0.12); --lcd-warm: #e58b70; }
   [data-theme="light"][data-lcd="ice"] { --lcd: #9cc9d6; --lcd-lo: #8ab8c6; --lcd-ink: #0d242d; --lcd-ghost: rgba(13, 36, 45, 0.12); }
   [data-theme="light"][data-lcd="paper"] { --lcd: #d3d9d3; --lcd-lo: #c1c8c1; --lcd-ink: #1a201d; --lcd-ghost: rgba(26, 32, 29, 0.11); }
-  [data-scale="large"] { --font-size: 18px; }
-  [data-scale="xl"] { --font-size: 20px; }
+  [data-scale="large"] { --font-size: 112.5%; }
+  [data-scale="xl"] { --font-size: 125%; }
 
   /* ---- Base ---- */
   * { box-sizing: border-box; }
@@ -1029,7 +1029,7 @@ function scriptMissing() {
   .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .hint { color: var(--muted); font-size: 0.86rem; margin-top: 4px; }
   p.hint { max-width: 96ch; }
-  .hint .mono, code.mono { font-size: 0.93em; }
+  .hint .mono, code.mono { font-size: 0.93em; overflow-wrap: anywhere; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; }
   .skip-link {
     position: absolute; left: -9999px; top: 8px; z-index: 2000; background: var(--accent-fill); color: var(--accent-fg);
@@ -1125,8 +1125,8 @@ function scriptMissing() {
   /* ---- Tabs ---- */
   nav.tabs { position: sticky; top: 0; z-index: 60; margin: 0 -20px 18px; padding: 8px 20px; background: var(--bg); }
   nav.tabs::after { content: ''; position: absolute; left: 20px; right: 20px; bottom: 0; height: 1px; background: var(--border); }
-  .tabs-main { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-  .tabs-primary { display: flex; gap: 4px; }
+  .tabs-main { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .tabs-primary { display: flex; flex-wrap: wrap; gap: 4px; }
   nav.tabs button[role="tab"], .adv-toggle {
     display: inline-flex; align-items: center; gap: 8px; background: transparent; border: 1px solid transparent; box-shadow: none;
     color: var(--muted); border-radius: var(--radius-s); padding: 8px 14px; font-size: 0.95rem; font-weight: 600;
@@ -1199,6 +1199,9 @@ function scriptMissing() {
   .field label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 4px; }
   .field input, .field select { width: 100%; }
   .field input[type="checkbox"], .field input[type="radio"] { width: auto; }
+  /* A tick box with its text beside it. The text may hold code, so it has to flow like a sentence. */
+  .check { display: inline-block; position: relative; padding-left: 24px; font-size: 0.84rem; overflow-wrap: anywhere; }
+  .check input { position: absolute; left: 2px; top: 0.2em; margin: 0; }
   .plain-list { margin: 6px 0; padding-left: 20px; font-size: 0.9rem; }
   .plain-list li { margin: 3px 0; }
   .check-item, .wl-summary-box, .tier-edit-box, .app-callout {
@@ -1230,9 +1233,10 @@ function scriptMissing() {
   .pill.ok { background: var(--ok-bg); color: var(--ok); }
   .pill.warn { background: var(--warn-bg); color: var(--warn); }
   .pill.bad { background: var(--bad-bg); color: var(--bad); }
-  .pill.accent { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
-  .pill.purple { background: color-mix(in srgb, var(--accent-2) 16%, transparent); color: var(--accent-2); }
+  .pill.accent { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+  .pill.purple { background: color-mix(in srgb, var(--accent-2) 13%, transparent); color: var(--accent-2); }
   .pill.neutral { background: var(--surface-2); color: var(--muted); border-color: var(--border); }
+  .pill[role="button"] { white-space: normal; }  /* a command to copy: all of it can be read */
   [data-theme="contrast"] .pill { border-color: currentColor; }
   .pill.copyable { cursor: pointer; }
   .pill.copyable:hover, .pill.copyable:focus-visible { border-color: var(--accent); color: var(--fg); }
@@ -1281,9 +1285,9 @@ function scriptMissing() {
   .seg.batt { border: 2px solid var(--lcd-ink); border-radius: 3px; padding: 2px; }
   .lcd-main { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 22px; margin-top: 16px; flex: 1; }
   .lcd-cell { min-width: 0; display: flex; flex-direction: column; }
-  .lcd-label > :last-child { text-align: right; }
+  .lcd-label > :last-child { text-align: right; margin-left: auto; }
   .lcd-label > * { white-space: nowrap; }
-  .lcd-label { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 0.84rem; font-weight: 600; min-height: 1.5em; }
+  .lcd-label { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0 6px; font-size: 0.84rem; font-weight: 600; min-height: 1.5em; }
   .lcd-label .pill { background: transparent; color: var(--lcd-ink); padding: 0; font-size: 0.8rem; border: none; }
   .lcd-label .pill.warn, .lcd-label .pill.bad { background: var(--lcd-ink); color: var(--lcd); padding: 1px 7px; border-radius: 4px; }
   .lcd-val { height: 28px; margin: 6px 0 9px; font-weight: 800; font-size: 1.4rem; line-height: 28px; white-space: nowrap; overflow: hidden; }
@@ -1383,7 +1387,8 @@ function scriptMissing() {
   .hs-sig i.on { opacity: 1; }
   .hs-bat { width: 17px; height: 9px; border: 1.5px solid currentColor; border-radius: 2px; padding: 1px; }
   .hs-bat > span { display: block; height: 100%; background: currentColor; transition: width .6s var(--ease); }
-  /* The shelf: every phone at a glance, standing on a ledge with its name on the edge. One background draws all ledges,
+  /* No content-visibility on the phones here: WebKit left the whole shelf blank when the page was opened first.
+     The shelf: every phone at a glance, standing on a ledge with its name on the edge. One background draws all ledges,
      so a half-empty last row still has a whole shelf. A phone that is off leans over. */
   .nodes-grid.shelf {
     --shelf-row: calc(194px + 4.4rem); grid-template-columns: repeat(auto-fill, minmax(min(33.3%, 118px), 1fr)); grid-auto-rows: var(--shelf-row); gap: 0;
@@ -1392,7 +1397,7 @@ function scriptMissing() {
   }
   .shelf-phone {
     display: grid; grid-template-rows: 176px 11px minmax(0, 1fr); justify-items: center; min-width: 0; padding: 0; border: none; border-radius: 0;
-    background: none; box-shadow: none; font-weight: 400; text-align: center; content-visibility: auto; contain-intrinsic-size: auto 260px;
+    background: none; box-shadow: none; font-weight: 400; text-align: center;
   }
   .shelf-phone:active:not(:disabled) { transform: none; box-shadow: none; }
   .shelf-phone:focus-visible { outline-offset: -4px; border-radius: 16px; }
@@ -1419,7 +1424,7 @@ function scriptMissing() {
   .meters { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 5px 10px; align-items: center; font-size: 0.84rem; }
   .mini-chart { display: contents; }
   .meters .k { color: var(--muted); }
-  .meters .v { text-align: right; font-weight: 600; white-space: nowrap; font-size: 0.82rem; min-width: 5.6em; }
+  .meters .v { text-align: right; font-weight: 600; font-size: 0.82rem; min-width: min(5.6em, 92px); }
   .meters .v.warn { color: var(--warn); } .meters .v.bad { color: var(--bad); }
   .mini-chart-box { height: 22px; min-width: 0; }
   .job-line { margin-top: 10px; padding: 6px 10px; border-radius: 9px; background: var(--surface-3); font-size: 0.8rem; display: flex; gap: 8px; }
@@ -1868,8 +1873,8 @@ function scriptMissing() {
   }
   @media (max-width: 640px) {
     header.topbar { gap: 8px; padding: 4px 0 10px; }
-    .controls { width: 100%; flex-wrap: nowrap; gap: 6px; }
-    .controls select { flex: 1 1 60px; min-width: 0; }
+    .controls { width: 100%; gap: 6px; }
+    .controls select { flex: 1 1 4.1rem; min-width: 4.1rem; }
     .search-btn-label, .refresh-label, #btn-shortcuts, #auth-pill.ok, #btn-header-install { display: none; }
     .card { padding: 15px 14px; }
     .handset-hero { border-radius: 22px; padding: 9px; }
@@ -1877,6 +1882,8 @@ function scriptMissing() {
     .lcd-name { display: none !important; }
     .lcd-main { gap: 14px 18px; margin-top: 13px; }
     .lcd-val { height: 21px; line-height: 21px; font-size: 1.2rem; margin: 4px 0 7px; }
+    .lcd-label { margin-bottom: auto; }
+    .lcd-cell .chart-box { flex: none; }  /* numbers stay on one line when a label beside them needs two */
     .quick-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
     .quick-strip button { padding: 8px 4px; font-size: 0.84rem; min-height: 44px; line-height: 1.15; }
     .node-card { padding: 14px 13px 10px; }
@@ -1925,6 +1932,8 @@ function scriptMissing() {
     .rel-table .svc-actions > * { margin-right: 0; }
     .svc-more { text-align: center; }
     .svc-more[open] { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    /* newer browsers put what is under the summary into a box of its own */
+    .svc-more[open]::details-content { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .svc-more > summary { grid-column: 1 / -1; padding: 7px 0; }
     /* jobs: phone and result on top, the command under them, details last */
     .jobs-table, .jobs-table tbody { display: block; }
@@ -1937,6 +1946,11 @@ function scriptMissing() {
     #ops-volumes-quota { width: 100% !important; flex: 1 1 120px; }
     .ops-vol-bar-wrap { min-width: 0; max-width: none; }
     .ops-step-fix { flex-direction: column; align-items: flex-start; }
+  }
+  @media (max-width: 360px) {  /* so that the refresh rate can be read */
+    .controls { gap: 4px; }
+    .controls select { padding: 5px 0 5px 5px; font-size: 0.8rem; }
+    .controls button.small { padding: 5px 9px; }
   }
   @keyframes sheet-in { from { transform: translateY(60px); opacity: 0.4; } }
   @media (pointer: coarse) {
@@ -2058,7 +2072,7 @@ function scriptMissing() {
       <button id="btn-search" class="small" onclick="openSearch()" title="Search apps, phones and settings (Ctrl+K)" aria-label="Search"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg><span class="search-btn-label"> Search</span></button>
       <button id="btn-header-install" class="small" onclick="installDashboardApp()" title="Add the dashboard to your home screen" hidden>Install app</button>
       <label class="sr-only" for="poll-select">Refresh rate</label>
-      <select id="poll-select" aria-label="Refresh rate">
+      <select id="poll-select" aria-label="Refresh rate" autocomplete="off">
         <option value="2000">Live: 2s</option>
         <option value="3000" selected>Live: 3s</option>
         <option value="5000">Live: 5s</option>
@@ -2384,7 +2398,7 @@ function scriptMissing() {
           <button type="button" class="small" data-col="browser_gui" aria-pressed="false" onclick="setAppCollection('browser_gui')">🖥️ Browser Desktop &amp; Office</button>
         </div>
         <div id="app-detail-backdrop" class="detail-backdrop" hidden onclick="closeAppDetail()"></div>
-        <div id="app-detail" class="app-detail" hidden aria-live="polite" role="dialog" aria-modal="true" aria-labelledby="app-detail-title">
+        <div id="app-detail" class="app-detail" hidden role="dialog" aria-modal="true" aria-labelledby="app-detail-title">
           <div class="row" style="justify-content:space-between; margin-bottom:4px;">
             <h3 id="app-detail-title" style="margin:0;">Profile</h3>
             <button class="small ghost" onclick="closeAppDetail()" aria-label="Close profile details">✕</button>
@@ -2449,8 +2463,8 @@ function scriptMissing() {
             <label class="file-btn">
               Load .json / .yml File <input id="app-import-file" class="sr-only" type="file" accept=".json,.yml,.yaml" onchange="loadCustomProfileFile(this)" />
             </label>
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="app-import-overwrite" type="checkbox" style="width:auto; padding:0;" /> Allow overwriting existing custom profile
+            <label class="check">
+              <input id="app-import-overwrite" type="checkbox" /> Allow overwriting existing custom profile
             </label>
           </div>
           <label for="app-import-json" class="sr-only">Custom app profile JSON or Docker Compose YAML</label>
@@ -2710,17 +2724,17 @@ pc dashboard-login status  # check</pre>
         </div>
 
         <div class="row" style="margin-bottom:10px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-signed-tags" type="checkbox" checked style="width:auto; padding:0;" /> Require cryptographic tag signatures (Zero-Trust)
+          <label class="check">
+            <input id="au-signed-tags" type="checkbox" checked /> Require cryptographic tag signatures (Zero-Trust)
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-defer-jobs" type="checkbox" checked style="width:auto; padding:0;" /> Defer if active cluster jobs are running
+          <label class="check">
+            <input id="au-defer-jobs" type="checkbox" checked /> Defer if active cluster jobs are running
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-verify-profiles" type="checkbox" checked style="width:auto; padding:0;" /> Verify running profiles (<code class="mono">/services</code>) after reload
+          <label class="check">
+            <input id="au-verify-profiles" type="checkbox" checked /> Verify running profiles (<code class="mono">/services</code>) after reload
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-rollback-fail" type="checkbox" checked style="width:auto; padding:0;" /> Auto-rollback Master &amp; Workers on canary failure
+          <label class="check">
+            <input id="au-rollback-fail" type="checkbox" checked /> Auto-rollback Master &amp; Workers on canary failure
           </label>
         </div>
 
@@ -2770,8 +2784,8 @@ pc dashboard-login status  # check</pre>
         </div>
 
         <div class="row" style="margin-bottom:8px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="au-backup-appdata" type="checkbox" checked style="width:auto; padding:0;" /> Include persistent app data volumes (<code class="mono">docker-data</code> / service configs)
+          <label class="check">
+            <input id="au-backup-appdata" type="checkbox" checked /> Include persistent app data volumes (<code class="mono">docker-data</code> / service configs)
           </label>
         </div>
 
@@ -3202,11 +3216,11 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
         </div>
 
         <div class="row" style="margin-bottom:8px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="gw-ssrf" type="checkbox" checked style="width:auto; padding:0;" /> Block private/LAN IPs via proxy (SSRF Guard)
+          <label class="check">
+            <input id="gw-ssrf" type="checkbox" checked /> Block private/LAN IPs via proxy (SSRF Guard)
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="gw-inject" type="checkbox" checked style="width:auto; padding:0;" /> Auto-inject <code class="mono">HTTP_PROXY/NO_PROXY</code> into worker jobs
+          <label class="check">
+            <input id="gw-inject" type="checkbox" checked /> Auto-inject <code class="mono">HTTP_PROXY/NO_PROXY</code> into worker jobs
           </label>
         </div>
 
@@ -3279,23 +3293,23 @@ print(f"node={os.environ.get('PHONECLUSTER_NODE_ID')} square({n})={n*n}")</texta
             <div class="field"><label for="hard-ag-url">Custom AdGuard URL (optional)</label><input id="hard-ag-url" placeholder="http://192.168.1.200:3000" /></div>
           </div>
           <div class="row" style="margin-bottom:8px;">
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="hard-req-auth" type="checkbox" style="width:auto; padding:0;" /> Lock read-only Dashboard stats behind token (<code class="mono">dashboard_require_auth</code>)
+            <label class="check">
+              <input id="hard-req-auth" type="checkbox" /> Lock read-only Dashboard stats behind token (<code class="mono">dashboard_require_auth</code>)
             </label>
           </div>
           <div class="row" style="margin-bottom:8px;">
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="hard-src-ip" type="checkbox" style="width:auto; padding:0;" /> Workers accept HTTP <code class="mono">:8765</code> ONLY from Master IP (pushed live to online workers automatically)
+            <label class="check">
+              <input id="hard-src-ip" type="checkbox" /> Workers accept HTTP <code class="mono">:8765</code> ONLY from Master IP (pushed live to online workers automatically)
             </label>
           </div>
           <div class="row" style="margin-bottom:10px;">
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="hard-signed-only" type="checkbox" style="width:auto; padding:0;" /> Strict replay-proof HMAC-SHA256 only on workers (disable legacy raw <code class="mono">Bearer</code> fallback)
+            <label class="check">
+              <input id="hard-signed-only" type="checkbox" /> Strict replay-proof HMAC-SHA256 only on workers (disable legacy raw <code class="mono">Bearer</code> fallback)
             </label>
           </div>
           <div class="row" style="margin-bottom:4px;">
-            <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-              <input id="hard-require-tls" type="checkbox" style="width:auto; padding:0;" /> <span>Workers refuse plain HTTP on <code class="mono">:8765</code>, pinned TLS only (<code class="mono">network.require_worker_tls</code>)</span>
+            <label class="check">
+              <input id="hard-require-tls" type="checkbox" /> <span>Workers refuse plain HTTP on <code class="mono">:8765</code>, pinned TLS only (<code class="mono">network.require_worker_tls</code>)</span>
             </label>
           </div>
           <div id="hard-tls-status" class="hint" style="margin:0 0 10px;"></div>
@@ -3386,11 +3400,11 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         </div>
 
         <div class="row" style="margin-bottom:10px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="tr-auto-failover" type="checkbox" checked style="width:auto; padding:0;" /> Automatic Failover on Plane Drop
+          <label class="check">
+            <input id="tr-auto-failover" type="checkbox" checked /> Automatic Failover on Plane Drop
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="tr-auto-recover" type="checkbox" checked style="width:auto; padding:0;" /> Automatic Hysteresis Recovery back to Dual-Plane
+          <label class="check">
+            <input id="tr-auto-recover" type="checkbox" checked /> Automatic Hysteresis Recovery back to Dual-Plane
           </label>
         </div>
 
@@ -3457,11 +3471,11 @@ sudo bash scripts/07_usb_hub_router.sh setup-rndis --dual-plane</pre>
         </div>
 
         <div class="row" style="margin-bottom:10px;">
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="usbh-wd-wifi-rec" type="checkbox" checked style="width:auto; padding:0;" /> Reconcile phone <code class="mono">/30</code> IP over pinned-TLS Wi-Fi after USB reset
+          <label class="check">
+            <input id="usbh-wd-wifi-rec" type="checkbox" checked /> Reconcile phone <code class="mono">/30</code> IP over pinned-TLS Wi-Fi after USB reset
           </label>
-          <label style="font-size:0.84rem; display:inline-flex; align-items:center; gap:5px;">
-            <input id="usbh-wd-uhubctl" type="checkbox" style="width:auto; padding:0;" /> Allow Stage 3 per-port <code class="mono">uhubctl</code> (strictly refuses ganged hubs &amp; shared NIC/disks)
+          <label class="check">
+            <input id="usbh-wd-uhubctl" type="checkbox" /> Allow Stage 3 per-port <code class="mono">uhubctl</code> (strictly refuses ganged hubs &amp; shared NIC/disks)
           </label>
         </div>
 
@@ -3816,7 +3830,7 @@ pc usb-hub verify</pre>
           </div>
         </div>
         <div class="row" style="margin-bottom:10px;">
-          <label class="row" style="gap:6px; margin:0; font-size:0.9rem;">
+          <label class="check">
             <input id="ops-w2-req-login" type="checkbox" />
             <span>Require Cluster Login (Forward-Auth, browser UIs only)</span>
           </label>
@@ -3945,6 +3959,8 @@ let _lastKey = null;  // the button pressed last, so an action can show it is wo
 document.addEventListener('click', (e) => {
   const b = e.target && e.target.closest ? e.target.closest('button') : null;
   _lastKey = b ? { el: b, at: performance.now() } : null;
+  // Safari does not focus a button that is clicked, and a dialog gives the focus back to where it was.
+  if (b && e.isTrusted && document.activeElement !== b) b.focus({ preventScroll: true });
 }, true);
 
 async function withBusyAction(key, btnOrId, busyText, fn) {
@@ -5592,10 +5608,11 @@ function setConnectionLost(lost, reason) {
     const since = _liveFailSince ? new Date(_liveFailSince).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
     const title = document.getElementById('conn-banner-title');
     const text = document.getElementById('conn-banner-text');
-    if (title) title.textContent = offline ? "You're offline." : (reason || "Can't reach the Master") + (since ? ' since ' + since : '') + '.';
-    if (text) text.textContent = offline
+    // The banner is read aloud, so it is only written when it says something new.
+    setText(title, offline ? "You're offline." : (reason || "Can't reach the Master") + (since ? ' since ' + since : '') + '.');
+    setText(text, offline
       ? 'What you see is from before; it updates when the connection is back.'
-      : 'Retrying by itself. What you see may be out of date.';
+      : 'Retrying by itself. What you see may be out of date.');
   }
   if (was && !lost) showToast('Connected to the Master again', 'ok');
   updateDocTitle();
@@ -8761,10 +8778,7 @@ async function toggleUsbWatchdog() {
 
 function openTransportCard() {
   selectTab('network');
-  const card = document.getElementById('transport-card');
-  if (card && typeof card.scrollIntoView === 'function') {
-    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
+  smoothScrollIntoView(document.getElementById('transport-card'));
 }
 
 function _planeBadgeHtml(ph) {
@@ -12359,10 +12373,7 @@ async function unexposeIngressPort(listenPort, proto) {
 
 function openAutoUpdateVaultTab() {
   selectTab('settings');
-  const card = document.getElementById('autoupdate-card');
-  if (card && typeof card.scrollIntoView === 'function') {
-    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
+  smoothScrollIntoView(document.getElementById('autoupdate-card'));
 }
 
 function onAuBackupTargetChange() {
