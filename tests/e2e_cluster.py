@@ -914,6 +914,87 @@ class Life:
             self.online("node0", other, "node3")
             wait_for(lambda: home not in [n["id"] for n in self.api("status")["nodes"]], 40, f"the dashboard to forget {home}")
 
+    def update(self) -> None:
+        """a cluster of its own, installed from an older commit, is updated with `pc update --sync` while its apps run"""
+        lab = self.lab
+        boss, phone = "oldmaster", "oldnode"
+        pc = lambda args, **kw: self.pc(args, on=boss, **kw)  # noqa: E731
+        ids = "docker ps --no-trunc --format '{{.Names}} {{.ID}} {{.RunningFor}}' | cut -d ' ' -f 1,2 | sort"
+        with self.step(f"a Master and a phone are installed at commit {OLD_COMMIT} and paired"):
+            for name in ("master", "node1", "node2", "node3"):  # leave the computer room
+                lab.sh("rm", "-f", "-v", *(["-t", "0"] if lab.podman else []), lab.box(name), check=False)
+                lab.running.discard(name)
+            lab.boot(boss, phone)
+            self.publish("old", OLD_COMMIT)
+            self.owner_logs_in(boss, phone)
+            for name in (boss, phone):
+                lab.root(name, f"echo '{USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/pi")
+            self.on(boss, self.installer("old", "--master --non-interactive --service"), timeout=240)
+            pc("sync --node node0")
+            with lab.terminal(boss, "pc pair") as pair:
+                pin = pair.expect(r"PIN : >>>\s+([\d-]+)").group(1)
+                code = pair.expect(r"pc join (\S+/[0-9A-F]{4}-[0-9A-F]{4})").group(1)
+                self.on(phone, self.installer("old", "--worker --non-interactive"), timeout=240)
+                with lab.terminal(phone, f"pc join {code} --trust-ssh") as join:
+                    join.expect("Enter the 6-digit Pairing PIN")
+                    join.type(pin)
+                    join.expect("Assigned Node ID : node1")
+                    join.end()
+                pair.end()
+            with lab.terminal(boss, "pc sync --node-id node1 --setup-keys") as sync:  # once, says docs/SETUP_GUIDE.md
+                while not (asked := sync.expect(r"\(yes/no|password: ?$|Sync complete").group(0)).startswith("Sync"):
+                    sync.type("yes" if "yes" in asked else PASSWORD)
+                sync.end()
+            self.online("node0", "node1", master=boss)
+        with self.step("whoami and the notes run on it"):
+            self.import_app(web_app(NOTES, NOTES_PORT, NOTES_CGI, data=True), on=boss)
+            pc("apps deploy whoami")
+            pc(f"apps deploy {NOTES}")
+            wait_for(lambda: self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", master=boss), 30, "the notes page")
+            self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", body="from the old version", master=boss)
+            wait_for(lambda: "Hostname:" in self.through_master(WHOAMI_PORT, master=boss), 30, "whoami")
+            page = self.through_master(8080, master=boss)
+        with self.step("`pc update --sync` brings both to the new code"):
+            new = snapshot()
+            self.publish("old", new)
+            told = pc("update --sync", timeout=300).out
+            if self.on(boss, "git -C ~/phonecluster rev-parse HEAD").out.strip() != new:
+                raise Failed("the Master's folder is not at the new commit")
+            sums = "cd ~/phonecluster && cat phonecluster/*.py phonecluster_cli.py | sha256sum"
+            if self.on(phone, sums).out != self.on(boss, sums).out:
+                raise Failed("the phone has other code than the Master")
+            self.online("node0", "node1", master=boss)
+        def answer() -> None:
+            wait_for(lambda: "from the old version" in self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", master=boss), 40, "the note")
+            wait_for(lambda: "Hostname:" in self.through_master(WHOAMI_PORT, master=boss), 40, "whoami")
+
+        with self.step("both apps answer with their data at the same address"):
+            answer()
+        with self.step("the next `pc sync` restarts the worker but no app"):  # the first one may, once
+            before = lab.root(phone, ids)
+            pc("sync")
+            self.online("node0", "node1", master=boss)
+            answer()
+            after = lab.root(phone, ids)
+            if after != before:
+                raise Failed(f"containers before:\n{before}\nafter:\n{after}")
+        with self.step("the dashboard runs the new code too, after the restart that the update asks for"):
+            restart = "sudo systemctl restart phonecluster-dashboard"
+            if restart not in told:
+                raise Failed("`pc update --sync` does not say that the dashboard must be restarted")
+            self.on(boss, restart)
+            wait_for(lambda: self.through_master(8080, master=boss) not in ("", page), 30, "another page than before")
+        with self.step("`pc doctor` and `pc selftest` find nothing wrong"):
+            out = pc("doctor").out
+            if ", 0 failed" not in out:
+                raise Failed(out[-2500:])
+            pc("selftest")
+        with self.step("the updated cluster can back up and redeploy its old apps"):
+            pc(f"backup run {NOTES}")
+            pc(f"backup verify {NOTES}")
+            pc(f"apps deploy {NOTES}")
+            wait_for(lambda: "from the old version" in self.through_master(NOTES_PORT, f"cgi-bin/{NOTES}", master=boss), 30, "the note")
+
 
 def git(*args: str, cwd: Path = REPO, env: dict[str, str] | None = None) -> str:
     who = {"GIT_AUTHOR_NAME": "e2e", "GIT_AUTHOR_EMAIL": "e2e@example.invalid",
