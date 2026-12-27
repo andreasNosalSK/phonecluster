@@ -1,7 +1,7 @@
 # The machines of tests/e2e_cluster.py.
 
 # A Raspberry Pi or another Debian machine with systemd and SSH.
-FROM docker.io/library/debian:13-slim AS plain
+FROM docker.io/library/debian:13-slim AS debian
 RUN apt-get update \
  && apt-get install -y --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd \
       openssh-server openssh-client sudo git python3 openssl curl ca-certificates tar procps iproute2 iptables \
@@ -15,19 +15,20 @@ COPY machine-init /usr/local/sbin/machine-init
 CMD ["/usr/local/sbin/machine-init"]
 
 # The same with a Docker Engine of its own. The engine asks `internet` first for every image.
-FROM plain AS docker
+FROM debian AS debian-docker
 RUN apt-get update \
  && apt-get install -y --no-install-recommends docker.io docker-cli docker-registry \
  && rm -rf /var/lib/apt/lists/* \
  && systemctl disable docker-registry.service \
  && usermod -aG docker pi \
- && mkdir -p /etc/docker /etc/containerd \
+ && mkdir -p /etc/docker /etc/containerd /srv \
+ && printf 'version: 0.1\nstorage:\n  filesystem:\n    rootdirectory: /srv/registry\nhttp:\n  addr: :5000\n' > /srv/registry.yml \
  && echo '{"registry-mirrors": ["http://internet:5000"]}' > /etc/docker/daemon.json \
  && printf 'version = 2\ndisabled_plugins = ["io.containerd.grpc.v1.cri"]\n' > /etc/containerd/config.toml
 
 # A phone with postmarketOS: Alpine with OpenRC, BusyBox and doas.
 FROM docker.io/library/alpine:3.22 AS openrc
-RUN apk add --no-cache openrc openssh doas bash python3 openssl tar ca-certificates iproute2 iptables curl \
+RUN apk add --no-cache openrc openssh doas bash python3 openssl tar ca-certificates iproute2 iptables curl git \
  && rm -f /etc/ssh/ssh_host_* \
  && adduser -D -s /bin/ash pi && echo 'pi:raspberry' | chpasswd && addgroup pi wheel \
  && echo 'permit persist :wheel' > /etc/doas.d/wheel.conf \
@@ -36,3 +37,9 @@ RUN apk add --no-cache openrc openssh doas bash python3 openssl tar ca-certifica
  && rc-update add sshd default
 COPY machine-init /usr/local/sbin/machine-init
 CMD ["/usr/local/sbin/machine-init"]
+
+# The same with the Docker packages. Switching Docker on is left to `pc ssh-setup --docker`.
+FROM openrc AS openrc-docker
+RUN apk add --no-cache docker docker-cli \
+ && mkdir -p /etc/docker \
+ && echo '{"registry-mirrors": ["http://internet:5000"]}' > /etc/docker/daemon.json

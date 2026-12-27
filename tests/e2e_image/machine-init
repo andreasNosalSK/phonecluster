@@ -26,10 +26,16 @@ if [ -z "${E2E_GATEWAY:-}" ]; then
   iptables -A FORWARD -i eth0 -o eth0 -j REJECT
   mkdir -p /srv/www /run/e2e
   dockerd > /var/log/dockerd.log 2>&1 &
-  REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY=/srv/registry docker-registry serve /etc/docker/registry/config.yml > /var/log/registry.log 2>&1 &
+  docker-registry serve /srv/registry.yml > /var/log/registry.log 2>&1 &
   exec python3 -m http.server 80 --directory /srv/www > /var/log/www.log 2>&1
 fi
 
 ip route replace default via "$E2E_GATEWAY"
+if [ -d /etc/runlevels ]; then
+  # OpenRC leaves the first process in the topmost control group, where a container cannot have limits then.
+  mkdir -p /sys/fs/cgroup/init
+  echo 1 > /sys/fs/cgroup/init/cgroup.procs
+  sed 's/^/+/; s/ / +/g' /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control
+fi
 [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
 exec /sbin/init

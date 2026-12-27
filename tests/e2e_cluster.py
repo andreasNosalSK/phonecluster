@@ -68,18 +68,18 @@ class Failed(Exception):
 class Machine:
     name: str
     address: int  # last number of its IPv4 address
-    image: str = "plain"
+    image: str = "debian"
     battery: str = ""
 
 
 MACHINES = {m.name: m for m in (
-    Machine("internet", 2, "docker"),
+    Machine("internet", 2, "debian-docker"),
     Machine("master", 10),
-    Machine("node1", 11, "docker", battery="55"),
-    Machine("node2", 12, "docker", battery="55"),
+    Machine("node1", 11, "debian-docker", battery="55"),
+    Machine("node2", 12, "openrc-docker", battery="55"),
     Machine("node3", 13, "openrc", battery="55"),
     Machine("oldmaster", 20),
-    Machine("oldnode", 21, "docker", battery="55"),
+    Machine("oldnode", 21, "debian-docker", battery="55"),
 )}
 
 
@@ -125,7 +125,7 @@ class Lab:
 
     def prepare(self) -> None:
         """Images and network. The app images come from their registries once; the machines get them from `internet`."""
-        for target in ("plain", "docker", "openrc"):
+        for target in sorted({m.image for m in MACHINES.values()}):
             self.sh("build", "-q", "--target", target, "-t", f"localhost/{self.prefix}-{target}", str(IMAGE_DIR), timeout=900)
         have = self.sh("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").split()
         for image in APP_IMAGES:
@@ -147,7 +147,7 @@ class Lab:
             m = MACHINES[name]
             args = ["run", "-d", "--name", self.box(name), "--hostname", name, "--privileged",
                     "--network", self.box("net"), "--ip", self.ip(name), "--network-alias", name]
-            if self.podman and m.image != "openrc" and name != "internet":
+            if self.podman and m.image.startswith("debian") and name != "internet":
                 args += ["--systemd=always"]
             else:
                 args += ["--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp", "-e", "container=docker"]
@@ -155,7 +155,7 @@ class Lab:
                 args += ["-e", f"E2E_GATEWAY={self.ip('internet')}"]
             if m.battery:
                 args += ["-e", f"E2E_BATTERY={m.battery}"]
-            if m.image == "docker":  # overlay on overlay does not work: the inner engine needs a real disk
+            if m.image.endswith("docker"):  # overlay on overlay does not work: the inner engine needs a real disk
                 args += ["-v", f"{self.box(name)}:/var/lib/docker"]
             self.sh(*args, f"localhost/{self.prefix}-{m.image}")
             self.running.add(name)
@@ -163,10 +163,10 @@ class Lab:
 
     def ready(self, *names: str) -> None:
         for name in names:
-            ask = ["nc -z 127.0.0.1 22" if MACHINES[name].image == "openrc" else "ss -ltn | grep -q ':22 '"]
+            ask = ["nc -z 127.0.0.1 22" if MACHINES[name].image.startswith("openrc") else "ss -ltn | grep -q ':22 '"]
             if name == "internet":
                 ask = ["curl -fsS http://127.0.0.1/ http://127.0.0.1:5000/v2/"]
-            if MACHINES[name].image == "docker":
+            if MACHINES[name].image == "debian-docker":
                 ask.append("docker info")
             script = f"({' && '.join(ask)}) > /dev/null 2>&1 && echo up"
             wait_for(lambda: "up" in self.root(name, script, check=False), 60, f"{name} to start")
@@ -192,8 +192,8 @@ class Lab:
 
     def destroy(self) -> None:
         for name, m in MACHINES.items():
-            self.sh("rm", "-f", "-v", self.box(name), check=False)
-            if m.image == "docker":
+            self.sh("rm", "-f", "-v", *(["-t", "0"] if self.podman else []), self.box(name), check=False)
+            if m.image.endswith("docker"):
                 self.sh("volume", "rm", self.box(name), check=False)
         self.sh("network", "rm", self.box("net"), check=False)
 
@@ -364,3 +364,211 @@ class Report:
     @property
     def failed(self) -> int:
         return sum(row[1] == "FAIL" for row in self.rows)
+
+
+# --------------------------------------------------------------------------- the owner's own apps
+
+# A page that keeps notes in a file. It tells its version and which copy answers, and every start leaves a line in the
+# data, so two copies cannot run unnoticed.
+NOTES_CGI = r"""#!/bin/sh
+echo "Content-Type: text/plain"
+echo
+if [ "$REQUEST_METHOD" = POST ]; then head -c "$CONTENT_LENGTH" >> /data/notes.txt; echo >> /data/notes.txt; fi
+echo "version $(busybox | head -n 1 | cut -d ' ' -f 2)"
+echo "copy $(hostname)"
+sed "s/^/note /" /data/notes.txt
+"""
+# Counts visits in Valkey, which runs on whatever phone the Master chose for it.
+COUNTER_CGI = r"""#!/bin/sh
+echo "Content-Type: text/plain"
+echo
+printf 'AUTH %s\r\nINCR visits\r\nQUIT\r\n' "$DB_PASSWORD" | nc -w 3 "${DB%:*}" "${DB##*:}" | tr -d '\r'
+"""
+
+
+def web_app(name: str, port: int, cgi: str, *, version: str = NEW_VERSION, data: bool = False, env: dict[str, str] | None = None) -> dict[str, Any]:
+    script = (f"mkdir -p /tmp/www/cgi-bin && printf '%s' \"$PAGE\" > /tmp/www/cgi-bin/{name} && chmod 755 /tmp/www/cgi-bin/{name}"
+              + (" && touch /data/notes.txt && echo \"$(hostname)\" >> /data/starts.txt" if data else "")
+              + " && exec httpd -f -p 8080 -h /tmp/www")
+    return {
+        "name": name, "type": "app", "mode": "service", "category": "dev", "tags": ["test"],
+        "description": f"Test page {name}", "hardware_notes": "", "arch": "any", "arches": ["arm64", "amd64"],
+        "min_ram_mb": 8, "max_ram_mb": 64, "max_cpus": 0.5, "thermal_pausable": False, "preferred_tiers": [3],
+        "persistent_dir": name, "ports": [{"proto": "tcp", "internal": 8080, "expose": port}],
+        "healthcheck": {"tcp": 8080, "interval_sec": 30}, "env_defaults": {"PAGE": cgi, **(env or {})},
+        "adapters": {"tier3_docker": {
+            "image": f"{BUSYBOX}:{version}", "network_mode": "bridge",
+            "mounts": [{"subpath": "data", "container": "/data"}] if data else [],
+            "env": {}, "no_new_privileges": True, "pids_limit": 64, "cap_drop": ["ALL"], "run_as_worker_user": True,
+            "command": ["sh", "-c", script],
+        }},
+    }
+
+
+NOTES, NOTES_PORT = "notes", 18080
+COUNTER, COUNTER_PORT = "visits", 18081
+WHOAMI_PORT = 8109  # apps/whoami.json
+STACK = {
+    "name": "visits-stack", "type": "stack", "category": "dev", "tags": ["test"], "description": "A page and its database",
+    "hardware_notes": "", "services": [
+        {"app": "valkey", "env": {}, "node": None, "tier": None},
+        {"app": COUNTER, "env": {"DB": "{{service:valkey}}"}, "node": None, "tier": None}],
+}
+
+
+# --------------------------------------------------------------------------- the phases
+
+
+class Life:
+    """What happens to the cluster, in order. Every phase only uses what an owner has."""
+
+    def __init__(self, lab: Lab, report: Report) -> None:
+        self.lab, self.report = lab, report
+        self.step, self.check, self.pc, self.on = report.step, report.add, lab.pc, lab.on
+
+    # -- small helpers
+
+    def publish(self, folder: str, commit: str) -> None:
+        """Put a Git repository whose `main` is `commit`, and its install.sh, on the `internet` machine."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "phonecluster.git"
+            git("init", "-q", "--bare", "-b", "main", str(repo))
+            git("push", "-q", str(repo), f"{commit}:refs/heads/main")
+            git("update-server-info", cwd=repo)  # a plain web server is enough for `git clone` then
+            (Path(tmp) / "install.sh").write_text(git("show", f"{commit}:install.sh"), encoding="utf-8")
+            box = self.lab.box("internet")
+            self.lab.root("internet", f"mkdir -p /srv/www/{folder} && rm -rf /srv/www/{folder}/phonecluster.git")
+            for name in ("phonecluster.git", "install.sh"):
+                self.lab.sh("cp", str(Path(tmp) / name), f"{box}:/srv/www/{folder}/")
+            self.lab.root("internet", f"chmod -R a+rX /srv/www/{folder}")
+
+    def installer(self, folder: str, args: str) -> str:
+        """The one-line command of the README, with this computer's Git server instead of GitHub."""
+        return (f"curl -fsSL http://internet/{folder}/install.sh | "
+                f"PHONECLUSTER_REPO_URL=http://internet/{folder}/phonecluster.git bash -s -- {args}")
+
+    def status(self, master: str = "master") -> dict[str, dict[str, Any]]:
+        return {n["id"]: n for n in self.pc("status --json", on=master).json()["nodes"]}
+
+    def online(self, *names: str, master: str = "master", timeout: float = 60) -> None:
+        def all_up() -> bool:
+            nodes = self.status(master)
+            return all(nodes.get(n, {}).get("online") for n in names)
+        wait_for(all_up, timeout, f"{', '.join(names)} online in `pc status`")
+
+    # -- the phases
+
+    def setup(self) -> None:
+        """machines, network, Git server and image registry (not PhoneCluster)"""
+        lab = self.lab
+        with self.step("the machines start, and `internet` has the code and the app images"):
+            lab.prepare()
+            lab.boot("internet", "master", "node1", "node2", "node3")
+            self.publish("new", snapshot())
+            images = lab.logs / "images.tar"
+            lab.sh("save", *(["-m"] if lab.podman else []), "-o", str(images), *(f"docker.io/{'' if '/' in i else 'library/'}{i}" for i in APP_IMAGES))
+            lab.sh("cp", str(images), f"{lab.box('internet')}:/srv/images.tar")
+            images.unlink()
+            push = "docker load -q -i /srv/images.tar && rm /srv/images.tar"
+            for image in APP_IMAGES:
+                target = f"127.0.0.1:5000/{'' if '/' in image else 'library/'}{image}"
+                push += f" && docker tag {image} {target} && docker push -q {target}"
+            # A new version of the notes app that cannot work: there is no shell in it.
+            broken = f"127.0.0.1:5000/library/{BUSYBOX}:{BROKEN_VERSION}"
+            lab.root("internet", f"{push} && docker tag {WHOAMI} {broken} && docker push -q {broken}")
+            self.owner_logs_in("master", "node1", "node2", "node3")
+
+    def owner_logs_in(self, *names: str) -> None:
+        """The owner's laptop gets an SSH key for every machine. PhoneCluster knows nothing of it."""
+        lab = self.lab
+        key = lab.root("internet", "mkdir -p -m 700 ~/.ssh && cd ~/.ssh && { [ -f id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f id_ed25519; } && "
+                       "printf 'StrictHostKeyChecking no\\nUserKnownHostsFile /dev/null\\nLogLevel ERROR\\nControlMaster auto\\n"
+                       "ControlPath /run/e2e/%%h\\nControlPersist 600\\nConnectTimeout 5\\n' > config && cat id_ed25519.pub").strip()
+        for name in names:
+            lab.root(name, f"install -d -m 700 -o {USER} -g {USER} /home/{USER}/.ssh && cat >> /home/{USER}/.ssh/authorized_keys && "
+                           f"chown {USER}:{USER} /home/{USER}/.ssh/authorized_keys && chmod 600 /home/{USER}/.ssh/authorized_keys", input=key + "\n")
+            wait_for(lambda name=name: self.on(name, "echo in", ok=None).out.strip() == "in", 20, f"SSH to {name}")
+
+    def install(self) -> None:
+        """the Master: the README's one-line installer with --service"""
+        lab = self.lab
+        lab.root("master", f"echo '{USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/pi")  # as on Raspberry Pi OS
+        with self.step("the one-line installer sets up the Master and its dashboard service"):
+            out = self.on("master", self.installer("new", "--master --non-interactive --service"), timeout=240).out
+            for text in ("PhoneCluster Installed!", f"http://{lab.ip('master')}:8080", "pc sync --node node0"):
+                if text not in out:
+                    raise Failed(f"the installer did not say {text!r}:\n{out[-1500:]}")
+        with self.step("the dashboard answers at the address the installer showed"):
+            wait_for(lambda: "PhoneCluster" in lab.http(f"http://{lab.ip('master')}:8080/")[1], 20, "the dashboard")
+        with self.step("the installer's next step gives the Master a worker of its own"):
+            out = self.pc("sync --node node0").out
+            if "It starts again after a reboot" not in out:
+                raise Failed(out[-1500:])
+            self.online("node0")
+
+    def pair(self) -> None:
+        """three phones, three ways: `install.sh --join`, `pc ssh-setup --docker`, and `pc join` with the OpenRC script"""
+        lab = self.lab
+        lab.root("node1", f"echo '{USER} ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/pi")
+        with self.step("node1 joins with the one-line installer; a wrong PIN is refused, the right one works"):
+            with lab.terminal("master", "pc pair") as pair:
+                pin = pair.expect(r"PIN : >>>\s+([\d-]+)").group(1)
+                code = pair.expect(r"pc join (\S+/[0-9A-F]{4}-[0-9A-F]{4})").group(1)
+                wrong = f"{(int(pin.replace('-', '')) + 1) % 1000000:06d}"
+                with lab.terminal("node1", self.installer("new", f"--join {code}")) as join:
+                    join.expect("Enter the 6-digit Pairing PIN")
+                    join.type(wrong)
+                    join.expect("(?i)pairing failed.*PIN")
+                    join.end(ok=1)
+                with lab.terminal("node1", f"pc join {code} --trust-ssh") as join:
+                    join.expect("Enter the 6-digit Pairing PIN")
+                    join.type(pin)
+                    join.expect("Assigned Node ID : node1")
+                    join.expect("starts again at boot")
+                    join.end()
+                pair.expect("Securely paired 'node1'")
+                pair.end()
+        with self.step("node2, a postmarketOS phone, is set up from the Master with `pc ssh-setup --docker` and its password"):
+            with lab.terminal("master", f"pc ssh-setup {USER}@{lab.ip('node2')} --docker") as add:
+                while add.expect(r"(?i)password[^\n]*:|answers over pinned TLS").group(0).lower().startswith("password"):
+                    add.type(PASSWORD)
+                add.end()
+        with self.step("node3, also postmarketOS, joins from its own keyboard as docs/PHONES.md says"):
+            self.on("node3", self.installer("new", "--worker --non-interactive"))
+            with lab.terminal("master", "pc pair") as pair:
+                pin = pair.expect(r"PIN : >>>\s+([\d-]+)").group(1)
+                code = pair.expect(r"pc join (\S+/[0-9A-F]{4}-[0-9A-F]{4})").group(1)
+                with lab.terminal("node3", f"pc join {code}") as join:
+                    join.expect("Enter the 6-digit Pairing PIN")
+                    join.type(pin)
+                    join.expect(r"Trust Master's SSH public key.*\[Y/n\]")
+                    join.type("")
+                    join.expect("Assigned Node ID : node3")
+                    boot = join.expect(r"(doas sh \S+/09_postmarketos_node_setup.sh .*)").group(1).strip()
+                    join.end()
+                pair.end()
+            with lab.terminal("node3", boot) as setup:
+                setup.expect("(?i)password")
+                setup.type(PASSWORD)
+                setup.end()
+        with self.step("`pc status` shows the Master and all three phones online"):
+            self.online("node0", "node1", "node2", "node3")
+
+
+def git(*args: str, cwd: Path = REPO, env: dict[str, str] | None = None) -> str:
+    who = {"GIT_AUTHOR_NAME": "e2e", "GIT_AUTHOR_EMAIL": "e2e@example.invalid",
+           "GIT_COMMITTER_NAME": "e2e", "GIT_COMMITTER_EMAIL": "e2e@example.invalid"}
+    return subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **who, **(env or {})}, check=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True).stdout
+
+
+def snapshot() -> str:
+    """The commit to test: HEAD, or HEAD plus everything that is not committed yet (without touching the index)."""
+    head = git("rev-parse", "HEAD").strip()
+    if not git("status", "--porcelain").strip():
+        return head
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("read-tree", "HEAD", env=env)
+        git("add", "-A", env=env)
+        return git("commit-tree", git("write-tree", env=env).strip(), "-p", head, "-m", "changes that are not committed").strip()
