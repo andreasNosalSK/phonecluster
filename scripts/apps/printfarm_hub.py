@@ -9459,24 +9459,34 @@ main{padding-top:16px;}
   function picture(cls, none) {
     var img = el("img", cls + " noimg");
     img._bad = 0; img._at = -1e9;
-    img.addEventListener("load", function(){ img._busy = false; img._bad = 0; img.classList.remove("noimg"); show(none, false); });
-    img.addEventListener("error", function(){ img._busy = false; img._bad += 1; if (img._bad > 1 || img.classList.contains("noimg")) { img.classList.add("noimg"); show(none, true); } });
+    img._none = function(){ img._busy = false; img._bad += 1; if (img._bad > 1 || img.classList.contains("noimg")) { img.classList.add("noimg"); show(none, true); } };
+    img.addEventListener("load", function(){ img._busy = false; img._bad = 0; img.classList.remove("noimg"); show(none, false); loadPics(); });
+    img.addEventListener("error", function(){ img._none(); loadPics(); });
     show(none, false);
     return img;
   }
   function load(img, pid, every) {
     var now = Date.now();
-    if (img._busy && now - img._at < 30000) { return; }
+    if (img._busy) { return; }
     if (now - img._at < (img._bad ? 30000 : every)) { return; }
     img._busy = true; img._at = now;
     img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + now;
   }
   function loadPics() {
     if (document.hidden || !$("full").hidden) { return; }
-    pics.forEach(function(c){ if (c._seen && c.shows()) { load(c.img, c.item.id, 4500); } });
+    var now = Date.now(), busy = 0;
+    pics.forEach(function(c){
+      if (c.img._busy && now - c.img._at >= 30000) { c.img.removeAttribute("src"); c.img._none(); }
+      busy += c.img._busy ? 1 : 0;
+    });
+    // A browser opens only 6 connections to one hub. Cameras that hang must leave some for the emergency stop.
+    pics.slice().sort(function(a, b){ return a.img._at - b.img._at; }).forEach(function(c){
+      if (busy < 3 && c._seen && c.shows()) { load(c.img, c.item.id, 4500); busy += c.img._busy && c.img._at >= now ? 1 : 0; }
+    });
   }
   function gone(node) {
     sight.unobserve(node);
+    if (node.img) { node.img.removeAttribute("src"); }
     pics = pics.filter(function(c){ return c !== node; });
   }
 
