@@ -48,10 +48,10 @@ _SECRET_WORD = (
     r"webhook|api[_-]?key|apikey|access[_-]?code|unlock[_ -]?code|login[_ -]?code|pairing[_ -]?code|pairing[_ -]?pin"
 )
 _SECRET_KEY = re.compile(
-    rf"(?i)(?:{_SECRET_WORD}|(?:^|[_.-])(?:key|pin|otp|auth|pass|topic|signing|salt|nonce)(?:$|[_.-])|private|topic_url|ntfy)")
+    rf"(?i)(?:{_SECRET_WORD}|(?:^|[_.-])(?:key|pin|otp|auth|pass|topic|signing|salt|nonce)(?:$|[_.-])|private|topic_url|ntfy|chat_id)")
 # `name = value`, `name: value`, `"name": "value"`, also inside a JSON text that is itself inside JSON
 _NAMED_SECRET = re.compile(
-    rf"(?i)(?P<key>[\w.-]{{0,60}}(?:{_SECRET_WORD}|authorization|(?<![a-z])(?:key|pin|otp|auth|pass)(?![a-z]))[\w.-]{{0,60}})"
+    rf"(?i)(?P<key>(?:{_SECRET_WORD}|authorization|(?<![a-z])(?:key|pin|otp|auth|pass)(?![a-z]))[\w.-]{{0,60}})"
     r"(?P<sep>\\?[\"']?(?P<gap>[ \t]*)(?:=>|:=|[=:])[ \t]*)"
     r"(?P<value>\\\"(?:(?!\\\").)*\\\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)*'|-?\d+(?=[ \t]*[,}\]])|[^\n]+)")
 _SECRET_OPTION = re.compile(rf"(?i)(--?[\w-]{{0,40}}(?:{_SECRET_WORD}|key|pin)[\w-]{{0,40}}[ \t]+)(?!-)(\"[^\"\n]*\"|'[^'\n]*'|\S+)")
@@ -82,15 +82,16 @@ _MASKED = re.compile(r"[^\s\"'/=:]{1,12}\*{3,}[^\s\"',]{0,12}")  # abc***xyz sti
 _TELEGRAM = re.compile(r"(?:bot)?\b\d{5,16}:[A-Za-z0-9_-]{16,}")
 _UUID = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-f])")
 _LONG_RUN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}(?![A-Za-z0-9])|[A-Za-z0-9]{16,}")
+_ALERT_TOPIC = re.compile(r"\bpc-[a-z0-9]{24}\b")
 _LONG_NUMBER = re.compile(r"(?<![\d.])\d{15,}(?![\d.])")  # IMEI, SIM and account numbers
 
 _URL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20})://([^\s\"'<>`|\\]+)")
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
 _FINGERPRINT = re.compile(r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){7,}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])")
 _MAC = re.compile(r"(?<![0-9A-Fa-f:-])(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4})(?![0-9A-Fa-f:])")
 _MAC_IN_NAME = re.compile(r"\b(enx|wlx|usbx)[0-9a-f]{12}\b")
 _IPV4 = re.compile(r"(?<![\d.])(\d{1,3})([.-])(\d{1,3})\2(\d{1,3})\2(\d{1,3})(?!\d|\.\d)")
-_IPV6 = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,8}(?:%[\w.-]+)?")
+_IPV6 = re.compile(r"(?<!\w)[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,8}(?!\w)(?:%[\w.-]+)?")
 _BY_ID = re.compile(r"(/dev/(?:serial|disk|input)/by-[\w-]+/)[^\s\"',;)]+")
 _SERIAL = re.compile(r"(?i)\b((?:usb_?)?serial(?:[ _-]?(?:number|no))?|serialno|imei|imsi|iccid|meid|android[_ ]id)"
                      r"(\\?[\"']?[ \t]*(?:[=:]|is)[ \t]*\\?[\"']?)([\w.:@-]{4,})")
@@ -127,7 +128,7 @@ def _is_random(text: str) -> bool:
     """Looks like a key or an ID that a computer made up, not like a word, a file name or a date."""
     plain = text.replace("_", "").replace("-", "")
     digits = sum(c.isdigit() for c in plain)
-    if not digits or digits == len(plain):
+    if digits == len(plain):
         return False
     if re.fullmatch(r"(?i)[0-9a-f]{16,}", plain) and "-" not in text and "_" not in text:
         return True
@@ -135,7 +136,7 @@ def _is_random(text: str) -> bool:
     changes = sum(a != b for a, b in zip(kinds, kinds[1:]))
     if any(len(run) >= 20 and any(c.isdigit() for c in run) for run in re.split(r"[_-]", text)):
         return True
-    return len(plain) >= 16 and changes >= 0.25 * len(plain)
+    return len(plain) >= 16 and changes >= (0.25 if digits else 0.4) * len(plain)  # CamelCaseNames change less often
 
 
 class Scrubber:
@@ -229,7 +230,7 @@ class Scrubber:
         text = _SECRET_OPTION.sub(lambda m: m[0] if m[2].lower() in _NO_SECRET_WORDS else m[1] + HIDDEN, text)
         text = _USER_OPTION.sub(lambda m: m[1] + HIDDEN, text)
         text = _SPOKEN_SECRET.sub(_hide_spoken, text)
-        for pattern in (_TYPED_KEY, _TELEGRAM, _JWT, _BASE64_LINE, _BASE64_WORD, _BASE64_PADDED, _MASKED):
+        for pattern in (_TYPED_KEY, _ALERT_TOPIC, _TELEGRAM, _JWT, _BASE64_LINE, _BASE64_WORD, _BASE64_PADDED, _MASKED):
             text = pattern.sub(lambda m: m[0] if pattern is _BASE64_WORD and _is_path(m[0]) else HIDDEN, text)
         text = _BY_ID.sub(lambda m: m[1] + self.stand_in("usb-device", m[0][len(m[1]):]), text)
         text = _SERIAL.sub(lambda m: m[1] + m[2] + self.stand_in("serial", m[3]), text)
@@ -261,10 +262,11 @@ class Scrubber:
         for value in values:  # shortened by a table or an error message: its beginning or end is left
             if len(value) < 14 or "://" in value or value[:8].lower() in ("password", "phoneclu"):
                 continue
-            if value[:8] in text:
-                text = re.sub(re.escape(value[:8]) + r"[^\s\"',;]*", HIDDEN, text)
-            if value[-8:] in text:
-                text = re.sub(r"[^\s\"',;=:]{0,200}" + re.escape(value[-8:]), HIDDEN, text)
+            start, end = value[:12 if " " in value[:8] else 8], value[-(12 if " " in value[-8:] else 8):]
+            if start in text:
+                text = re.sub(r"(?<![A-Za-z0-9])" + re.escape(start) + r"[^\s\"',;]*", HIDDEN, text)
+            if end in text:
+                text = re.sub(r"[^\s\"',;=:]{0,200}" + re.escape(end) + r"(?![A-Za-z0-9])", HIDDEN, text)
         return text
 
     def _address_of(self, mail: str) -> str:
@@ -390,6 +392,7 @@ _SHOWN_TEXT = frozenset((
 _SHOWN_LISTS = frozenset((
     "allowed_ports quarantined_nodes allowed_master_ips critical_apps llama_rpc_clients allow_from allowed_domains blocked_domains "
     "pinned_apps exclude_apps standby_nodes").split())
+_FREE_TEXT = frozenset(("notes", "tags", "cordon_reason", "maintenance_window"))  # words, not secrets
 _MAPS_OF_OWN_NAMES = frozenset(("custom_services", "env", "nodes_by_id"))  # their keys are the owner's words
 _NUMBER_IS_SECRET = re.compile(r"(?i)(?:^|_)(?:pin|passcode|pass|password|secret|token|chat|phone|otp)(?:$|_)")
 
@@ -476,12 +479,15 @@ def _known_from_settings(scrub: Scrubber, leaves: Iterable[tuple[str, Any]], sav
             scrub.add_name("cluster-name", value, "<cluster-name>")
         elif "serial" in key:
             scrub.add_name("serial", value)
-        elif _SECRET_KEY.search(key) or "://" in str(value) and key not in _SHOWN_TEXT | _SHOWN_LISTS:
+        elif _SECRET_KEY.search(key) or re.fullmatch(r"[A-Za-z][\w+.-]*://\S+", str(value)) and key not in _SHOWN_TEXT | _SHOWN_LISTS:
             if str(value).startswith(("/", "~")):
                 continue  # where a key file is, not the key
             # In saved state a plain "key" is often just the name of an event. Names in capitals are app settings.
             if not saved_state or key.isupper() or re.search(rf"(?i){_SECRET_WORD}|private", key) or _is_random(str(value)):
                 scrub.add_secret(value)
+        elif not saved_state and isinstance(value, str) and key not in _SHOWN_TEXT | _SHOWN_LISTS | _FREE_TEXT \
+                and not re.fullmatch(r"[a-z_-]*|[/~].*", value):
+            scrub.add_secret(value, least=6)  # not shown as a setting, so not anywhere else either
 
 
 def learn_secrets(scrub: Scrubber, config_path: Path) -> list[str]:
@@ -490,20 +496,20 @@ def learn_secrets(scrub: Scrubber, config_path: Path) -> list[str]:
     home = Path.home()
     data, error = _read_config(config_path)
     key_files = [home / ".phonecluster" / "secrets.key", home / ".local/share/phonecluster/secrets.key"]
+    settings: list[tuple[str, Any]] = []
     if isinstance(data, dict):
         nodes = [n for n in data.get("nodes") or [] if isinstance(n, dict)] if isinstance(data.get("nodes"), list) else []
         scrub.add_phones(n.get("id") for n in nodes)
-        _known_from_settings(scrub, _leaves(data))
-        for key, value in _leaves(data):
-            if key.endswith(("key_file", "keyfile_path", "keyfile")) and isinstance(value, str) and value:
-                key_files.append(Path(value).expanduser())
+        settings = list(_leaves(data))
     elif config_path.is_file():
         try:
-            pairs = [(k, v.strip('"')) for k, v in _IN_DAMAGED_JSON.findall(_read_text(config_path, 8_000_000))]
+            settings = [(k, v.strip('"')) for k, v in _IN_DAMAGED_JSON.findall(_read_text(config_path, 8_000_000))]
         except OSError:
-            pairs = []
-        scrub.add_phones(value for key, value in pairs if key == "id")
-        _known_from_settings(scrub, pairs)
+            pass
+        scrub.add_phones(value for key, value in settings if key == "id")
+    _known_from_settings(scrub, settings)
+    key_files += [Path(value).expanduser() for key, value in settings
+                  if key.endswith(("key_file", "keyfile_path", "keyfile")) and isinstance(value, str) and value]
     for folder in dict.fromkeys((config_path.parent, home / ".phonecluster")):
         for path in sorted(folder.glob("*.json"))[:60] if folder.is_dir() else []:
             if path == config_path or path.is_symlink():

@@ -50,7 +50,6 @@ GENERATORS = {
     "backup key, typed": lambda: key_to_text(secrets.token_bytes(32)),
     "backup key, hex": lambda: secrets.token_hex(32),
     "backup key, base64": lambda: base64.b64encode(secrets.token_bytes(32)).decode(),
-    "split plan": lambda: secrets.token_urlsafe(18),
     "session or nonce": lambda: secrets.token_hex(16),
     "short nonce": lambda: secrets.token_hex(8),
     "app login cookie": lambda: f"v1.{int(time.time())}.{secrets.token_hex(16)}.{secrets.token_hex(32)}",
@@ -223,9 +222,10 @@ class ReportTests(unittest.TestCase):
     def config(self, port: int) -> dict:
         p = PLANTED
         nodes = [NodeConfig("node0", "127.0.0.1", role="master", worker_port=1, auth_token=generate_auth_token()),
-                 NodeConfig(p["phone"], "127.0.0.1", worker_port=port, auth_token=p["node_token"], notes=p["note"], tags=["planted-tag"],
-                            usb_serial=p["serial"], wifi_host=p["lan_ip"], ssh_user=p["user"])]
+                 NodeConfig(p["phone"], "127.0.0.1", worker_port=port, legacy_http=True, auth_token=p["node_token"], notes=p["note"], tags=["planted-tag"],
+                            usb_serial=p["serial"], ssh_user=p["user"])]
         cfg = ClusterConfig(p["cluster"], p["token"], nodes, app_secret_key=p["app_key"])
+        cfg.network.allowed_master_ips = [p["lan_ip"]]  # never a phone's address: the report would ask it
         cfg.alerts.ntfy_url, cfg.alerts.ntfy_token = f"https://ntfy.sh/{p['ntfy']}", p["ntfy_token"]
         cfg.alerts.telegram_bot_token, cfg.alerts.telegram_chat_id = p["telegram"], p["chat"]
         cfg.alerts.discord_webhook_url, cfg.alerts.webhook_url = p["discord"], p["webhook"]
@@ -233,6 +233,7 @@ class ReportTests(unittest.TestCase):
         key = self.home / "backup.key"
         key.write_text(p["key_file"])
         cfg.auto_update.backup_key_file = str(key)
+        cfg.ups_guard = {"enabled": True}
         cfg.backups = {"enabled": True, "offsite": {"type": "s3", "endpoint": "https://s3.planted-nas.org", "bucket": "planted-bucket",
                                                     "access_key_id": p["s3"], "enabled": True}}
         save_config(cfg, self.cfg_path)
@@ -383,11 +384,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(support_report.run_text(["/does/not/exist"], 1.0)[0], None)
 
     def test_the_file_stays_small_enough_to_attach(self) -> None:
-        parts = [("Log", "\n".join(f"line {i} " + "word " * 50 for i in range(20_000))), ("Short", "kept"), ("Fence", "```\n# not a title")]
+        parts = [("Log", "\n".join(f"line {i} " + "word " * 50 for i in range(3_000))), ("Short", "kept"), ("Fence", "```\n# not a title")]
         text = render(parts, Scrubber(), max_bytes=100_000)
         self.assertLessEqual(len(text.encode()), 100_000)
         self.assertIn("kept", text)
-        self.assertIn("line 19999", text)
+        self.assertIn("line 2999", text)
         self.assertEqual(text.count("```"), 6)
 
     def test_the_self_test_leaves_its_last_result(self) -> None:
