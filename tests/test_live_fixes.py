@@ -388,7 +388,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=180,
             )
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertIn("no SSH", dry.stdout)
@@ -412,7 +412,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=180,
                 )
                 self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
                 self.assertFalse(ssh_marker.exists(), "Local Master sync must NEVER invoke ssh/ssh-copy-id/ssh-keygen")
@@ -495,7 +495,7 @@ class TestSyncAndSshDefaults(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=180,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue(archive.is_file())
@@ -897,7 +897,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 start_new_session=True,
-                timeout=20,
+                timeout=180,
             )
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("Detected Role: master", blocked.stdout)
@@ -912,7 +912,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 start_new_session=True,
-                timeout=20,
+                timeout=180,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
             self.assertIn("Detected Role: master", allowed.stdout)
@@ -945,7 +945,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                 os.close(slave_fd)
                 out = bytearray()
                 pending = list(send_lines)
-                deadline = time.monotonic() + 15.0
+                deadline = time.monotonic() + 60.0
                 try:
                     while time.monotonic() < deadline:
                         r, _, _ = select.select([master_fd], [], [], 0.1)
@@ -968,7 +968,7 @@ class TestInstallShMasterProtection(unittest.TestCase):
                             time.sleep(0.15)
                         if proc.poll() is not None and not r:
                             break
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=60)
                 finally:
                     os.close(master_fd)
                 return proc.returncode, out.decode("utf-8", errors="replace")
@@ -1123,7 +1123,7 @@ class TestPhase2CliAndDashboardIntegration(unittest.TestCase):
                 method="GET",
             )
             try:
-                with opener.open(req, timeout=5.0) as resp:
+                with opener.open(req, timeout=20.0) as resp:
                     return int(resp.status), json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 with exc:

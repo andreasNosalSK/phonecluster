@@ -102,7 +102,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
             def get(suffix: str, auth: bool = True) -> tuple[int, dict]:
                 headers = {"Authorization": f"Bearer {token}"} if auth else {}
                 try:
-                    resp = opener.open(urllib.request.Request(url + suffix, headers=headers), timeout=3)
+                    resp = opener.open(urllib.request.Request(url + suffix, headers=headers), timeout=20.0)
                 except urllib.error.HTTPError as error:
                     resp = error
                 with resp:
@@ -133,7 +133,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
             finally:
                 dash.shutdown()
                 dash.server_close()
-                th.join(timeout=2)
+                th.join(timeout=20.0)
 
     def test_api_live_caches_strict_json_bytes_per_generation_and_access_level(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -182,7 +182,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
             try:
                 # 1. Startup 503 preserved before first sample exists
                 with self.assertRaises(urllib.error.HTTPError) as ctx503:
-                    opener.open(url, timeout=3.0)
+                    opener.open(url, timeout=20.0)
                 self.assertEqual(ctx503.exception.code, 503)
                 self.assertIsNone(ctx503.exception.headers.get("X-PhoneCluster-Sample-Age"))
 
@@ -201,7 +201,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                     for i in range(10):
                         headers = {"Authorization": f"Bearer {token}"} if i % 2 == 0 else {}
                         req = urllib.request.Request(url, headers=headers)
-                        with opener.open(req, timeout=3.0) as resp:
+                        with opener.open(req, timeout=20.0) as resp:
                             self.assertEqual(resp.status, 200)
                             self.assertEqual(resp.headers.get("Content-Type"), "application/json")
                             self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
@@ -230,7 +230,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                 with ctrl.config_lock:
                     ctrl.config.dashboard_require_auth = True
                 with self.assertRaises(urllib.error.HTTPError) as ctx401:
-                    opener.open(url, timeout=3.0)
+                    opener.open(url, timeout=20.0)
                 self.assertEqual(ctx401.exception.code, 401)
                 with ctrl.config_lock:
                     ctrl.config.dashboard_require_auth = False
@@ -242,7 +242,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
 
                 def slow_collect(c: Any) -> dict[str, Any]:
                     entered.set()
-                    release.wait(timeout=3.0)
+                    release.wait(timeout=60.0)
                     return real_collect(c)
 
                 dash.invalidate_live()
@@ -250,20 +250,20 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                 with mock.patch.object(dashboard, "_collect_live", side_effect=slow_collect):
                     stop_bg = threading.Event()
                     bg = dashboard._start_background_sampler(dash, stop_bg, interval_sec=10.0)
-                    self.assertTrue(entered.wait(timeout=2.0))
+                    self.assertTrue(entered.wait(timeout=20.0))
                     # Invalidate while slow sample is in flight
                     dash.invalidate_live()
                     release.set()
                     time.sleep(0.05)
                     stop_bg.set()
                     dash._live_refresh_event.set()
-                    bg.join(timeout=2.0)
+                    bg.join(timeout=20.0)
                 # The invalidated in-flight sample must have been discarded (next loop ran fresh or stopped)
                 self.assertEqual(dash._live_json_cache, {})
             finally:
                 dash.shutdown()
                 dash.server_close()
-                th.join(timeout=2.0)
+                th.join(timeout=20.0)
 
     def test_combined_health_jobs_negotiation_mixed_fleet_downgrade_partial_failure_and_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -348,7 +348,7 @@ class TestLiveCacheAndCombinedHealthJobs(unittest.TestCase):
                     stop_ev.set()
                     srv.shutdown()
                     srv.server_close()
-                    th.join(timeout=2.0)
+                    th.join(timeout=20.0)
 
     def test_batteryless_override_survives_negotiation_and_partial_jobs_failure(self) -> None:
         node = NodeConfig(id="pixel", host="127.0.0.1", no_battery=True)

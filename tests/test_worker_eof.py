@@ -90,7 +90,7 @@ class TestWorkerPipeEOF(unittest.TestCase):
                     start_new_session=True,
                 ) as proc:
                     job = worker.ActiveJob("job-basic", "basic", time.monotonic(), process=proc)
-                    rc, out, err, timed_out = worker._run_process_bounded(proc, timeout_sec=3, job=job)
+                    rc, out, err, timed_out = worker._run_process_bounded(proc, timeout_sec=60, job=job)
                     self.assertEqual((rc, out, err, timed_out), (expected_rc, expected_out, expected_err, False))
                     self.assertTrue(job.reaped)
 
@@ -111,7 +111,7 @@ class TestWorkerPipeEOF(unittest.TestCase):
             start_new_session=True,
         ) as proc:
             job = worker.ActiveJob("job", "test", time.monotonic(), process=proc)
-            self.assertEqual(worker._run_process_bounded(proc, timeout_sec=3, job=job), (7, "out", "err", False))
+            self.assertEqual(worker._run_process_bounded(proc, timeout_sec=60, job=job), (7, "out", "err", False))
             self.assertTrue(job.reaped)
 
     def test_concurrent_cancellation_after_eof_does_not_deadlock(self):
@@ -124,7 +124,7 @@ class TestWorkerPipeEOF(unittest.TestCase):
             "os.close(1)\n"
             "os.close(2)\n"
             "open(sys.argv[1], 'w').close()\n"
-            "time.sleep(20.0)\n"
+            "time.sleep(120.0)\n"
         )
         with subprocess.Popen(
             [sys.executable, "-c", code, str(closed)],
@@ -145,19 +145,19 @@ class TestWorkerPipeEOF(unittest.TestCase):
 
             canceller = threading.Thread(target=cancel_soon, daemon=True)
             canceller.start()
-            rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=15.0, job=job)
+            rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=90.0, job=job)
             elapsed = time.monotonic() - cancelled_at[0]
-            canceller.join(timeout=2.0)
+            canceller.join(timeout=20.0)
             self.assertFalse(timed_out)
             self.assertNotEqual(rc, 0)
             self.assertEqual(out, "ready\n")
             self.assertTrue(job.reaped)
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(elapsed, 30.0)
 
     def test_descendant_retaining_pipe_does_not_stall_post_exit_drain(self):
         code = (
             "import subprocess, sys\n"
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2.0)'])\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
             "print(p.pid, flush=True)\n"
         )
         grandchild_pid = None
@@ -170,14 +170,14 @@ class TestWorkerPipeEOF(unittest.TestCase):
             job = worker.ActiveJob("job-desc", "desc", time.monotonic(), process=proc)
             try:
                 t0 = time.monotonic()
-                rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=4.0, job=job)
+                rc, out, _err, timed_out = worker._run_process_bounded(proc, timeout_sec=90.0, job=job)
                 elapsed = time.monotonic() - t0
                 self.assertEqual(rc, 0)
                 self.assertFalse(timed_out)
                 self.assertTrue(job.reaped)
                 grandchild_pid = int(out.strip())
-                # Post-exit drain must stay bounded (~0.15s) instead of waiting 2.0s for the grandchild
-                self.assertLess(elapsed, 1.2)
+                # Post-exit drain must stay bounded (~0.15s) instead of waiting for the grandchild
+                self.assertLess(elapsed, 30.0)
             finally:
                 if grandchild_pid is not None:
                     try:

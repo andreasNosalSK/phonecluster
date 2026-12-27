@@ -69,8 +69,10 @@ BACKOFF_STEPS_SEC: tuple[float, ...] = (1.0, 2.0, 5.0, 15.0, 30.0)
 HEALTHY_UPTIME_RESET_SEC = 60.0
 _SHORTAGE_ERRNOS = frozenset({errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE})
 GROUP_STOP_SEC = 10.0  # what an app's own processes get to save their data, as with `docker stop`
+GAME_STOP_SEC = 30  # a game server first writes its whole world
 MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB per file
 MAX_LOG_BACKUPS = 3
+REMOVED_APP_LOG_KEEP_SEC = 30 * 86400.0  # somebody may still want to know why the app did not work
 MAX_LOG_TAIL_LINES = 1000
 MAX_LOG_TAIL_BYTES = 256 * 1024  # 256 KiB DoS cap
 MAX_LOG_APPS_PER_REQUEST = 128
@@ -835,6 +837,9 @@ def bootstrap_script_requires(
 # Rolling Log File (max 5 MB x 3 rotated backups) + Bounded Tail Reader
 # ---------------------------------------------------------------------------
 
+_APP_LOG_RE = re.compile(r"(?P<app>.+)\.log(\.[1-9])?")
+
+
 class RollingLogFile:
     """Thread-safe size-capped rotating log writer (`max_bytes=5MB`, `backups=3`)."""
 
@@ -926,10 +931,15 @@ def read_tail_bounded(path: Path, tail: int = 200) -> str:
     return out
 
 
-def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
+def _stop_seconds(svc: ManagedService | None) -> float:
+    return GAME_STOP_SEC if svc is not None and svc.manifest.get("category") == "gaming" else GROUP_STOP_SEC
+
+
+def _terminate_proc_group(proc: subprocess.Popen[bytes], svc: ManagedService | None = None) -> None:
     """Stop a process and everything it started. Its first process is often just the shell of the start command."""
+    deadline = time.monotonic() + _stop_seconds(svc)
     if proc.poll() is None:
-        _terminate_leader(proc)
+        _terminate_leader(proc, deadline)
         if proc.poll() is None:
             return
     elif _process_start(proc.pid):
@@ -937,7 +947,6 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
     else:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGTERM)
-    deadline = time.monotonic() + GROUP_STOP_SEC
     try:
         while time.monotonic() < deadline:
             os.killpg(proc.pid, 0)
@@ -951,7 +960,7 @@ def _terminate_proc_group(proc: subprocess.Popen[bytes]) -> None:
         pass  # nothing left
 
 
-def _terminate_leader(proc: subprocess.Popen[bytes]) -> None:
+def _terminate_leader(proc: subprocess.Popen[bytes], deadline: float) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
@@ -959,7 +968,6 @@ def _terminate_leader(proc: subprocess.Popen[bytes]) -> None:
             proc.terminate()
         except OSError:
             pass
-    deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return
@@ -2116,9 +2124,11 @@ class ServiceSupervisor:
                 except (OSError, ValueError) as exc:
                     return 507, {"error": f"Could not prepare destination directory: {exc}"}
 
+            replaced: ManagedService | None = None
             with self._lock:
                 self._services[name] = svc
                 if upgrade and existing is not None:
+                    replaced = self._previous.get(name)
                     self._previous[name] = existing
                 else:
                     self._previous.pop(name, None)
@@ -2144,6 +2154,9 @@ class ServiceSupervisor:
                 rec["kept_env"] = kept_env  # names only
             if not ok:
                 return 500, {"error": err or "service deploy failed", "service": rec}
+            if replaced is not None:
+                with contextlib.suppress(RuntimeError):  # the phone is short of processes
+                    threading.Thread(target=self._drop_image, args=(replaced.image,), name="old-image", daemon=True).start()
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
 
     @staticmethod
@@ -2327,6 +2340,8 @@ class ServiceSupervisor:
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
 
             if action == "start":
+                if svc.adapter == "tier3_docker" and svc.status == "running":
+                    self._stop_container(svc)  # it is replaced by a new one: let it save first
                 with self._lock:
                     svc.desired_state = "running"
                     svc.power_hold = False
@@ -2375,6 +2390,8 @@ class ServiceSupervisor:
                     return 507, {"error": f"Could not save removal intent for {clean_name}: {exc}"}
             if svc.adapter == "tier3_docker":
                 staged_id = svc.manifest.get("_deployment_id") if svc.bootstrap_pending else None
+                if svc.status == "running" and not payload.get("purge_data"):
+                    self._stop_container(svc)  # its data stays, so let it save: removing kills it at once
                 if not self._docker_action(clean_name, "rm", deployment_id=staged_id):
                     return 503, {"error": f"Docker could not confirm removal of pc-app-{clean_name}. Check Docker and retry"}
                 # The container is gone, so close its allow_from guard (the public port) as well.
@@ -2396,6 +2413,7 @@ class ServiceSupervisor:
             except OSError:
                 pass
             if purge_data:
+                self._drop_app_logs(lambda app, _age: app == clean_name)
                 try:
                     if service_home.exists():
                         shutil.rmtree(service_home)
@@ -2419,6 +2437,27 @@ class ServiceSupervisor:
                     self._mark_service_mutated_locked(clean_name)
                     return 507, {"error": f"Could not clear the registration for {clean_name}. Check storage and retry: {exc}"}
             return 200, {"ok": True, "action": "remove", "name": clean_name, "data_purged": data_purged}
+
+    def _drop_app_logs(self, unwanted: Callable[[str, float], bool]) -> int:
+        """Delete the logs (up to 20 MB per app) for which `unwanted(app, seconds since the last line)` holds."""
+        freed = 0
+        try:
+            if self.logs_dir.is_symlink():
+                return 0
+            for path in list(self.logs_dir.iterdir()):
+                m = _APP_LOG_RE.fullmatch(path.name)
+                st = path.lstat()
+                if m and stat.S_ISREG(st.st_mode) and unwanted(m["app"], time.time() - st.st_mtime):
+                    path.unlink(missing_ok=True)
+                    freed += st.st_size
+        except OSError:  # no log yet, or one that is being rotated right now
+            pass
+        return freed
+
+    def drop_logs_of_removed_apps(self) -> int:
+        with self._lock:
+            here = {*self._services, "apt-hook"}  # the second one belongs to scripts/install_apt_hook.sh
+        return self._drop_app_logs(lambda app, age: app not in here and age > REMOVED_APP_LOG_KEEP_SEC)
 
     def hydrate_service_secrets(
         self,
@@ -2856,6 +2895,30 @@ class ServiceSupervisor:
             pull.error = str(exc)
             pull.done.set()
         return pull
+
+    def _drop_image(self, image: str) -> None:
+        """Delete the image from before the last version, which nothing can go back to any more.
+
+        Otherwise each upgrade would cost the phone hundreds of megabytes for good. Without `--force` the engine
+        refuses while any container uses the image, also one that is not from PhoneCluster.
+        """
+        with self._lock:
+            wanted = {s.image for s in (*self._services.values(), *self._previous.values())}
+            if not image or image in wanted or image in self._pulls or image in self._prefetch_queue:
+                return
+        eng = self._container_engine()
+        if eng is None:
+            return
+        try:
+            res = self._cmd_runner(eng.argv(["image", "rm", image]), stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, errors="replace", timeout=300.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.info("Could not delete the old image %s: %s", image, exc)
+            return
+        if res.returncode == 0:
+            LOG.info("Deleted the image %s. Two newer versions of its app are on this phone", image)
+        else:
+            LOG.info("The old image %s stays: %s", image, (res.stderr or "").strip()[-200:])
 
     def _fetch_image(self, image: str) -> str:
         """Have `image` on this phone before a deploy goes on. Returns what went wrong ('' = it is here)."""
@@ -3343,6 +3406,8 @@ class ServiceSupervisor:
             "--label",
             "phonecluster.managed=true",
         ]
+        if svc.manifest.get("category") == "gaming":
+            cmd.extend(["--stop-timeout", str(GAME_STOP_SEC)])
         if svc.bootstrap_pending:
             cmd.extend(["--label", f"org.phonecluster.deployment={svc.manifest['_deployment_id']}"])
         if adapter_cfg.get("no_new_privileges", True):
@@ -3519,6 +3584,8 @@ class ServiceSupervisor:
             return False
         cname = f"pc-app-{name}"
         target = cname
+        svc = self._services.get(name)
+        limit = 10.0 + (_stop_seconds(svc) if subcmd == "stop" else 10.0)
         try:
             if deployment_id is not None:
                 listing = self._cmd_runner(
@@ -3535,7 +3602,7 @@ class ServiceSupervisor:
                     return False
             # "Already stopped" (304) is as good as stopped, and "no such container" (404) as good as removed.
             if subcmd == "stop":
-                status = self._ask_engine(eng, "POST", f"/containers/{target}/stop", 20.0)
+                status = self._ask_engine(eng, "POST", f"/containers/{target}/stop", limit)
                 if status in (204, 304, 404):
                     return status != 404
             elif subcmd == "rm":
@@ -3543,7 +3610,7 @@ class ServiceSupervisor:
                 if status in (204, 404):
                     return True
             args = eng.argv(["rm", "-f", target] if subcmd == "rm" else [subcmd, target])
-            res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20.0)
+            res = self._cmd_runner(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=limit)
             # A retry after Docker already removed the named container can finish local cleanup.
             err_low = (res.stderr or "").strip().lower()
             absent = subcmd == "rm" and (
@@ -3782,8 +3849,10 @@ class ServiceSupervisor:
                     f"MISSING=''; for p in {pkg_args}; do "
                     f'dpkg-query -W -f=\'${{Status}}\\n\' "$p" 2>/dev/null | grep -qx \'install ok installed\' || MISSING="$MISSING $p"; '
                     f"done; "
-                    f'if [ -n "$MISSING" ]; then DEBIAN_FRONTEND=noninteractive apt-get update -qq && '
-                    f'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $MISSING; fi'
+                    f'if [ -n "$MISSING" ]; then export DEBIAN_FRONTEND=noninteractive; '
+                    # After an installation that was cut off (phone off, time limit) apt refuses all work until this has run.
+                    f'dpkg --force-confdef --force-confold --configure -a </dev/null || true; apt-get update -qq && '
+                    f'apt-get install -y --no-install-recommends $MISSING; fi'
                 )
                 logger.write_line(f"Checking/installing Tier 2 Debian apt packages: {', '.join(apt_pkgs)}")
                 try:
@@ -3951,10 +4020,11 @@ class ServiceSupervisor:
             ev = self._stop_events.pop(name, None)
             proc = self._procs.pop(name, None)
             th = self._threads.pop(name, None)
+            svc = self._services.get(name)
         if ev is not None:
             ev.set()
         if proc is not None:
-            _terminate_proc_group(proc)
+            _terminate_proc_group(proc, svc)
         if th is not None and th is not threading.current_thread():
             th.join(timeout=3.5)
 
@@ -4039,7 +4109,7 @@ class ServiceSupervisor:
                         svc.pid_or_id = str(proc.pid)
                         svc.started_at = time.time()
             if killed_early:
-                _terminate_proc_group(proc)
+                _terminate_proc_group(proc, svc)
                 if proc.stdout is not None:
                     try:
                         proc.stdout.close()

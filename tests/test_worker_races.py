@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_worker_start
+from free_ports import free_port
 from phonecluster import supervisor
 from phonecluster.config import SafetyConfig
 from phonecluster.supervisor import HOSTS_ENV, ServiceSupervisor
@@ -34,7 +36,7 @@ class HotPhoneTests(test_worker_start.StartFixture):
         out: list[dict] = []
         t = threading.Thread(target=lambda: out.append(self.sup.check_thermal_once(temp)), daemon=True)
         t.start()
-        t.join(5)
+        t.join(20.0)
         self.assertTrue(out, "the heat check waits for an app that somebody else works on")
         return out[0]
 
@@ -83,7 +85,7 @@ class ReloadTests(test_worker_start.StartFixture):
             soon(lambda: not t.is_alive() or self.eng.begun.count("web") > 1, "the reload")
         self.assertEqual(self.eng.begun.count("web"), 1, "two starts of one app at the same time")
         gate.set()
-        deploy.join(5)
+        deploy.join(20.0)
 
     def test_a_reload_does_not_start_an_app_that_was_stopped_meanwhile(self) -> None:
         real = self.sup._start_service_internal
@@ -143,19 +145,17 @@ class HostNameTests(test_worker_start.StartFixture):
         with mock.patch.object(supervisor.socket, "getaddrinfo", slow):
             self.addCleanup(self.finish)
             self.sup.start(wait=False)
-            self.assertTrue(asked.wait(5))
+            self.assertTrue(asked.wait(20.0))
             t = threading.Thread(target=self.sup.health_snapshot, daemon=True)
             t.start()
-            t.join(5)
+            t.join(20.0)
             hangs = t.is_alive()
             go.set()
             self.finish()
         self.assertFalse(hangs, "a health request waits for DNS")
 
     def test_a_failed_start_closes_the_port_guards_again(self) -> None:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         ports = [{"proto": "tcp", "internal": 80, "expose": port, "allow_from": ["192.0.2.1"]}]
         with mock.patch.object(supervisor.socket, "getaddrinfo", side_effect=OSError("no DNS yet")):
             code, body = self.deploy(self.sup, "web", ports=ports, env={HOSTS_ENV: "db=phone4.lan"})
@@ -208,6 +208,25 @@ class ProcessTests(unittest.TestCase):
             self.sup.service_action("web", {"action": "stop"})
         self.assertEqual(supervisor._process_start(pid), "", "stopped, but still running")
 
+    def test_an_app_that_runs_without_a_shell_gets_the_same_time_to_save(self) -> None:
+        self.deploy("trap '' TERM; echo $$ > pid; while :; do sleep 0.2; done")
+        pid = self.child()
+        waited = {}
+        for category, name, seconds in (("tools", "GROUP_STOP_SEC", 0.3), ("gaming", "GAME_STOP_SEC", 0.9)):
+            self.sup._services["web"].manifest["category"] = category
+            with mock.patch.object(supervisor, name, seconds):
+                began = time.monotonic()
+                self.sup.service_action("web", {"action": "stop"})
+                waited[category] = time.monotonic() - began
+            self.assertEqual(supervisor._process_start(pid), "")
+            if category == "tools":
+                (self.dir / "services" / "web" / "pid").unlink()
+                self.sup.service_action("web", {"action": "start"})
+                pid = self.child()
+        self.assertGreaterEqual(waited["tools"], 0.3)
+        self.assertLess(waited["tools"], 2.5)  # it had a fixed 3 seconds, whatever the limit was
+        self.assertGreaterEqual(waited["gaming"], 0.9)
+
     def test_an_app_comes_back_after_the_phone_was_short_of_memory(self) -> None:
         real, failed = subprocess.Popen, []
 
@@ -234,7 +253,7 @@ class ProcessTests(unittest.TestCase):
                     ask()
                 except RuntimeError:
                     pass
-        self.assertTrue(self.sup._pull(eng, "a:1").done.wait(5), "the download never ends")
+        self.assertTrue(self.sup._pull(eng, "a:1").done.wait(20.0), "the download never ends")
         self.sup.prefetch_images({"images": ["b:1"]})
         soon(lambda: self.sup._prefetch_thread is None and not self.sup._prefetch_queue, "the download ahead of time")
 

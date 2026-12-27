@@ -384,7 +384,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
             ["bash", "-n", str(AVF_SCRIPT)],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=180,
             shell=False,
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -399,7 +399,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
@@ -428,7 +428,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
@@ -440,7 +440,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(bad_port.returncode, 2)
@@ -450,7 +450,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(bad_node.returncode, 2)
@@ -487,7 +487,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
             ["sh", "-n", str(PMOS_SCRIPT)],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=180,
             shell=False,
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
@@ -518,7 +518,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(dry_ok.returncode, 0, dry_ok.stdout + dry_ok.stderr)
@@ -560,7 +560,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(posix_run.returncode, 0, posix_run.stdout + posix_run.stderr)
@@ -582,7 +582,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(dry_warn.returncode, 0, dry_warn.stdout + dry_warn.stderr)
@@ -595,7 +595,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
@@ -606,7 +606,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(bad_root.returncode, 2)
@@ -616,7 +616,7 @@ class PlatformSetupScriptsTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=180,
                 shell=False,
             )
             self.assertEqual(bad_nid.returncode, 2)

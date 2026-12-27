@@ -157,7 +157,7 @@ class ServerTests(unittest.TestCase):
         return t
 
     def get(self, path: str, host: str = "localhost") -> int:
-        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20.0)
         try:
             conn.request("GET", path, headers={"Host": host})
             return conn.getresponse().status
@@ -170,7 +170,7 @@ class ServerTests(unittest.TestCase):
         thread = self.serve()
         self.assertEqual(self.get("/api/auth/status"), 200)
         self.srv.shutdown()
-        thread.join(timeout=5)
+        thread.join(timeout=20.0)
         self.assertFalse(thread.is_alive())
 
     def test_host_check_and_quiet_log(self) -> None:
@@ -197,10 +197,10 @@ class ServerTests(unittest.TestCase):
         with mock.patch.object(dashboard, "_collect_live", side_effect=live) as collect, \
                 mock.patch.object(self.srv, "next_sample_delay", return_value=60.0):
             thread = dashboard._start_background_sampler(self.srv, stop)
-            self.assertTrue(sampled.wait(5))
+            self.assertTrue(sampled.wait(20.0))
             stop.set()
             self.srv._live_refresh_event.set()
-            thread.join(timeout=5)
+            thread.join(timeout=20.0)
         self.assertFalse(thread.is_alive())
         self.assertEqual(collect.call_count, 1)
 
@@ -214,10 +214,10 @@ class AlertWorkerTests(unittest.TestCase):
             with mock.patch.object(alerts, "_deliver_item", side_effect=lambda _item: sent.set()):
                 alerts._queue.put(None)  # left behind by an earlier stop()
                 alerts.dispatch("k", "title", "message", bypass_enabled=True)
-                self.assertTrue(sent.wait(5))
+                self.assertTrue(sent.wait(20.0))
                 worker = alerts._worker_thread
                 alerts.stop()
-                worker.join(timeout=5)
+                worker.join(timeout=20.0)
                 self.assertFalse(worker.is_alive())
 
 

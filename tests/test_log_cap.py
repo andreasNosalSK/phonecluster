@@ -91,21 +91,21 @@ class LogCapTests(unittest.TestCase):
         self.assertIn("handlers 1", self.log.read_text())
         self.assertFalse(self.old.exists())
         out = subprocess.run([sys.executable, "-c", WRITER, "1000", "500", "a"], cwd=ROOT, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, timeout=60).stdout
+                             stderr=subprocess.STDOUT, text=True, timeout=180).stdout
         self.assertIn("handlers 1", out)
 
     def test_warnings_are_still_written_without_configured_logging(self) -> None:
         script = WRITER.replace('logging.basicConfig(level=logging.INFO, format="%(message)s")\n', "").replace(
             "logging.info(", "logging.warning(")
         proc = subprocess.run(["/bin/sh", "-c", 'exec "$0" -c "$1" 100000 5 a >> "$2" 2>&1', sys.executable, script, str(self.log)],
-                              cwd=ROOT, timeout=60)
+                              cwd=ROOT, timeout=180)
         self.assertEqual(proc.returncode, 0)
         self.assertIn("a-00004", self.log.read_text())
 
     def test_a_log_somebody_else_replaced_is_left_to_them(self) -> None:
         script = WRITER.replace('print("ready", flush=True)', 'os.rename(sys.argv[4], sys.argv[4] + ".mine")')
         proc = subprocess.run(["/bin/sh", "-c", 'exec "$0" -c "$1" 1000 500 a "$2" >> "$2" 2>&1', sys.executable, script, str(self.log)],
-                              cwd=ROOT, timeout=60)
+                              cwd=ROOT, timeout=180)
         self.assertEqual(proc.returncode, 0)
         self.assertEqual([p.name for p in self.log.parent.iterdir()], [f"{self.log.name}.mine"])
 

@@ -159,7 +159,7 @@ class TestRelays(_AndroidCase):
             self._wait_probe()
             self.assertTrue(self._get(b"b") == _BULK)
             self.assertEqual(probe.call_count, 1)
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 20.0
             while self.proxy.active_connections and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(closed.call_count, 1 if _SPLICE_HERE else 0)  # this one went through the kernel

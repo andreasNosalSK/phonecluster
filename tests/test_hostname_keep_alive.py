@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,9 @@ from phonecluster import ingress_hostname as mod
 from phonecluster.config import ClusterConfig, NodeConfig
 from phonecluster.forward_auth import ForwardAuthManager
 from phonecluster.ingress import IngressManager
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from free_ports import free_port  # noqa: E402
 
 HOST = "app.home.arpa"
 OK = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
@@ -110,7 +114,7 @@ class KeepAliveTests(unittest.TestCase):
         return srv
 
     def _open(self, srv: mod.HostnameHTTPSServer) -> ssl.SSLSocket:
-        raw = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0)
+        raw = socket.create_connection(("127.0.0.1", srv.bound_port), timeout=20.0)
         sock = self.ctx.wrap_socket(raw, server_hostname=HOST)
         self.addCleanup(sock.close)
         return sock
@@ -120,7 +124,7 @@ class KeepAliveTests(unittest.TestCase):
         return _read_response(sock)
 
     def _wait_idle(self, srv: mod.HostnameHTTPSServer) -> None:
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual((srv.active_connections, srv._waiting), (0, set()))
@@ -243,7 +247,7 @@ class KeepAliveTests(unittest.TestCase):
         self._ask(gone)
         self._ask(stays)
         gone.close()
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections > 1 and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertEqual(srv.active_connections, 1)
@@ -256,7 +260,7 @@ class KeepAliveTests(unittest.TestCase):
         socks = [self._open(srv) for _ in range(3)]
         self.assertIn(b"Connection: close", self._ask(socks[0])[0])  # three of four are in use
         self._assert_closed(socks[0])
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while srv.active_connections > 2 and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertIn(b"Connection: keep-alive", self._ask(socks[1])[0])  # now half of them
@@ -301,8 +305,7 @@ class KeepAliveTests(unittest.TestCase):
         cfg = ClusterConfig(cluster_name="t", auth_token=old,
                             nodes=[NodeConfig(id="master", host="127.0.0.1", role="master")])
         cfg.hostname_routes = [self._route(require_cluster_login=True).to_dict()]
-        with socket.create_server(("127.0.0.1", 0)) as free:
-            cfg.hostname_https_port = free.getsockname()[1]
+        cfg.hostname_https_port = free_port()
         controller = SimpleNamespace(config=cfg, config_lock=threading.RLock(), transport=None)
         manager = IngressManager(controller, ca_dir=self.ca)
         self.addCleanup(manager.stop_all)

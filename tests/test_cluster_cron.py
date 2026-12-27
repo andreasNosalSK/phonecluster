@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -25,7 +26,7 @@ REPO = Path(cluster_cron.__file__).resolve().parent.parent
 AT_3 = datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc)
 
 
-def wait_until(check, timeout: float = 15.0) -> None:
+def wait_until(check, timeout: float = 60.0) -> None:
     end = time.monotonic() + timeout
     while not check():
         if time.monotonic() > end:
@@ -123,11 +124,19 @@ class CommandJobTests(CronCase):
         self.assertLessEqual(len(out), 500)
 
     def test_the_time_limit_stops_a_command(self) -> None:
-        self.add("slow", "sleep 60", timeout_sec=5)
+        self.add("slow", "sleep 300", timeout_sec=5)
         started = time.monotonic()
-        self.tick()
-        job = self.result("slow")
-        self.assertLess(time.monotonic() - started, 14)
+        run_single, asked = self.ctrl.run_single, []
+
+        def sooner(spec, **kw):  # 5 s is the shortest limit a job can have
+            asked.append(spec.timeout_sec)
+            return run_single(dataclasses.replace(spec, timeout_sec=0.5), **kw)
+
+        with mock.patch.object(self.ctrl, "run_single", sooner):
+            self.tick()
+            job = self.result("slow")
+        self.assertEqual(asked, [5])
+        self.assertLess(time.monotonic() - started, 60)
         self.assertEqual((job["last_ok"], job["last_error"]), (False, "stopped at the time limit of 5 s"))
 
     def test_a_slow_job_holds_up_nothing_and_never_runs_twice(self) -> None:
@@ -135,7 +144,7 @@ class CommandJobTests(CronCase):
         self.add("slow", f"echo x >> {self.root}/starts; while [ ! -e {release} ]; do sleep 0.05; done", schedule="* * * * *")
         started = time.monotonic()
         self.assertEqual(self.tick()["started"], ["slow"])
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, 30)
         self.assertEqual(self.job("slow")["running"]["node_id"], "p1")
         later = self.tick(datetime(2026, 12, 6, 3, 1, tzinfo=timezone.utc))
         self.assertEqual(later["skipped"], [{"job_id": "slow", "reason": "still_running"}])

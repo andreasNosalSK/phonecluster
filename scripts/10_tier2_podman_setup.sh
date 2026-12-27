@@ -134,8 +134,19 @@ write_marker() {  # ok error
 
 # --- 3. Install and configure Podman -----------------------------------------------------------------
 echo "=== Installing Podman in Debian ==="
-in_debian "export DEBIAN_FRONTEND=noninteractive; apt-get update -q && apt-get install -y -q --no-install-recommends \
-  podman crun netavark aardvark-dns catatonit iptables nftables ca-certificates fuse-overlayfs"
+PACKAGES="podman crun netavark aardvark-dns catatonit iptables nftables ca-certificates fuse-overlayfs"
+# After a kernel update this script runs again only for the test below: then nothing is fetched.
+# If the phone went off during an installation, apt refuses all work until dpkg has finished it.
+in_debian "export DEBIAN_FRONTEND=noninteractive; set -- ${PACKAGES}
+if [ \"\$(dpkg-query -W -f='\${db:Status-Status}\\n' \"\$@\" 2>/dev/null | grep -cx installed)\" = \$# ]; then
+  echo 'All packages are already installed.'
+else
+  dpkg --configure -a || true
+  apt-get update -q && apt-get install -y -q --fix-broken --no-install-recommends \"\$@\"
+fi" || {
+  echo "Error: Podman could not be installed. Check the internet connection and run this again: it continues where it stopped." >&2
+  exit 1
+}
 
 in_debian "mkdir -p /etc/containers/containers.conf.d /etc/containers/registries.conf.d && \
 cat > /etc/containers/containers.conf.d/phonecluster.conf <<'EOF'
@@ -162,6 +173,7 @@ EOF"
 
 # --- 4. Test container: limits, namespaces, networking, published port ---------------------------------
 echo "=== Testing a container (memory + process limit, published port) ==="
+echo "The first time, a small test image (2 MB) is downloaded..."
 in_debian "podman rm -f pc-podman-test >/dev/null 2>&1 || true"
 if ! out=$(in_debian "podman run -d --name pc-podman-test --memory 64m --pids-limit 64 --cap-drop ALL \
     --cap-add NET_BIND_SERVICE --security-opt no-new-privileges -p 127.0.0.1:${TEST_PORT}:8080 \

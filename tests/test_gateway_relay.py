@@ -110,7 +110,7 @@ class TestTunnel(unittest.TestCase):
         client, a = socket.socketpair()
         b, upstream = socket.socketpair()
         for s in (client, a, b, upstream):
-            s.settimeout(5.0)
+            s.settimeout(20.0)
             self.addCleanup(s.close)
         result: list[tuple[int, int]] = []
 
@@ -134,8 +134,8 @@ class TestTunnel(unittest.TestCase):
         client.sendall(b"late")
         client.shutdown(socket.SHUT_WR)
         self.assertEqual(b"".join(iter(lambda: upstream.recv(64), b"")), b"late")
-        t.join(timeout=5.0)
-        sender.join(timeout=5.0)
+        t.join(timeout=20.0)
+        sender.join(timeout=20.0)
         self.assertEqual(result, [(len(_BULK), 4)])
 
     def test_client_disconnect_mid_transfer_ends_the_tunnel(self) -> None:
@@ -144,7 +144,7 @@ class TestTunnel(unittest.TestCase):
         with self.assertRaises(OSError):
             for _ in range(100):
                 upstream.sendall(b"x" * 65536)
-        t.join(timeout=5.0)
+        t.join(timeout=20.0)
         self.assertFalse(t.is_alive())
 
     def test_no_byte_passes_after_quarantine(self) -> None:
@@ -155,7 +155,7 @@ class TestTunnel(unittest.TestCase):
         quarantined.set()
         client.sendall(b"after")
         self.assertEqual(upstream.recv(64), b"")
-        t.join(timeout=5.0)
+        t.join(timeout=20.0)
         self.assertFalse(t.is_alive())
 
 

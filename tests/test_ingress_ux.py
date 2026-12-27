@@ -142,7 +142,7 @@ def _tls_http_request(
 ) -> tuple[int, dict[str, list[str]], bytes]:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(cafile=str(ca_cert_path))
-    with socket.create_connection((connect_host, port), timeout=5.0) as raw:
+    with socket.create_connection((connect_host, port), timeout=20.0) as raw:
         with ctx.wrap_socket(raw, server_hostname=sni) as tls_s:
             tls_s.settimeout(5.0)
             req_lines = [f"{method} {path} HTTP/1.1", f"Host: {host_header}"]
@@ -191,7 +191,7 @@ class _LoopbackUpstreamServer:
 
     def _handle(self, conn: socket.socket) -> None:
         try:
-            conn.settimeout(5.0)
+            conn.settimeout(20.0)
             buf = bytearray()
             while b"\r\n\r\n" not in buf:
                 chunk = conn.recv(16384)
@@ -322,8 +322,10 @@ class _LoopbackUpstreamServer:
     def close(self) -> None:
         self._stop.set()
         with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)  # ends the wait for the next client at once
+        with contextlib.suppress(OSError):
             self._sock.close()
-        self._thread.join(timeout=2.0)
+        self._thread.join(timeout=20.0)
 
 
 class TestHostnameValidationAndHelpers(unittest.TestCase):
@@ -480,7 +482,7 @@ class TestHostnameLeafCertAndLiveProxy(unittest.TestCase):
         client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         client_ctx.load_verify_locations(cafile=str(self.ca_cert))
         for probe in ("unregistered.home.arpa", "random-probe-12345.home.arpa", "evil.lan"):
-            with socket.create_connection(("127.0.0.1", self.server.bound_port), timeout=5.0) as raw:
+            with socket.create_connection(("127.0.0.1", self.server.bound_port), timeout=20.0) as raw:
                 with self.assertRaises(ssl.SSLError):
                     with client_ctx.wrap_socket(raw, server_hostname=probe):
                         pass
@@ -702,7 +704,7 @@ class TestHostnameLeafCertAndLiveProxy(unittest.TestCase):
         )
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.load_verify_locations(cafile=str(self.ca_cert))
-        with socket.create_connection(("127.0.0.1", self.server.bound_port), timeout=5.0) as raw:
+        with socket.create_connection(("127.0.0.1", self.server.bound_port), timeout=20.0) as raw:
             with ctx.wrap_socket(raw, server_hostname="ws.home.arpa") as tls_s:
                 tls_s.settimeout(5.0)
                 upgrade_req = (
@@ -1183,7 +1185,7 @@ class TestWave2Integration(unittest.TestCase):
                 headers["Content-Type"] = "application/json"
             req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
             try:
-                with opener.open(req, timeout=5.0) as resp:
+                with opener.open(req, timeout=20.0) as resp:
                     return int(resp.status), {k.lower(): v for k, v in resp.headers.items()}, resp.read()
             except urllib.error.HTTPError as exc:
                 with exc:

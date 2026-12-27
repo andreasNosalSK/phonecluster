@@ -53,7 +53,7 @@ ALL_APPS = ["com.termux", "com.termux.boot", "com.termux.api"]
 
 
 def _fast_sleep(sec: float) -> None:
-    time.sleep(min(sec, 0.2))
+    time.sleep(min(sec, 0.05))
 
 
 class FakePhones:
@@ -116,9 +116,9 @@ class FakePhones:
             pair_port=_free_port(),
             worker_port=_free_port(),
             adb_binary=str(self.adb_bin),
-            termux_timeout=15.0,
+            termux_timeout=60.0,
             setup_timeout=180.0,
-            health_timeout=30.0,
+            health_timeout=120.0,
         )
         base.update(kw)
         return AdbSetupOptions(**base)  # type: ignore[arg-type]
@@ -127,8 +127,8 @@ class FakePhones:
         return AdbClient(str(self.adb_bin))
 
     def close(self) -> None:
-        if any([fake_adb.stop_phone(Path(dev["root"])) for dev in self.devices.values()]):
-            time.sleep(0.2)  # let them exit before their folders go away
+        for dev in self.devices.values():
+            fake_adb.stop_phone(Path(dev["root"]))
         self._env.stop()
         self._tmp.cleanup()
 
@@ -436,7 +436,6 @@ class EndToEndTest(unittest.TestCase):
         node_id = res["results"][0]["node_id"]
         token_before = next(n for n in load_config(self.w.config).nodes if n.id == node_id).auth_token
         fake_adb.stop_phone(root)  # worker and Termux stop (phone rebooted without Termux:Boot)
-        time.sleep(0.5)
         res2 = setup_phones(self.w.options(worker_port=port), say=lambda _m: None, sleep=_fast_sleep)
         self.assertTrue(res2["ok"], res2)
         r = res2["results"][0]
@@ -456,7 +455,7 @@ class CliTest(unittest.TestCase):
             capture_output=True,
             text=True,
             env=env,
-            timeout=60,
+            timeout=180,
         )
 
     def test_adb_without_action_prints_usage(self) -> None:
@@ -493,7 +492,7 @@ class CliTest(unittest.TestCase):
             port = srv.server_address[1]
             import threading
 
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 info = mgr.open_session(ttl_sec=60, pair_port=port)
@@ -536,7 +535,7 @@ class CliTest(unittest.TestCase):
             ["bash", str(TESTS_DIR.parent / "install.sh"), "--join", "1.2.3.4:1/AB$(id)"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=180,
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("Invalid --join code", res.stderr)

@@ -114,7 +114,7 @@ class TestMindustryLauncher(unittest.TestCase):
         for key, value in cases.items():
             with self.subTest(key):
                 res = subprocess.run(["sh", str(self.SCRIPT)], env={"PATH": "/usr/bin:/bin", key: value, "MINDUSTRY_DATA": "/nonexistent"},
-                                     capture_output=True, text=True, timeout=30)
+                                     capture_output=True, text=True, timeout=180)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(key, res.stderr)
 

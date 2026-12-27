@@ -46,7 +46,7 @@ class ProcScanTests(unittest.TestCase):
         self.log.write_text("", encoding="utf-8")
         script = re.sub(r"export PATH=.*\n", "", script).replace("/proc/", f"{self.proc}/")
         return subprocess.run(["sh", "-c", script], env={**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"},
-                              capture_output=True, text=True, timeout=30, check=False)
+                              capture_output=True, text=True, timeout=180, check=False)
 
     def started(self) -> int:
         return len(self.log.read_text(encoding="utf-8").splitlines())

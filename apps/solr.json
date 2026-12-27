@@ -56,7 +56,7 @@
         }
       ],
       "env": {
-        "SOLR_HEAP": "512m"
+        "SOLR_JAVA_MEM": "-Xms128m -Xmx512m"
       },
       "no_new_privileges": true,
       "pids_limit": 512,

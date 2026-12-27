@@ -609,6 +609,104 @@ class TestStage3TermuxSuiteAndScripts(unittest.TestCase):
             self.assertFalse((bad_cache / apk_name).exists())
             self.assertEqual(list(bad_cache.glob("*.tmp")), [])
 
+    def test_termux_packages_continue_after_an_interruption_and_are_fetched_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = {
+                "apt-get": 'echo "$1" >> "$T/apt.log"; [ ! -e "$T/interrupted" ] || exit 100; [ ! -e "$T/offline" ] || exit 100\n'
+                           '[ "$1" != install ] || touch "$T/installed"',
+                "dpkg": 'case "$*" in *"--configure -a") rm -f "$T/interrupted" ;; esac',
+                "dpkg-query": 'shift 2; [ ! -e "$T/installed" ] || for p; do echo installed; done',
+                "sshd": 'touch "$T/sshd-ran"', "pkill": ":", "termux-wake-lock": ":",
+            }
+            for name, body in tools.items():
+                (root / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                (root / name).chmod(0o755)
+            sources = root / "etc" / "apt" / "sources.list.d" / "main.sources"
+            sources.parent.mkdir(parents=True)
+            sources.write_text("Types: deb\nURIs: https://packages.example/termux-main\nSuites: stable\n", encoding="utf-8")
+            script = render_unrooted_termux_bootstrap_script("n1", "ssh-ed25519 AAAAC3Nz pc@master", termux_mirror="https://near.example/t")
+            guard = "[ -d /data/data/com.termux ]"
+            self.assertIn(guard, script)
+
+            def run() -> tuple[int, str, list[str]]:
+                log = root / "apt.log"
+                log.write_text("")
+                # The script is read from stdin, as on a rooted phone: no command in it may swallow the rest.
+                res = subprocess.run(["sh"], input=script.replace(guard, "true"), capture_output=True, text=True, timeout=30,
+                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": str(root / "home"), "PREFIX": str(root), "T": td})
+                return res.returncode, res.stdout, log.read_text().split()
+
+            (root / "offline").touch()
+            code, out, runs = run()
+            self.assertEqual((code, runs), (1, ["update"]))
+            self.assertIn("continues where it stopped", out)
+            self.assertFalse((root / "sshd-ran").exists())
+            (root / "offline").unlink()
+            (root / "interrupted").touch()  # the phone went off in the middle of an installation
+            self.assertEqual(run()[::2], (0, ["update", "upgrade", "install"]))
+            self.assertTrue((root / "sshd-ran").exists())
+            self.assertEqual(run()[::2], (0, []))
+            self.assertIn("URIs: https://near.example/t\n", sources.read_text(encoding="utf-8"))
+            self.assertFalse((root / "etc" / "apt" / "sources.list").exists(), "both servers would be asked")
+
+    def test_packages_that_need_too_long_do_not_end_the_onboarding(self) -> None:
+        from phonecluster.onboard import _inject_rooted_termux_ssh_and_boot
+
+        with mock.patch("phonecluster.android_helpers.adb_install_root_file", return_value={"ok": True}), \
+             mock.patch("phonecluster.android_helpers.adb_run_root", side_effect=subprocess.TimeoutExpired("adb", 1)):
+            res = _inject_rooted_termux_ssh_and_boot("SER1", "usb1", "u0_a118", "")
+        self.assertFalse(res["ok"])
+        self.assertIn("run the same command again", res["detail"])
+
+    def test_an_app_download_that_stops_is_continued(self) -> None:
+        name = "termux-app_v0.119.0+apt-android-7-github-debug_arm64-v8a.apk"
+        base = "https://github.com/termux/termux-app/releases/download/v0.119.0/"
+        apk = os.urandom(3_000_000)
+        rel = json.dumps({"assets": [{"name": n, "browser_download_url": base + n} for n in (name, "termux-app_sha256sums")]})
+
+        class Github:
+            """Drops the connection after `limit` bytes of the app; `resumes` is whether it understands Range."""
+
+            def __init__(self, limit: int, resumes: bool = True) -> None:
+                self.limit, self.resumes, self.sent = limit, resumes, []
+
+            def open(self, req, timeout: float = 30.0):
+                if not req.full_url.endswith(".apk"):
+                    text = rel if "api.github" in req.full_url else f"{hashlib.sha256(apk).hexdigest()}  {name}"
+                    return _FakeHTTPResponse(text.encode())
+                start = int(req.get_header("Range", "bytes=0-")[6:-1]) if self.resumes else 0
+                body = apk[start:start + self.limit]
+                self.sent.append((start, len(body)))
+                resp = _FakeHTTPResponse(body, status=206 if start else 200)
+                resp.headers = {"Content-Length": str(len(apk) - start)}
+                if start:
+                    resp.headers["Content-Range"] = f"bytes {start}-{len(apk) - 1}/{len(apk)}"
+                return resp
+
+        with tempfile.TemporaryDirectory() as td, mock.patch("phonecluster.onboard.time.sleep"):
+            cache = Path(td)
+            (cache / ".termux-app_v0.118.0+github-debug_arm64-v8a.apk.part").write_bytes(b"old")
+            wifi = Github(500_000)
+            with self.assertRaisesRegex(OSError, "continues where it stopped"):
+                resolve_cached_apk("termux", cache_dir=cache, http_opener=wifi)
+            self.assertEqual([p.name for p in cache.glob(".*.part")], [f".{name}.part"], "the old version's part is gone")
+            better = Github(len(apk))
+            res = resolve_cached_apk("termux", cache_dir=cache, http_opener=better)
+            self.assertEqual(Path(res["path"]).read_bytes(), apk)
+            self.assertEqual(sum(n for _, n in wifi.sent + better.sent), len(apk), "a part was sent twice")
+            self.assertEqual(list(cache.glob(".*.part")), [])
+            # A server that always sends the whole file, and a part that belongs to something else.
+            Path(res["path"]).unlink()
+            (cache / f".{name}.part").write_bytes(b"x" * 1000)
+            res = resolve_cached_apk("termux", cache_dir=cache, http_opener=Github(len(apk), resumes=False))
+            self.assertEqual(Path(res["path"]).read_bytes(), apk)
+            Path(res["path"]).unlink()
+            (cache / f".{name}.part").write_bytes(b"x" * 1000)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                resolve_cached_apk("termux", cache_dir=cache, http_opener=Github(len(apk)))
+            self.assertEqual(list(cache.glob("*.apk")) + list(cache.glob(".*.part")), [])
+
     def test_select_termux_api_and_boot_assets(self) -> None:
         api_assets = [
             {"name": "termux-api-app_v0.51.0+github.debug.apk", "browser_download_url": "https://example.invalid/api.apk"},
@@ -1295,7 +1393,7 @@ class TestRemoveClusterNodeAndWrapper(unittest.TestCase):
         self.assertNotIn("su - u0_a118", rs)
         self.assertIn("su u0_a118 -c", rs)
         self.assertIn("00-start-cluster.sh", rs)
-        idx_pkg = rs.index("pkg install -y python openssl-tool openssh")
+        idx_pkg = rs.index("apt-get install ")
         idx_cfg = rs.index("PasswordAuthentication no")
         idx_sshd = rs.index("pkill -x sshd")
         self.assertLess(idx_pkg, idx_cfg)

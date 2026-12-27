@@ -51,7 +51,7 @@ class HeaderTests(AlertTests):
 
         httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(httpd.server_close)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(httpd.shutdown)

@@ -95,6 +95,12 @@ TLS_DIR="${REPO_DIR}/config/tls"
 # Helpers: AVF detection, NAT probe, kernel/Docker probe, unit rendering
 # ------------------------------------------------------------------------------
 
+has_packages() {
+  local installed
+  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "$@" 2>/dev/null | grep -cx installed || true)"
+  [[ "${installed}" -eq $# ]]
+}
+
 detect_avf_status() {
   local cmdline=""
   if [[ -r /proc/cmdline ]]; then
@@ -265,15 +271,21 @@ elif [[ "${CHECK_ONLY}" -eq 0 ]]; then
     echo "Error: apt-get not found. Run this script inside Android 16's Debian Linux Terminal VM." >&2
     exit 1
   fi
-  if [[ "$(id -u)" -eq 0 ]]; then
-    apt-get update
-    apt-get install -y --no-install-recommends "${REQUIRED_PKGS[@]}"
-  elif command -v sudo >/dev/null 2>&1; then
-    sudo apt-get update
-    sudo apt-get install -y --no-install-recommends "${REQUIRED_PKGS[@]}"
-  else
+  AS_ROOT=()
+  if [[ "$(id -u)" -ne 0 ]]; then AS_ROOT=(sudo); fi
+  if has_packages "${REQUIRED_PKGS[@]}"; then
+    echo "  [OK] All packages are already installed."
+  elif [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
     echo "Error: Need root or sudo to install signed APT packages (${REQUIRED_PKGS[*]})." >&2
     exit 1
+  else
+    # If the phone went off during an installation, apt refuses all work until dpkg has finished it.
+    ${AS_ROOT[@]+"${AS_ROOT[@]}"} dpkg --configure -a || true
+    if ! { ${AS_ROOT[@]+"${AS_ROOT[@]}"} apt-get update \
+        && ${AS_ROOT[@]+"${AS_ROOT[@]}"} apt-get install -y --fix-broken --no-install-recommends "${REQUIRED_PKGS[@]}"; }; then
+      echo "Error: the packages could not be installed. Check the internet connection and run this again: it continues where it stopped." >&2
+      exit 1
+    fi
   fi
 fi
 echo

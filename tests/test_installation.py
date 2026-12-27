@@ -37,7 +37,7 @@ class MobileInstallationTests(unittest.TestCase):
             # A master named node1 exercises both custom IDs and worker ID allocation.
             answers = "\n127.0.0.1\nphablet\n22\nn\n192.0.2.15\n40\n\n"
             result = subprocess.run(install, env=env, input=answers, capture_output=True, text=True,
-                                    start_new_session=True, timeout=30)
+                                    start_new_session=True, timeout=180)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             config_path = checkout / "config/cluster.json"
             cfg = json.loads(config_path.read_text(encoding="utf-8"))
@@ -57,7 +57,7 @@ class MobileInstallationTests(unittest.TestCase):
 
             # Reinstall using the existing config without spelling out the ID again.
             subprocess.run(["bash", str(checkout / "install.sh"), "--master", "--non-interactive"],
-                           env=env, check=True, capture_output=True, timeout=30)
+                           env=env, check=True, capture_output=True, timeout=180)
             self.assertIn("--node-id node1", (unit_dir / "phonecluster-worker.service").read_text())
 
 
@@ -81,8 +81,13 @@ class MobileInstallationTests(unittest.TestCase):
             (bin_dir / "python3").unlink(missing_ok=True)
             (bin_dir / "python3").symlink_to(sys.executable)
             fakes = {
-                "pkg": f'echo "$*" >> {root}/pkg.log; case "$1 $*" in install*git*) ln -sf {shutil.which("git")} {bin_dir}/git ;; esac',
-                "dpkg-query": f'shift 2; for p; do grep -qs "install.* $p" {root}/pkg.log && echo installed; done',
+                # Like apt: refuses all work after an interrupted installation until `dpkg --configure -a` has run.
+                "pkg": f'''echo "$*" >> {root}/pkg.log
+[ ! -e {root}/interrupted ] || {{ echo "E: dpkg was interrupted" >&2; exit 100; }}
+[ ! -e {root}/offline ] || exit 100
+case "$1 $*" in install*git*) echo "$*" >> {root}/installed; ln -sf {shutil.which("git")} {bin_dir}/git ;; esac''',
+                "dpkg": f'case "$*" in *"--configure -a") rm -f {root}/interrupted ;; esac',
+                "dpkg-query": f'shift 2; for p; do grep -qs " $p" {root}/installed && echo installed; done',
                 "sshd": "exit 0", "termux-wake-lock": "exit 0", "pgrep": "exit 0",
             }
             for name, body in fakes.items():
@@ -94,13 +99,32 @@ class MobileInstallationTests(unittest.TestCase):
             env = {"HOME": str(home), "PATH": str(bin_dir), "PREFIX": str(prefix), "TERMUX_VERSION": "0.118",
                    "PHONECLUSTER_REPO_URL": f"file://{origin}", "PHONECLUSTER_NO_BOOT_SETUP": "1"}
             (root / "install.sh").write_bytes((REPO / "install.sh").read_bytes())
-            result = subprocess.run(["bash", str(root / "install.sh"), "--worker", "--non-interactive"], env=env,
-                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=60)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            def install(returncode: int, *wanted: str) -> str:
+                (root / "pkg.log").write_text("")
+                result = subprocess.run(["bash", str(root / "install.sh"), "--worker", "--non-interactive"], env=env,
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True, timeout=180)
+                self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+                self.assertEqual([line.split()[0] for line in (root / "pkg.log").read_text().splitlines()], list(wanted))
+                return result.stderr
+
+            # No internet yet: it stops and says how to go on. `pkg upgrade` fetches the package lists itself.
+            (root / "offline").touch()
+            self.assertIn("run this installer again", install(1, "upgrade"))
+            (root / "offline").unlink()
+            (root / "interrupted").touch()  # the phone went off while packages were being installed
+            install(0, "upgrade", "install")
             self.assertTrue((home / ".termux/boot/00-start-cluster.sh").is_file())
-            # `pkg upgrade` refreshes the index itself; the last script finds every package already there.
-            self.assertEqual([line.split()[0] for line in (root / "pkg.log").read_text().splitlines()],
-                             ["update", "install", "install", "upgrade"])
+            install(0, "upgrade")
+            (root / "offline").touch()  # changing a phone's role needs no internet
+            self.assertIn("setup continues", install(0, "upgrade"))
+            (root / "offline").unlink()
+            # The second script also works on its own, for example after `pc join` asked for it.
+            (root / "interrupted").touch()
+            (root / "pkg.log").write_text("")
+            subprocess.run(["bash", str(home / "phonecluster/scripts/02_termux_node_setup.sh"), "--node-id", "node1"], env=env,
+                           stdin=subprocess.DEVNULL, check=True, capture_output=True, start_new_session=True, timeout=180)
+            self.assertEqual([line.split()[0] for line in (root / "pkg.log").read_text().splitlines()], ["upgrade"])
 
 
 class SyncRolloutTests(unittest.TestCase):
@@ -125,18 +149,18 @@ class SyncRolloutTests(unittest.TestCase):
             cmd = [sys.executable, str(REPO / "phonecluster_cli.py"), "--config", str(path), "sync"]
 
             preview = subprocess.run(cmd + ["--node-id", "node1", "--dry-run", "--setup-keys"],
-                                     env=env, capture_output=True, text=True, check=True, timeout=10)
+                                     env=env, capture_output=True, text=True, check=True, timeout=180)
             self.assertIn("Would transfer code", preview.stdout)
             self.assertIn("node1", preview.stdout)
             self.assertNotIn("node2", preview.stdout)
             self.assertFalse(trace.exists())
             missing = subprocess.run(cmd + ["--node-id", "bad", "--setup-keys"],
-                                     env=env, capture_output=True, text=True, timeout=10)
+                                     env=env, capture_output=True, text=True, timeout=180)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("Unknown sync node ID", missing.stderr)
             self.assertFalse(trace.exists())
             subprocess.run(cmd + ["--node-id", "node1", "--node-id", "node1"], env=env,
-                           capture_output=True, text=True, check=True, timeout=10)
+                           capture_output=True, text=True, check=True, timeout=180)
             # One sync of node1: unpack code, read/create its TLS certificate, write config, restart.
             self.assertEqual([line.rsplit("@", 1)[-1] for line in trace.read_text().splitlines()], ["192.0.2.11"] * 4)
 
@@ -168,13 +192,13 @@ class SyncRolloutTests(unittest.TestCase):
             env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "PC_TEST_TRUNCATE": "1"}
             cmd = ["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(path),
                    "--node-id", "node1", "--remote-dir", str(remote)]
-            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("archive checksum mismatch", result.stderr)
             self.assertEqual(old_code.read_text(encoding="utf-8"), "# previous installed code\n")
             self.assertFalse(list(remote.glob(".phonecluster-sync.*")))
             env["PC_TEST_TRUNCATE"] = "0"
-            retry = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            retry = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
             self.assertEqual(retry.returncode, 0, retry.stderr)
             self.assertEqual(old_code.read_bytes(), (REPO / "phonecluster" / "__init__.py").read_bytes())
             worker_cfg = json.loads((remote / "config" / "cluster.json").read_text(encoding="utf-8"))

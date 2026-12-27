@@ -195,7 +195,7 @@ def _run_installer(fx: GitFixture, install_dir: Path, ref: str | None = None, *,
     return subprocess.run(
         ["bash", str(INSTALL_SH), "--non-interactive", "--dir", str(install_dir)],
         env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-        start_new_session=True, timeout=60,
+        start_new_session=True, timeout=180,
     )
 
 
@@ -720,7 +720,7 @@ class InstallerUpdateTests(_UpdateScenarios, unittest.TestCase):
                 self.assertIn("Invalid PHONECLUSTER_REF/--ref", proc.stderr)
         self.assertFalse(target.exists())
         missing = subprocess.run(["bash", str(INSTALL_SH), "--ref"], env=fx.env, capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, timeout=30)
+                                 stdin=subprocess.DEVNULL, start_new_session=True, timeout=180)
         self.assertEqual(missing.returncode, 2)
 
     def test_fresh_install_checks_out_the_newest_release_detached(self):

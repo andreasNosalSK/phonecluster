@@ -199,11 +199,11 @@ class TestCatalogSecureDefaults(unittest.TestCase):
             for ad_name, script in scripts.items():
                 for bad in ("", "{{secret:redis-cache}}"):
                     env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "REDIS_PASSWORD": bad}
-                    res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+                    res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=180)
                     self.assertEqual(res.returncode, 1, (ad_name, bad, res.stdout))
                     self.assertIn("refusing to expose Redis", res.stderr)
                 env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "REDIS_PASSWORD": "a" * 32}
-                res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+                res = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=180)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn(f"--requirepass {'a' * 32}", res.stdout, ad_name)
 
@@ -491,13 +491,13 @@ int main(int argc, char **argv) {
 
     def _helper(self, *args: str, extra: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["bash", str(HELPER), *args], env={**self.env, **(extra or {})}, capture_output=True, text=True, timeout=30
+            ["bash", str(HELPER), *args], env={**self.env, **(extra or {})}, capture_output=True, text=True, timeout=180
         )
 
     @staticmethod
     def _echo(host: str, port: int, payload: bytes) -> bytes:
-        with socket.create_connection((host, port), timeout=3.0) as conn:
-            conn.settimeout(3.0)
+        with socket.create_connection((host, port), timeout=20.0) as conn:
+            conn.settimeout(20.0)
             got = b""
             try:
                 conn.sendall(payload)
@@ -543,7 +543,7 @@ int main(int argc, char **argv) {
         self.assertIn("already running", again.stdout)
         stop = self._helper("llama-rpc-stop")
         self.assertEqual(stop.returncode, 0, stop.stderr)
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 20.0
         while (self._alive(rpc_pid) or self._alive(guard_pid)) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(self._alive(rpc_pid))
@@ -553,8 +553,18 @@ int main(int argc, char **argv) {
     def test_guard_exits_with_rpc_server_and_loopback_mode_skips_it(self) -> None:
         self.assertEqual(self._helper("llama-rpc-start", str(self.tmp / "llama"), str(self.port)).returncode, 0)
         fields = (self.logs / f"llama-rpc-{self.port}.pid").read_text().split()
+        guard_status = Path(f"/proc/{fields[3]}/status")
+
+        def wakeups() -> str:
+            return next(line for line in guard_status.read_text().splitlines() if line.startswith("voluntary_ctxt"))
+
+        deadline, seen, now = time.monotonic() + 15.0, "", wakeups()
+        while seen != now and time.monotonic() < deadline:  # just after the start it may still be busy
+            time.sleep(2.2)
+            seen, now = now, wakeups()
+        self.assertEqual(seen, now, "an idle guard must sleep, not look around every second")
         os.kill(int(fields[0]), 9)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while self._alive(int(fields[3])) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertFalse(self._alive(int(fields[3])), "guard must stop when rpc-server dies")
@@ -597,7 +607,7 @@ class TestMosquittoLauncher(unittest.TestCase):
         if password is not None:
             env["MQTT_PASSWORD"] = password
         return subprocess.run(
-            ["sh", str(self.LAUNCHER), str(self.conf_dir), *extra], env=env, capture_output=True, text=True, timeout=10
+            ["sh", str(self.LAUNCHER), str(self.conf_dir), *extra], env=env, capture_output=True, text=True, timeout=180
         )
 
     def _conf(self) -> str:
@@ -679,7 +689,7 @@ class TestTuyaBridgeControlAuth(unittest.TestCase):
             method=method,
         )
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
                 return resp.status
         except urllib.error.HTTPError as exc:
             exc.close()

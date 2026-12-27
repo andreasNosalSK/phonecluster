@@ -187,7 +187,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         # Live HTTP smoke test
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(watcher, api_token="watcher-test-token"))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, html_body = _http_req(f"http://127.0.0.1:{port}/")
             self.assertEqual(c1, 200)
@@ -216,7 +216,7 @@ class TestCustomEdgeServices(unittest.TestCase):
             guardian = mod.AirQualityGuardian(Path(td) / "air_quality.db")
             srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(guardian, api_token="hub-test-token"))
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             try:
                 base_ts = 1700000000.0
                 # Feed 6 nominal baseline readings -> fan duty 0%
@@ -282,7 +282,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         state = mod.VibrationAnalyzerState()
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(state, api_token="vib-test-token"))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c_post, body_p = _http_req(
                 f"http://127.0.0.1:{port}/api/ingest",
@@ -298,6 +298,31 @@ class TestCustomEdgeServices(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_canbus_signal_rules_survive_a_restart(self) -> None:
+        mod = _load_script_module("canbus_analyzer", EDGE_DIR / "canbus_analyzer.py")
+        with tempfile.TemporaryDirectory() as td:
+            file = Path(td) / "signal_rules.json"
+            first = mod.CanBusAnalyzer(rules_file=file)
+            first.register_signal({"id_hex": "123", "name": "rpm", "bit_len": 16})
+            rule = first.register_signal({"id_hex": "0x123", "name": "rpm", "bit_len": 16, "scale": 0.25, "unit": "rpm"})
+            first.register_signal({"id_hex": "7FF", "name": "temp", "signed": True})
+            written = file.stat().st_ino
+            first.register_signal(dict(rule))
+            self.assertEqual(file.stat().st_ino, written, "the same rule again needs no write")
+
+            second = mod.CanBusAnalyzer(rules_file=file)
+            self.assertEqual(second.signals, first.signals)
+            self.assertEqual(second.ingest("can0 123#A00F")["decoded"], {"rpm": 1000.0})
+            self.assertEqual([p.name for p in Path(td).iterdir()], [file.name])
+
+            file.write_text('[{"id_hex": "xyz"}, {"id_hex": "1", "name": "ok"}]', encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(list(mod.CanBusAnalyzer(rules_file=file).signals), ["001"])
+                file.write_text("half a fi", encoding="utf-8")
+                self.assertEqual(mod.CanBusAnalyzer(rules_file=file).signals, {})
+                mod.CanBusAnalyzer(rules_file=Path(td) / "gone" / "x.json").register_signal(rule)
+            self.assertEqual(out.getvalue().count("WARN"), 3)
 
     def test_canbus_analyzer_candump_bitfield_decoding_and_ring_buffer(self) -> None:
         mod = _load_script_module("canbus_analyzer", EDGE_DIR / "canbus_analyzer.py")
@@ -321,7 +346,7 @@ class TestCustomEdgeServices(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(analyzer))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, txt1 = _http_req(f"http://127.0.0.1:{port}/api/frames")
             self.assertEqual(c1, 200)
@@ -365,7 +390,7 @@ class TestCustomEdgeServices(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, html_txt = _http_req(f"http://127.0.0.1:{port}/")
             self.assertEqual(c1, 200)
@@ -389,7 +414,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "reliability_tmr_mc.py"), "--lambda-rate", "0.0005", "--hours", "500", "--trials", "3000", "--seed", "7"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_tmr.returncode, 0, p_tmr.stderr)
         tmr_data = json.loads(p_tmr.stdout)
@@ -402,13 +427,13 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "discrete_event_queue.py"), "--arrival-rate", "4.0", "--service-rate", "2.5", "--servers", "2", "--customers", "2000", "--seed", "9"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         p_q3 = subprocess.run(
             [sys.executable, str(SIM_DIR / "discrete_event_queue.py"), "--arrival-rate", "4.0", "--service-rate", "2.5", "--servers", "3", "--customers", "2000", "--seed", "9"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_q2.returncode, 0, p_q2.stderr)
         self.assertEqual(p_q3.returncode, 0, p_q3.stderr)
@@ -422,7 +447,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
             [sys.executable, str(SIM_DIR / "solar_microgrid_sweep.py"), "--solar-kwp", "6.0", "--battery-kwh", "10.0"],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=180,
         )
         self.assertEqual(p_sol.returncode, 0, p_sol.stderr)
         sol = json.loads(p_sol.stdout)
@@ -490,7 +515,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
                 enable_ingress=False,
             )
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             try:
                 hdrs = build_auth_headers(token)
                 code, raw = _http_req(f"http://127.0.0.1:{port}/api/apps/catalog?category=embedded", headers=hdrs)

@@ -19,6 +19,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Sequence
 
+from . import leftovers
 from .alerts import AlertManager
 from .apps import AppManager
 from .appsecrets import app_tokens_env, mqtt_client_env
@@ -480,6 +481,7 @@ class MasterController:
         # Only the long-running Master daemon (the dashboard) acts on failover and backup schedules;
         # short-lived CLI processes that also poll health must never start moving apps.
         self.reliability_daemon = False
+        self._sweeps = leftovers.DailySweep()
         self.phone_sensors = PhoneSensorManager(self)
         self.secrets_store = EncryptedSecretsStore(Path.home() / ".phonecluster")
         self.cron = ClusterCronScheduler(
@@ -782,6 +784,15 @@ class MasterController:
             "active": [],
             "recent": [],
         }
+
+    def sweep_leftovers(self) -> int:
+        """Remove files that this Master, or a command, had not finished writing when it was stopped."""
+        try:
+            return (leftovers.sweep(self.app_backups.config_path().parent) + leftovers.sweep(self.alerts.state_dir)
+                    + self.app_backups.sweep_leftovers())
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not look for leftover files: %s", exc)
+            return 0
 
     def poll_health_and_jobs(self) -> tuple[list[NodeSnapshot], list[dict[str, Any]]]:
         """Poll health and jobs across all configured nodes in parallel, preserving config ordering."""
@@ -2338,6 +2349,8 @@ class MasterController:
                 LOG.warning("Offsite copy tick error: %s", exc)
             if self._battery_ingress_manager is not None:
                 self._battery_ingress_manager.check_certificates_daily()
+            if self._sweeps.due():
+                threading.Thread(target=self.sweep_leftovers, name="leftovers", daemon=True).start()
         try:
             if any(
                 snap.online and isinstance(snap.health, dict) and snap.health.get("needs_secret_hydration")

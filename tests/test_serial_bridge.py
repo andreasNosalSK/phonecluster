@@ -27,7 +27,7 @@ from free_ports import free_port as _free_port  # noqa: E402
 BY_ID = "usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_1234-if00-port0"
 
 
-def _wait(pred, timeout: float = 10.0) -> bool:
+def _wait(pred, timeout: float = 60.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if pred():
@@ -36,7 +36,7 @@ def _wait(pred, timeout: float = 10.0) -> bool:
     return pred()
 
 
-def _recv_exact(sock: socket.socket, n: int, timeout: float = 10.0) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, timeout: float = 60.0) -> bytes:
     sock.settimeout(timeout)
     out = b""
     while len(out) < n:
@@ -47,7 +47,7 @@ def _recv_exact(sock: socket.socket, n: int, timeout: float = 10.0) -> bytes:
     return out
 
 
-def _read_fd_exact(fd: int, n: int, timeout: float = 10.0) -> bytes:
+def _read_fd_exact(fd: int, n: int, timeout: float = 60.0) -> bytes:
     out = b""
     deadline = time.monotonic() + timeout
     while len(out) < n and time.monotonic() < deadline:

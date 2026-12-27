@@ -56,7 +56,7 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=5.0) as resp:
+        with opener.open(req, timeout=20.0) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -409,8 +409,8 @@ class TestLiveHttpDualPlaneFailover(unittest.TestCase):
         usb_port = usb_srv.server_address[1]
         wifi_port = wifi_srv.server_address[1]
 
-        usb_thread = threading.Thread(target=usb_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        wifi_thread = threading.Thread(target=wifi_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        usb_thread = threading.Thread(target=usb_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        wifi_thread = threading.Thread(target=wifi_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         usb_thread.start()
         wifi_thread.start()
         usb_stopped = False
@@ -497,7 +497,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
                 enable_transport_prober=False,
             )
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:
@@ -529,7 +529,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
                 )
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with self.assertRaises(urllib.error.HTTPError) as cm:
-                    opener.open(req, timeout=5.0)
+                    opener.open(req, timeout=20.0)
                 try:
                     self.assertEqual(cm.exception.code, 415)
                 finally:
@@ -745,7 +745,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
             ["bash", str(script), "phone-setup", "1", "--iface", "lo", "--dual-plane", "--dry-run"],
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=180,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("rp_filter=2", res.stdout)

@@ -56,7 +56,7 @@ class TestSyncConnections(unittest.TestCase):
         env = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}", "TMPDIR": str(root / tmp_name),
                "PC_TEST_ROOT": str(root), "PC_TEST_FAIL": fail_at}
         res = subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
-                              "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+                              "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=180)
         calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
         self.assertEqual(list((root / tmp_name).iterdir()), [], "temporary files or sockets were left behind")
         return res.returncode, calls
@@ -157,7 +157,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
 
     def _sync(self, count: int, phones: dict[str, str] | None = None) -> tuple[int, list[str], str]:
         proc = self._start(count, phones or {})
-        out, err = proc.communicate(timeout=60)
+        out, err = proc.communicate(timeout=180)
         self.assertEqual(list((self.root / "t").iterdir()), [], "temporary files or sockets were left behind")
         return proc.returncode, [ln for ln in out.splitlines() if ln.startswith(("===", "restarted"))], err
 
@@ -215,7 +215,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         for count in (1, 2):
             with self.subTest(phones=count):
                 proc = self._start(count, {"192.0.2.20": "controls the terminal"})
-                out, err = proc.communicate(timeout=60)
+                out, err = proc.communicate(timeout=180)
                 for text in (out, err):
                     self.assertIn("before", text)
                     self.assertIn("after", text)
@@ -233,7 +233,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
                 time.sleep(0.02)
             for sock in socks:
                 sock.unlink()
-            proc.communicate(timeout=60)
+            proc.communicate(timeout=180)
 
     def test_an_interrupted_sync_closes_every_connection(self) -> None:
         proc = self._start(3, dict.fromkeys(("192.0.2.20", "192.0.2.21", "192.0.2.22"), "hang"))
@@ -241,7 +241,7 @@ class TestSeveralPhonesAtOnce(unittest.TestCase):
         while len(list((self.root / "t").glob("pcs.*/[0-9]"))) < 3 and time.monotonic() < end:
             time.sleep(0.02)
         proc.send_signal(signal.SIGTERM)
-        proc.communicate(timeout=30)
+        proc.communicate(timeout=180)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(sum(not c["host"] for c in self._calls()), 3)
         self.assertEqual(list((self.root / "t").iterdir()), [])
@@ -281,11 +281,12 @@ class TestPhoneWithAFullDisk(unittest.TestCase):
 
     def _sync(self) -> subprocess.CompletedProcess:
         cfg = self.root / "cluster.json"
+        cfg.unlink(missing_ok=True)
         save_config(create_default_config(master_host="192.0.2.10", worker_hosts=["192.0.2.11"]), cfg)
         env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                "TMPDIR": str(self.root / "t"), "PC_TEST_ROOT": str(self.root)}
         return subprocess.run(["bash", str(REPO / "scripts" / "03_sync_cluster.sh"), "--config", str(cfg),
-                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=60)
+                               "--skip-node", "node0"], env=env, capture_output=True, text=True, timeout=180)
 
     def test_the_running_version_stays_whole_when_the_new_one_does_not_fit(self) -> None:
         real_tar = shutil.which("tar")
@@ -311,6 +312,23 @@ sys.exit("tar: phonecluster/worker.py: Cannot write: No space left on device")
             self.assertEqual((self.code / name).read_bytes(), (REPO / name).read_bytes(), name)
             self.assertEqual((self.code / name).stat().st_mode & 0o111, (REPO / name).stat().st_mode & 0o111, name)
         self.assertEqual((self.code / "phonecluster" / "mine.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [])
+
+    def test_only_files_that_differ_are_written_again(self) -> None:
+        self.assertEqual(self._sync().returncode, 0)
+        worker, cli_file, script = (self.code / n for n in ("phonecluster/worker.py", "phonecluster_cli.py", "scripts/build_deb.sh"))
+        before = {p: p.stat().st_ino for p in self.code.rglob("*") if p.is_file() and p.parent.name != "config"}
+        self.assertEqual(self._sync().returncode, 0)
+        self.assertEqual({p: p.stat().st_ino for p in before}, before)
+        data = worker.read_bytes()
+        worker.write_bytes(b"#" + data[1:-1] + b"#")  # damaged, but as long as before
+        cli_file.unlink()
+        script.chmod(0o600)
+        self.assertEqual(self._sync().returncode, 0)
+        self.assertEqual(worker.read_bytes(), data)
+        self.assertEqual(cli_file.read_bytes(), (REPO / "phonecluster_cli.py").read_bytes())
+        self.assertTrue(script.stat().st_mode & 0o100)
+        self.assertEqual({p for p in before if p.stat().st_ino != before[p]} - {cli_file}, {worker, script})
         self.assertEqual(list(self.code.glob(".phonecluster-sync*")), [])
 
 

@@ -112,9 +112,9 @@ class TestBundledServiceWriteAuth(_ServiceCase):
                 srv = mod.AirQualityTcpServer(hub, "127.0.0.1", 0, api_token=token)
                 srv.start()
                 self.addCleanup(srv.stop)
-                with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=5.0) as conn:
+                with socket.create_connection(("127.0.0.1", srv.bound_port), timeout=20.0) as conn:
                     conn.sendall(script)
-                    conn.settimeout(3.0)
+                    conn.settimeout(20.0)
                     raw = b""
                     while raw.count(b"\n") < script.count(b"\n"):
                         chunk = conn.recv(65536)
@@ -222,7 +222,7 @@ class TestTemplatesCallProtectedEndpoints(unittest.TestCase):
         env.update(PHONECLUSTER_SERVICES=self.services, PHONECLUSTER_PREV_STDOUT="{}")
         if with_tokens:
             env["PHONECLUSTER_APP_TOKENS"] = json.dumps({"canbus-automotive-lab": "can-tok", "vibration-fft-analyzer": "vib-tok"})
-        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True, timeout=180)
 
     def _commands(self) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -400,7 +400,7 @@ class _LauncherCase(unittest.TestCase):
         path = EDGE_DIR / script
         with path.open(encoding="utf-8") as fh:
             shell = "bash" if "bash" in fh.readline() else "sh"
-        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=20)
+        return subprocess.run([shell, str(path), *args], env=full, capture_output=True, text=True, timeout=180)
 
 
 class TestGo2rtcLauncher(_LauncherCase):
@@ -508,11 +508,11 @@ class TestForgejoLauncher(_LauncherCase):
         }
 
     def _wait_for(self, needle: str) -> str:
-        for _ in range(50):
+        for _ in range(3000):
             text = self.log.read_text(encoding="utf-8") if self.log.exists() else ""
             if needle in text:
                 return text
-            threading.Event().wait(0.1)
+            threading.Event().wait(0.02)
         self.fail(f"{needle!r} never appeared in {self.log}")
 
     def test_hands_over_to_the_image_and_creates_the_admin(self) -> None:
@@ -558,7 +558,7 @@ class TestUptimeKumaLauncher(_LauncherCase):
         self.assertIn(js.strip(), launcher)  # an apostrophe in the JS would end the shell quote early
         node = shutil.which("node")
         if node:
-            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=20)
+            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=180)
             self.assertEqual(chk.returncode, 0, chk.stderr)
         self.assertIn('socket.emit("needSetup"', js)
         self.assertIn('socket.emit("setup", user, pass', js)

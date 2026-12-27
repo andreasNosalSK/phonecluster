@@ -21999,6 +21999,9 @@ def serve_dashboard(
     force_require_auth: bool = False,
 ) -> None:
     """Start the Master Phone's accessible btop Web Control Center."""
+    from .log_cap import cap_own_log
+
+    cap_own_log()  # on a phone the boot script sends all output to one file
     server = DashboardHTTPServer(
         (bind_host, port),
         controller,

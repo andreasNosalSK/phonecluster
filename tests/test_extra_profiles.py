@@ -188,7 +188,7 @@ GAMING_APPS: dict[str, tuple[str, ...]] = {
     "steam-black-mesa": (),
     "steam-dst": (),
     "steam-scp-sl": (),
-    "steam-project-zomboid": (),
+    "steam-project-zomboid": ("ZOMBOID_ADMIN_PASSWORD",),
     "steam-7dtd": (),
     "steam-necesse": (),
     "steam-css": (),
@@ -370,7 +370,7 @@ class TestSteamcmdWineLauncher(unittest.TestCase):
             "STEAM_SERVER_BIN": "TheForestDedicatedServer.exe",
             "STEAM_SERVER_ARGS": "-batchmode -nographics -nosteamclient",
         }
-        return subprocess.run(["sh", str(WINE_LAUNCHER)], env={**base, **env}, capture_output=True, text=True, timeout=30)
+        return subprocess.run(["sh", str(WINE_LAUNCHER)], env={**base, **env}, capture_output=True, text=True, timeout=180)
 
     def test_script_pins_checksum_and_uses_windows_wine_xvfb(self) -> None:
         env = _raw("steam-the-forest")["env_defaults"]

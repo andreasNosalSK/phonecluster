@@ -23,7 +23,7 @@ WITH_COMPUTE=0
 WITH_SERVICE=0
 NON_INTERACTIVE=0
 DIR_EXPLICIT=0
-TERMUX_INDEX_FRESH=0
+TERMUX_PACKAGES_READY=0
 INSTALL_DIR="${PHONECLUSTER_DIR:-${HOME}/phonecluster}"
 REPO_URL="${PHONECLUSTER_REPO_URL:-https://github.com/andreasNosalSK/phonecluster.git}"
 RELEASE_REF="${PHONECLUSTER_REF:-}"
@@ -478,6 +478,44 @@ if [[ "${INSTALL_DIR}" == *$'\n'* || "${INSTALL_DIR}" == *'"'* || "${INSTALL_DIR
   exit 2
 fi
 
+# Termux: one upgrade, which also fetches the package lists, and then one install of what is missing. Every start of
+# `pkg` tests mirrors, and installing before upgrading can leave programs that do not fit their libraries.
+TERMUX_PACKAGES=(openssh termux-api python jq tmux git openssl-tool)
+if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
+  TERMUX_PACKAGES+=(clang cmake make distcc openmpi htop)
+fi
+
+termux_has_packages() {
+  local installed
+  installed="$(dpkg-query -W -f='${db:Status-Status}\n' "${TERMUX_PACKAGES[@]}" 2>/dev/null | grep -cx installed || true)"
+  [[ "${installed}" -eq "${#TERMUX_PACKAGES[@]}" ]]
+}
+
+termux_packages() {
+  local opts=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Get::Fix-Broken=true)
+  [[ "${TERMUX_PACKAGES_READY}" -eq 0 ]] || return 0
+  export DEBIAN_FRONTEND=noninteractive
+  echo "[1/4] Updating Termux and installing packages (${TERMUX_PACKAGES[*]})..."
+  echo "  The first time this takes several minutes. Keep Termux open and the phone on its charger."
+  # No input for these: with `curl ... | bash` it would be the rest of this script.
+  # If the phone went off while packages were being installed, apt refuses all work until this has run.
+  dpkg --force-confdef --force-confold --configure -a < /dev/null || true
+  if ! pkg upgrade "${opts[@]}" < /dev/null; then
+    if ! termux_has_packages; then
+      echo "Error: the Termux packages could not be updated. Check the internet connection, then run this installer again:" >&2
+      echo "  it continues where it stopped. If it fails again, choose another server with: termux-change-repo" >&2
+      exit 1
+    fi
+    echo "Warning: Termux was not updated (no internet?). Everything needed is installed, so the setup continues." >&2
+  fi
+  if ! termux_has_packages && ! pkg install "${opts[@]}" "${TERMUX_PACKAGES[@]}" < /dev/null; then
+    echo "Error: not all Termux packages could be installed. Check the internet connection and the free storage, then" >&2
+    echo "  run this installer again: it continues where it stopped." >&2
+    exit 1
+  fi
+  TERMUX_PACKAGES_READY=1
+}
+
 if [[ -d "${INSTALL_DIR}/.git" && ! -e "${INSTALL_DIR}/.git/index" ]] && command -v git >/dev/null 2>&1; then
   echo "An earlier installation in ${INSTALL_DIR} was not finished. Continuing it..."
   if ! pc_valid_repo_url "${REPO_URL}"; then
@@ -514,10 +552,7 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
   fi
   if ! command -v git >/dev/null 2>&1; then
     if [[ "${IS_TERMUX}" -eq 1 ]]; then
-      echo "Installing git in Termux..."
-      DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" && \
-        DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" git
-      TERMUX_INDEX_FRESH=1
+      termux_packages  # git is one of them
     else
       echo "Error: 'git' is required to download PhoneCluster from ${REPO_URL}." >&2
       exit 1
@@ -534,7 +569,10 @@ elif [[ ! -f "${INSTALL_DIR}/phonecluster_cli.py" ]]; then
     -c core.fsmonitor=false \
     -c protocol.ext.allow=never \
     -c transfer.fsckObjects=true \
-    clone --no-checkout -- "${REPO_URL}" "${INSTALL_DIR}"
+    clone --no-checkout -- "${REPO_URL}" "${INSTALL_DIR}" || {
+      echo "Error: PhoneCluster could not be downloaded. Check the internet connection and run this installer again." >&2
+      exit 1
+    }
   if ! pc_checkout_release fresh; then
     if [[ "${CLONE_MADE_DIR}" -eq 1 ]]; then
       rm -rf -- "${INSTALL_DIR}"
@@ -634,15 +672,7 @@ pc_guard_master_overwrite
 
 # 1. Install OS packages cleanly
 if [[ "${IS_TERMUX}" -eq 1 ]]; then
-  echo "[1/4] Installing Termux packages (openssh, termux-api, python, jq, tmux, git, openssl-tool)..."
-  if [[ "${TERMUX_INDEX_FRESH}" -eq 0 ]]; then
-    DEBIAN_FRONTEND=noninteractive pkg update -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
-  fi
-  DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" openssh termux-api python jq tmux git openssl-tool
-  if [[ "${WITH_COMPUTE}" -eq 1 ]]; then
-    echo "[1b/4] Installing native ARM64 compute & compiler tools..."
-    DEBIAN_FRONTEND=noninteractive pkg install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" clang cmake make distcc openmpi htop
-  fi
+  termux_packages
 else
   echo "[1/4] Checking Python 3..."
   if ! command -v python3 >/dev/null 2>&1; then
@@ -806,6 +836,7 @@ elif [[ "${IS_TERMUX}" -eq 1 && "${ROLE}" != "cli-only" && -n "${ROLE}" ]]; then
   EXTRA_ARGS=(--node-id "${NODE_ID}" --repo-dir "${INSTALL_DIR}")
   [[ "${ROLE}" == "master" ]] && EXTRA_ARGS+=(--master)
   [[ "${WITH_COMPUTE}" -eq 1 ]] && EXTRA_ARGS+=(--with-compute)
+  export PHONECLUSTER_PACKAGES_READY=1  # no second upgrade; an older script ignores this
   if [[ "${NON_INTERACTIVE}" -eq 1 ]]; then
     bash "${INSTALL_DIR}/scripts/02_termux_node_setup.sh" "${EXTRA_ARGS[@]}" < /dev/null
   elif has_tty; then

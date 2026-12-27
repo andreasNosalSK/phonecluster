@@ -235,7 +235,7 @@ class ReleaseScriptTests(_Fixture):
     def release(self, *args: str) -> subprocess.CompletedProcess:
         env = dict(self.fx.env, PHONECLUSTER_RELEASE_TEST_CMD="echo tests-ran")
         return subprocess.run(["bash", str(RELEASE_SH), *args], cwd=self.fx.upstream, env=env,
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
 
     def test_release_bumps_tests_commits_and_creates_a_verified_signed_tag_without_pushing(self):
         proc = self.release("0.2.0")
@@ -285,7 +285,7 @@ class ReleaseScriptTests(_Fixture):
 
         failing = dict(self.fx.env, PHONECLUSTER_RELEASE_TEST_CMD="exit 3")
         proc = subprocess.run(["bash", str(RELEASE_SH), "0.2.0"], cwd=self.fx.upstream, env=failing,
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("tests failed", proc.stderr)
         self.assertEqual(self.fx.git(self.fx.upstream, "tag", "--list"), "")

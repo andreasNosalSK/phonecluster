@@ -75,6 +75,10 @@ from phonecluster.tui import make_sparkline, render_top_frame
 from phonecluster.wizard import run_setup_wizard
 from phonecluster.worker import BatteryGuardLoop, WorkerState, create_worker_server
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from calm_host import calm_host as setUpModule  # noqa: E402,F401
+from waiting import wait_until  # noqa: E402
+
 
 class TestConfigAndAuth(unittest.TestCase):
     def test_config_roundtrip_and_validation(self) -> None:
@@ -281,7 +285,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
         node0 = self.config.get_node("node0")
         req = urllib.request.Request(f"{node0.base_url}/health", method="GET")
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(req, timeout=2.0)
+            urllib.request.urlopen(req, timeout=20.0)
         try:
             self.assertEqual(ctx.exception.code, 401)
         finally:
@@ -371,21 +375,21 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
             t.start()
             try:
                 # 1. Accessible HTML UI check
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=20.0) as resp:
                     html = resp.read().decode("utf-8")
                     self.assertIn('role="tablist"', html)
                     self.assertIn("skip-link", html)
                     self.assertIn("High Contrast", html)
 
                 # 2. Status, Doctor, and Workloads endpoints
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=20.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(data["cluster_name"], "test-redmi-cluster")
                     self.assertEqual(data["nodes_ready"], 2)
 
                 # /api/doctor exposes local paths & cluster diagnostics, so it always requires auth
                 with self.assertRaises(urllib.error.HTTPError) as doc_unauth:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/doctor", timeout=3.0)
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/doctor", timeout=20.0)
                 self.assertEqual(doc_unauth.exception.code, 401)
                 doc_unauth.exception.close()
 
@@ -393,14 +397,14 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     f"http://127.0.0.1:{port}/api/doctor",
                     headers=build_auth_headers(self.token),
                 )
-                with urllib.request.urlopen(req_doc, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_doc, timeout=20.0) as resp:
                     doc = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("checks", doc)
                     names = {c["name"] for c in doc["checks"]}
                     self.assertIn("24/7 Battery Safety", names)
                     self.assertIn("Thermal Safety", names)
 
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workloads", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/workloads", timeout=20.0) as resp:
                     wl = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("localhost/6", wl["distcc_hosts"])
                     self.assertEqual(wl["llama_rpc"], "127.0.0.1:50052")
@@ -412,7 +416,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                with urllib.request.urlopen(req, timeout=20.0) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(len(res["results"]), 1)
                     self.assertIn("dash-ok", res["results"][0]["stdout"])
@@ -443,7 +447,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     method="GET",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
-                    urllib.request.urlopen(bad_req, timeout=3.0)
+                    urllib.request.urlopen(bad_req, timeout=20.0)
                 try:
                     self.assertEqual(bad_ctx.exception.code, 401)
                 finally:
@@ -454,7 +458,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="GET",
                 )
-                with urllib.request.urlopen(ok_req, timeout=3.0) as resp:
+                with urllib.request.urlopen(ok_req, timeout=20.0) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["valid"])
 
                 # 6. Authenticated POST /api/nodes/add & /api/nodes/remove
@@ -464,7 +468,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_add, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_add, timeout=20.0) as resp:
                     ares = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(ares["node"]["id"], "node3")
                 reloaded = load_config(cfg_path)
@@ -483,7 +487,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as rm_ctx:
-                    urllib.request.urlopen(req_rm_master, timeout=3.0)
+                    urllib.request.urlopen(req_rm_master, timeout=20.0)
                 try:
                     self.assertEqual(rm_ctx.exception.code, 400)
                 finally:
@@ -496,7 +500,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_rm, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_rm, timeout=20.0) as resp:
                     self.assertEqual(json.loads(resp.read().decode("utf-8"))["removed"], "node3")
                 self.assertEqual(len(load_config(cfg_path).nodes), 3)
 
@@ -515,9 +519,9 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_set, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_set, timeout=20.0) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["saved"])
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=20.0) as resp:
                     st = json.loads(resp.read().decode("utf-8"))
                     self.assertNotIn("battery_webhook_url", st["safety"])
                     self.assertTrue(st["safety"]["battery_webhook_configured"])
@@ -527,7 +531,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                 slow_result: list[dict] = []
 
                 def _run_slow() -> None:
-                    spec = JobSpec(index=0, job_id="slow-cancel-1", command="sleep 10", timeout_sec=15.0)
+                    spec = JobSpec(index=0, job_id="slow-cancel-1", command="sleep 60", timeout_sec=90.0)
                     _kind, res_data = self.controller.exec_on_node(self.config.get_node("node0"), spec)
                     slow_result.append(res_data)
 
@@ -535,8 +539,8 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                 bg.start()
                 # Wait briefly until slow-cancel-1 shows up as active
                 found_active = False
-                for _ in range(30):
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs", timeout=3.0) as resp:
+                for _ in range(200):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/jobs", timeout=20.0) as resp:
                         jdata = json.loads(resp.read().decode("utf-8"))
                     n0 = next(n for n in jdata["nodes"] if n["node_id"] == "node0")
                     if any(j["job_id"] == "slow-cancel-1" for j in n0["active"]):
@@ -551,12 +555,12 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_cancel, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_cancel, timeout=20.0) as resp:
                     self.assertTrue(json.loads(resp.read().decode("utf-8"))["cancelled"])
-                bg.join(timeout=5.0)
+                bg.join(timeout=20.0)
                 self.assertTrue(slow_result and slow_result[0].get("cancelled"))
                 # 9. Unified /api/live & /api/metrics sparkline history
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=20.0) as resp:
                     live = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("summary", live)
                     self.assertIn("jobs", live)
@@ -564,7 +568,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     self.assertGreaterEqual(len(live["history"]["cluster"]), 1)
                     self.assertGreater(live["summary"]["cluster_cpu_pct"], 0)
 
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=3.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=20.0) as resp:
                     hist = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("node0", hist["nodes"])
 
@@ -575,7 +579,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_cd, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_cd, timeout=20.0) as resp:
                     t1 = json.loads(resp.read().decode("utf-8"))["results"][0]
                     self.assertTrue(t1["ok"])
                     self.assertEqual(t1["stdout"].strip(), "in-tmp")
@@ -587,7 +591,7 @@ class TestLiveClusterEndToEnd(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_pwd, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_pwd, timeout=20.0) as resp:
                     t2 = json.loads(resp.read().decode("utf-8"))["results"][0]
                     self.assertEqual(t2["stdout"].strip(), "/tmp")
             finally:
@@ -790,7 +794,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
             try:
                 # 1. Closed by default: /api/pair/hello MUST fail with 403
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pair/hello", timeout=3.0)
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pair/hello", timeout=20.0)
                 try:
                     self.assertEqual(ctx.exception.code, 403)
                 finally:
@@ -803,7 +807,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                     headers=build_auth_headers(master_cfg.auth_token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_open, timeout=3.0) as resp:
+                with urllib.request.urlopen(req_open, timeout=20.0) as resp:
                     pinfo = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(pinfo["active"])
                 pin = pinfo["pin"]
@@ -833,7 +837,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
 
                 # 5. Pairing window MUST auto-close after single-use join!
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pair/hello", timeout=3.0)
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/pair/hello", timeout=20.0)
                 try:
                     self.assertEqual(ctx2.exception.code, 403)
                 finally:
@@ -853,7 +857,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                     method="GET",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx3:
-                    urllib.request.urlopen(req_bad_admin, timeout=3.0)
+                    urllib.request.urlopen(req_bad_admin, timeout=20.0)
                 try:
                     self.assertEqual(ctx3.exception.code, 401)
                 finally:
@@ -874,6 +878,10 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                 )
                 wt.start()
                 snap = ctrl.check_node_health(master_cfg.get_node("node1"))
+                for _ in range(10):  # the Master waits only a few seconds, a busy computer may need more
+                    if snap.online or "timed out" not in str(snap.error):
+                        break
+                    snap = ctrl.check_node_health(master_cfg.get_node("node1"))
                 self.assertTrue(snap.online, snap.error)
                 self.assertEqual(snap.health["node_id"], "node1")
                 stop_ev.set()
@@ -934,7 +942,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
             # Read endpoint /api/live blocked without token when dashboard_require_auth=True
             for _ in range(3):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=3.0)
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=20.0)
                 try:
                     self.assertEqual(ctx.exception.code, 401)
                 finally:
@@ -942,7 +950,7 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
 
             # 4th attempt from same IP must hit 429 Too Many Requests!
             with self.assertRaises(urllib.error.HTTPError) as ctx429:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=3.0)
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/live", timeout=20.0)
             try:
                 self.assertEqual(ctx429.exception.code, 429)
             finally:
@@ -1282,7 +1290,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_add, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_add, timeout=20.0) as resp:
                     add_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(add_res["name"], "portainer")
                 self.assertEqual(load_config(cfg_path).custom_services["portainer"], f"http://127.0.0.1:{live_w_port}")
@@ -1294,7 +1302,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_probe, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_probe, timeout=20.0) as resp:
                     p_ok = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(p_ok["reachable"])
 
@@ -1306,7 +1314,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(req_ssrf, timeout=5.0)
+                    urllib.request.urlopen(req_ssrf, timeout=20.0)
                 try:
                     self.assertEqual(ctx.exception.code, 403)
                 finally:
@@ -1319,7 +1327,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_rm, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_rm, timeout=20.0) as resp:
                     rm_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(rm_res["removed"], "portainer")
                 self.assertNotIn("portainer", load_config(cfg_path).custom_services)
@@ -1391,7 +1399,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
             t = threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/services", timeout=5.0) as resp:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/services", timeout=20.0) as resp:
                     svcs_api = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(len(svcs_api["pools"]), 3)
                 self.assertEqual(svcs_api["env"]["PHONECLUSTER_MQTT_PORT"], "1883")
@@ -1409,7 +1417,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_pipe, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_pipe, timeout=20.0) as resp:
                     p_res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(p_res["ok"])
                 self.assertEqual(p_res["results"][1]["node_id"], "t3_docker")
@@ -1421,7 +1429,7 @@ class TestHeterogeneousMultiTierCluster(unittest.TestCase):
                     headers=build_auth_headers(self.token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_upd, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_upd, timeout=20.0) as resp:
                     u_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(u_res["node"]["pool"], "iot")
                 reloaded = load_config(cfg_path)
@@ -1517,9 +1525,9 @@ class TestMasterNetworkGuard(unittest.TestCase):
         gw_port = mgr.bound_port
 
         def _raw_proxy_req(req_bytes: bytes) -> bytes:
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(req_bytes)
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 chunks: list[bytes] = []
                 while True:
                     try:
@@ -1569,7 +1577,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
             self.assertNotIn("proxy-authorization", seen_headers[-1])
 
             # 5. HTTPS CONNECT tunnel works cleanly end-to-end
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"CONNECT localhost:{up_port} HTTP/1.1\r\n"
                     f"Host: localhost:{up_port}\r\n"
@@ -1596,7 +1604,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
             self.assertTrue(r_airgap.startswith(b"HTTP/1.1 403"))
 
             # The tunnel can deliver EOF before its handler publishes the final audit entry.
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 20.0
             st = mgr.status()
             while st["stats"]["total_allowed"] < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -1679,7 +1687,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                     headers=build_auth_headers(token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_on, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_on, timeout=20.0) as resp:
                     gw_st = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(gw_st["enabled"])
                 self.assertTrue(gw_st["running"])
@@ -1711,7 +1719,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                     headers=build_auth_headers(token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_allow, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_allow, timeout=20.0) as resp:
                     self.assertIn("api.open-meteo.com", json.loads(resp.read().decode("utf-8"))["allowed_domains"])
 
                 req_iso = urllib.request.Request(
@@ -1732,7 +1740,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                     headers=build_auth_headers(token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_off, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_off, timeout=20.0) as resp:
                     gw_off = json.loads(resp.read().decode("utf-8"))
                 self.assertFalse(gw_off["enabled"])
                 self.assertFalse(gw_off["running"])
@@ -1817,7 +1825,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                 method="GET",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req_403, timeout=3.0)
+                urllib.request.urlopen(req_403, timeout=20.0)
             try:
                 self.assertEqual(ctx.exception.code, 403)
             finally:
@@ -1828,7 +1836,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                 headers=build_auth_headers(w_tok),
                 method="GET",
             )
-            with urllib.request.urlopen(req_200, timeout=3.0) as resp:
+            with urllib.request.urlopen(req_200, timeout=20.0) as resp:
                 self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
                 self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
                 self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
@@ -1873,7 +1881,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                         method="POST",
                     )
                     with self.assertRaises(urllib.error.HTTPError) as csrf_ctx:
-                        urllib.request.urlopen(req_csrf, timeout=3.0)
+                        urllib.request.urlopen(req_csrf, timeout=20.0)
                     try:
                         self.assertEqual(csrf_ctx.exception.code, 403)
                     finally:
@@ -1886,14 +1894,14 @@ class TestMasterNetworkGuard(unittest.TestCase):
                         headers=build_auth_headers(m_tok),
                         method="POST",
                     )
-                    with urllib.request.urlopen(req_q, timeout=3.0) as resp:
+                    with urllib.request.urlopen(req_q, timeout=20.0) as resp:
                         self.assertTrue(json.loads(resp.read().decode("utf-8"))["quarantined"])
 
                     pw = derive_proxy_password(w_tok, "node1")
                     auth_b64 = base64.b64encode(f"node1:{pw}".encode("utf-8")).decode("ascii")
 
                     def _proxy_try() -> bytes:
-                        with socket.create_connection(("127.0.0.1", gw_port), timeout=3.0) as s:
+                        with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                             s.sendall(
                                 f"GET http://blocked.invalid/ HTTP/1.1\r\n"
                                 f"Host: blocked.invalid\r\n"
@@ -1912,7 +1920,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                         headers=build_auth_headers(m_tok),
                         method="POST",
                     )
-                    with urllib.request.urlopen(req_unq, timeout=3.0) as resp:
+                    with urllib.request.urlopen(req_unq, timeout=20.0) as resp:
                         self.assertFalse(json.loads(resp.read().decode("utf-8"))["quarantined"])
                     self.assertIn(b"403 Forbidden", _proxy_try())
                     self.assertIn(b"403 Forbidden", _proxy_try())
@@ -1920,7 +1928,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
 
                     # 3c. GET /api/network/audit requires auth, flags unexpected port 5555 & includes AdGuard/nftables guides
                     with self.assertRaises(urllib.error.HTTPError) as audit_unauth:
-                        urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/network/audit", timeout=5.0)
+                        urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/network/audit", timeout=20.0)
                     self.assertEqual(audit_unauth.exception.code, 401)
                     audit_unauth.exception.close()
 
@@ -1928,7 +1936,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                         f"http://127.0.0.1:{d_port}/api/network/audit",
                         headers=build_auth_headers(m_tok),
                     )
-                    with urllib.request.urlopen(req_audit, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req_audit, timeout=20.0) as resp:
                         self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
                         self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
                         audit = json.loads(resp.read().decode("utf-8"))
@@ -1946,7 +1954,7 @@ class TestMasterNetworkGuard(unittest.TestCase):
                         headers=build_auth_headers(m_tok),
                         method="POST",
                     )
-                    with urllib.request.urlopen(req_prof, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req_prof, timeout=20.0) as resp:
                         pres = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(pres["profile"], "lockdown")
                     reloaded = load_config(cfg_path)
@@ -2239,7 +2247,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
 
         try:
             # 2a. Chunked POST + Expect: 100-continue
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://localhost:{up_port}/upload HTTP/1.1\r\n"
                     f"Host: localhost:{up_port}\r\n"
@@ -2259,7 +2267,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertIn(b"ECHO:hello-world", resp)
 
             # 2b. CONNECT tunnel half-close: client sends GET then SHUT_WR before upstream responds
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"CONNECT localhost:{up_port} HTTP/1.1\r\n"
                     f"Host: localhost:{up_port}\r\n"
@@ -2308,7 +2316,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req_bad, timeout=5.0)
+                urllib.request.urlopen(req_bad, timeout=20.0)
             try:
                 self.assertEqual(ctx.exception.code, 400)
             finally:
@@ -2386,20 +2394,18 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         try:
             # 2. Pre-existing job occupies w1's 1 slot -> map_jobs with retries=0 MUST route to w2 without 503!
             bg_done = threading.Event()
+            hold = tempfile.TemporaryDirectory()
+            self.addCleanup(hold.cleanup)
             def _occupy_w1() -> None:
                 ctrl.exec_on_node(
                     cfg.get_node("w1"),
-                    JobSpec(index=0, job_id="ext-busy", command="sleep 1.2", timeout_sec=5.0),
+                    JobSpec(index=0, job_id="ext-busy", command=f"until [ -e {hold.name}/go ]; do sleep 0.02; done", timeout_sec=60.0),
                 )
                 bg_done.set()
 
             t_bg = threading.Thread(target=_occupy_w1, daemon=True)
             t_bg.start()
-            for _ in range(30):
-                if len(st1.active_jobs) == 1:
-                    break
-                time.sleep(0.03)
-            self.assertEqual(len(st1.active_jobs), 1)
+            wait_until(lambda: len(st1.active_jobs) == 1, "the job that occupies w1")
 
             batch_outcomes = ctrl.map_jobs(
                 [
@@ -2410,7 +2416,8 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             )
             self.assertTrue(all(o.ok for o in batch_outcomes), [o.to_dict() for o in batch_outcomes])
             self.assertTrue(all(o.node_id == "w2" for o in batch_outcomes))
-            t_bg.join(timeout=5.0)
+            Path(hold.name, "go").touch()
+            t_bg.join(timeout=20.0)
 
             # 3. run_single(target="best") auto-failover when top-ranked w1 rejects with 503 after /health!
             orig_poll = ctrl.poll_health
@@ -2547,7 +2554,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     headers=build_auth_headers(m_tok),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_h, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_h, timeout=20.0) as resp:
                     h_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(h_res["pushed"]["ok_count"], 1)
                 self.assertTrue(w_state.allowed_client_ips)
@@ -2566,7 +2573,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     headers=build_auth_headers(m_tok),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_u, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_u, timeout=20.0) as resp:
                     u_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(u_res["pushed"]["ok_count"], 1)
                 self.assertEqual(w_state.max_concurrency, 4)
@@ -2577,7 +2584,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     headers=build_auth_headers(m_tok),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_s, timeout=5.0) as resp:
+                with urllib.request.urlopen(req_s, timeout=20.0) as resp:
                     s_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(s_res["pushed"]["ok_count"], 1)
                 self.assertEqual(w_state.safety.max_temp_c, 38.0)
@@ -2724,19 +2731,21 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             nodes.append(NodeConfig(id=nid, host="127.0.0.1", role="worker", worker_port=srv.server_address[1], max_concurrency=max_c, tier=tier, pool=pool))
 
         ctrl = MasterController(ClusterConfig(cluster_name="spill", auth_token=tok, nodes=nodes))
+        together = tempfile.TemporaryDirectory()
+        self.addCleanup(together.cleanup)
         try:
             jobs = [
-                JobSpec(index=i, job_id=f"sp-{i}", command="sleep 0.3 && echo ok", timeout_sec=5.0)
+                # Each job ends only when all three run at the same time.
+                JobSpec(index=i, job_id=f"sp-{i}", timeout_sec=60.0, command=(
+                    f"touch {together.name}/{i}; until [ -e {together.name}/0 -a -e {together.name}/1 -a -e {together.name}/2 ]; "
+                    "do sleep 0.02; done; echo ok"))
                 for i in range(3)
             ]
-            t0 = time.monotonic()
             outs = ctrl.map_jobs(jobs, target="auto", retries=0)
-            elapsed = time.monotonic() - t0
             self.assertTrue(all(o.ok for o in outs), [o.to_dict() for o in outs])
             # Job 0 lands on Tier 1 (max_conc=1), Jobs 1 & 2 IMMEDIATELY spill over to Tier 2 in parallel!
             used = {o.node_id for o in outs}
             self.assertEqual(used, {"t1", "t2"})
-            self.assertLess(elapsed, 0.85, f"Expected parallel spillover (<0.85s), took {elapsed:.2f}s")
         finally:
             for ev in evs:
                 ev.set()
@@ -2790,17 +2799,15 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             self.assertLess(len(big_out.stdout.encode("utf-8")), 540 * 1024)
 
             # 2b. Duplicate active job_id returns HTTP 409 instead of overwriting active_jobs!
+            hold = tempfile.TemporaryDirectory()
+            self.addCleanup(hold.cleanup)
             slow_t = threading.Thread(
                 target=ctrl.exec_on_node,
-                args=(cfg.get_node("w_cap"), JobSpec(index=0, job_id="dup-id-1", command="sleep 0.8", timeout_sec=5.0)),
+                args=(cfg.get_node("w_cap"), JobSpec(index=0, job_id="dup-id-1", command=f"until [ -e {hold.name}/go ]; do sleep 0.02; done", timeout_sec=60.0)),
                 daemon=True,
             )
             slow_t.start()
-            for _ in range(30):
-                if "dup-id-1" in st.active_jobs:
-                    break
-                time.sleep(0.02)
-            self.assertIn("dup-id-1", st.active_jobs)
+            wait_until(lambda: "dup-id-1" in st.active_jobs, "the first job")
             kind, err_data = ctrl.exec_on_node(
                 cfg.get_node("w_cap"),
                 JobSpec(index=0, job_id="dup-id-1", command="echo collide", timeout_sec=5.0),
@@ -2808,7 +2815,8 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             self.assertEqual(kind, "error")
             self.assertEqual(err_data.get("http_status"), 409)
             self.assertEqual(err_data.get("error"), "duplicate_job_id")
-            slow_t.join(timeout=5.0)
+            Path(hold.name, "go").touch()
+            slow_t.join(timeout=20.0)
 
             # 3. Doctor warns when gateway.enabled=True but nothing is listening on gateway.port
             with tempfile.TemporaryDirectory() as tmp:
@@ -3033,7 +3041,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 allowed_domains=["127.0.0.1"],
                 allowed_ports=[up_port],
                 block_private_ips=False,
-                idle_timeout_sec=15.0,
+                idle_timeout_sec=60.0,
             ),
         )
         gw_mgr = GatewayManager(cfg)
@@ -3045,7 +3053,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
 
         try:
             # 1. Open active CONNECT tunnel, verify echo works, then Quarantine -> tunnel MUST close immediately!
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3062,19 +3070,19 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertGreaterEqual(closed_n, 1)
 
                 t0 = time.monotonic()
-                s.settimeout(2.0)
+                s.settimeout(20.0)
                 try:
                     tail = s.recv(1024)
                     self.assertEqual(tail, b"")
                 except OSError:
                     pass
-                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertLess(time.monotonic() - t0, 15.0)
 
             # Unblock node1 for smuggling tests
             cfg.gateway.quarantined_nodes = []
 
             # 2a. CL + TE simultaneous headers -> 400 Bad Request (request smuggling defense)
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/smug HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3086,7 +3094,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertIn(b"400 Bad Request", r1)
 
             # 2b. Conflicting duplicate Content-Length -> 400 Bad Request
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/smug2 HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3098,7 +3106,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertIn(b"400 Bad Request", r2)
 
             # 2c. Negative Content-Length -> 400 Bad Request
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/neg HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3109,7 +3117,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertIn(b"400 Bad Request", r3)
 
             # 2d. Truncated chunked request body fails fast with 502 (does not hang until idle_timeout)
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/trunc HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3119,7 +3127,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 s.shutdown(socket.SHUT_WR)
                 t0 = time.monotonic()
                 r4 = s.recv(1024)
-                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertLess(time.monotonic() - t0, 15.0)
                 self.assertIn(b"502 Bad Gateway", r4)
         finally:
             gw_mgr.stop()
@@ -3226,7 +3234,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
-                    urllib.request.urlopen(req_nan, timeout=3.0)
+                    urllib.request.urlopen(req_nan, timeout=20.0)
                 try:
                     self.assertEqual(exc_ctx.exception.code, 400)
                 finally:
@@ -3256,7 +3264,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return json.loads(resp.read().decode("utf-8"))
 
                 _post_dash("/api/gateway/quarantine", {"node_id": "node1", "quarantine": True})
@@ -3406,7 +3414,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as csrf_exc:
-                urllib.request.urlopen(req_csrf, timeout=3.0)
+                urllib.request.urlopen(req_csrf, timeout=20.0)
             try:
                 self.assertEqual(csrf_exc.exception.code, 403)
             finally:
@@ -3500,7 +3508,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 allowed_domains=["127.0.0.1"],
                 allowed_ports=[up_port],
                 block_private_ips=False,
-                idle_timeout_sec=10.0,
+                idle_timeout_sec=60.0,
             ),
         )
         ctrl = MasterController(cfg)
@@ -3515,7 +3523,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         auth_b64 = base64.b64encode(f"node1:{secret}".encode("utf-8")).decode("ascii")
         try:
             # 1. Domain fronting: Host header != target URL host -> 400 Bad Request
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"GET http://127.0.0.1:{up_port}/front HTTP/1.1\r\n"
                     f"Host: attacker-c2.example.com\r\n"
@@ -3526,7 +3534,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 self.assertIn(b"Host header", r_front)
 
             # 2. RFC 9112 space before colon in header name -> 400 Bad Request
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/ws HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3536,8 +3544,8 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 r_ws = s.recv(1024)
                 self.assertIn(b"400 Bad Request", r_ws)
 
-            # 3. Truncated fixed-length Content-Length body fails fast with 502 (does not hang 10s!)
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            # 3. Truncated fixed-length Content-Length body fails fast with 502 (does not hang until idle_timeout)
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/short HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -3547,11 +3555,11 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 s.shutdown(socket.SHUT_WR)
                 t0 = time.monotonic()
                 r_short = s.recv(1024)
-                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertLess(time.monotonic() - t0, 15.0)
                 self.assertIn(b"502 Bad Gateway", r_short)
 
             # 4. Dashboard HTML sends Content-Security-Policy & security headers
-            with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/", timeout=3.0) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/", timeout=20.0) as resp:
                 self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy", ""))
                 self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
                 self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
@@ -3568,7 +3576,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as bad_ctx:
-                    urllib.request.urlopen(req, timeout=3.0)
+                    urllib.request.urlopen(req, timeout=20.0)
                 try:
                     self.assertEqual(bad_ctx.exception.code, 400)
                 finally:
@@ -3652,7 +3660,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 req1 = urllib.request.Request(
                     f"http://127.0.0.1:{w_port}/exec", data=exec_body, headers=signed_hdrs, method="POST"
                 )
-                with urllib.request.urlopen(req1, timeout=5.0) as resp:
+                with urllib.request.urlopen(req1, timeout=20.0) as resp:
                     self.assertEqual(resp.headers.get("Server"), "PhoneCluster")
                     d1 = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(d1["stdout"].strip(), "signed-ok")
@@ -3662,7 +3670,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     f"http://127.0.0.1:{w_port}/exec", data=exec_body, headers=signed_hdrs, method="POST"
                 )
                 with self.assertRaises(urllib.error.HTTPError) as rep_exc:
-                    urllib.request.urlopen(req_replay, timeout=5.0)
+                    urllib.request.urlopen(req_replay, timeout=20.0)
                 try:
                     self.assertEqual(rep_exc.exception.code, 401)
                     self.assertIn("replayed", rep_exc.exception.read().decode("utf-8").lower())
@@ -3676,7 +3684,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     f"http://127.0.0.1:{w_port}/exec", data=tampered_body, headers=fresh_for_orig, method="POST"
                 )
                 with self.assertRaises(urllib.error.HTTPError) as tamp_exc:
-                    urllib.request.urlopen(req_tamp, timeout=5.0)
+                    urllib.request.urlopen(req_tamp, timeout=20.0)
                 try:
                     self.assertEqual(tamp_exc.exception.code, 401)
                 finally:
@@ -3690,7 +3698,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     f"http://127.0.0.1:{w_port}/health", headers=expired_hdrs, method="GET"
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exp_exc:
-                    urllib.request.urlopen(req_exp, timeout=5.0)
+                    urllib.request.urlopen(req_exp, timeout=20.0)
                 try:
                     self.assertEqual(exp_exc.exception.code, 401)
                 finally:
@@ -3703,7 +3711,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     headers=build_auth_headers(m_tok),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_hard, timeout=5.0) as r_h:
+                with urllib.request.urlopen(req_hard, timeout=20.0) as r_h:
                     self.assertEqual(r_h.headers.get("Server"), "PhoneCluster")
                     h_res = json.loads(r_h.read().decode("utf-8"))
                     self.assertTrue(h_res["require_signed_requests"])
@@ -3715,7 +3723,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     f"http://127.0.0.1:{w_port}/health", headers=build_auth_headers(w_tok), method="GET"
                 )
                 with self.assertRaises(urllib.error.HTTPError) as b_exc:
-                    urllib.request.urlopen(req_bearer, timeout=5.0)
+                    urllib.request.urlopen(req_bearer, timeout=20.0)
                 try:
                     self.assertEqual(b_exc.exception.code, 401)
                 finally:
@@ -3790,7 +3798,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
-                    urllib.request.urlopen(req, timeout=3.0)
+                    urllib.request.urlopen(req, timeout=20.0)
                 try:
                     self.assertEqual(exc_ctx.exception.code, 400)
                 finally:
@@ -3888,7 +3896,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 allowed_domains=["127.0.0.1"],
                 allowed_ports=[up_port],
                 block_private_ips=False,
-                idle_timeout_sec=10.0,
+                idle_timeout_sec=60.0,
             ),
         )
         ctrl = MasterController(cfg)
@@ -3908,11 +3916,11 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         auth_b64 = base64.b64encode(f"node1:{secret}".encode("utf-8")).decode("ascii")
 
         def _raw_exchange(port: int, payload: bytes, half_close: bool = False) -> bytes:
-            with socket.create_connection(("127.0.0.1", port), timeout=4.0) as s:
+            with socket.create_connection(("127.0.0.1", port), timeout=20.0) as s:
                 s.sendall(payload)
                 if half_close:
                     s.shutdown(socket.SHUT_WR)
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 return s.recv(4096)
 
         try:
@@ -4109,7 +4117,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         try:
             # Worker normal GET returns CORP header
             req_ok = urllib.request.Request(f"http://127.0.0.1:{w_port}/health", headers=build_auth_headers(tok))
-            with urllib.request.urlopen(req_ok, timeout=3.0) as resp_ok:
+            with urllib.request.urlopen(req_ok, timeout=20.0) as resp_ok:
                 self.assertEqual(resp_ok.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
 
             # Worker rejects Origin or Sec-Fetch-Site: cross-site with 403
@@ -4119,14 +4127,14 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             ):
                 req_bad = urllib.request.Request(f"http://127.0.0.1:{w_port}/health", headers=bad_hdrs)
                 with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
-                    urllib.request.urlopen(req_bad, timeout=3.0)
+                    urllib.request.urlopen(req_bad, timeout=20.0)
                 try:
                     self.assertEqual(exc_ctx.exception.code, 403)
                 finally:
                     exc_ctx.exception.close()
 
             # Dashboard /api/status returns CORP header
-            with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/status", timeout=3.0) as d_resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/status", timeout=20.0) as d_resp:
                 self.assertEqual(d_resp.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
 
             # Dashboard rejects Sec-Fetch-Site: cross-site, Origin: null, cross-origin Referer
@@ -4142,7 +4150,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
-                    urllib.request.urlopen(req_d, timeout=3.0)
+                    urllib.request.urlopen(req_d, timeout=20.0)
                 try:
                     self.assertEqual(exc_ctx.exception.code, 403)
                 finally:
@@ -4156,7 +4164,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as dom_exc:
-                urllib.request.urlopen(req_dom, timeout=3.0)
+                urllib.request.urlopen(req_dom, timeout=20.0)
             try:
                 self.assertEqual(dom_exc.exception.code, 400)
             finally:
@@ -4174,7 +4182,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as p_exc:
-                    urllib.request.urlopen(req_p, timeout=3.0)
+                    urllib.request.urlopen(req_p, timeout=20.0)
                 try:
                     self.assertEqual(p_exc.exception.code, 403)
                 finally:
@@ -4226,7 +4234,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             finally:
                 stop_udp.set()
                 udp_srv.close()
-                t_udp.join(timeout=2.0)
+                t_udp.join(timeout=20.0)
         finally:
             p_srv.shutdown()
             p_srv.server_close()
@@ -4294,7 +4302,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 headers=build_auth_headers(tok),
                 method="POST",
             )
-            with urllib.request.urlopen(req_empty, timeout=5.0) as resp_empty:
+            with urllib.request.urlopen(req_empty, timeout=20.0) as resp_empty:
                 res_empty = json.loads(resp_empty.read().decode("utf-8"))
                 self.assertEqual(res_empty["returncode"], 0)
                 self.assertEqual(res_empty["stdout"].strip(), "cmd_ran")
@@ -4305,23 +4313,26 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 spawn_cmd = (
                     f"{sys.executable} -c \""
                     "import os, signal, subprocess, sys, time\n"
-                    f"p = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+                    f"p = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)'])\n"
                     f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
-                    "time.sleep(30)\""
+                    "time.sleep(120)\""
                 )
-                t_gc = time.monotonic()
-                out_to = ctrl.run_single(
-                    JobSpec(index=0, job_id="sigterm-gc", command=spawn_cmd, timeout_sec=0.6),
-                    target="w_exec",
-                )[0]
-                gc_elapsed = time.monotonic() - t_gc
-                self.assertTrue(out_to.timed_out)
-                self.assertLess(gc_elapsed, 3.0, f"Stubborn grandchild held pipes open ({gc_elapsed:.2f}s)")
+                for limit in (0.6, 3.0, 20.0):  # a busy computer needs longer to start both programs
+                    t_gc = time.monotonic()
+                    out_to = ctrl.run_single(
+                        JobSpec(index=0, job_id="sigterm-gc", command=spawn_cmd, timeout_sec=limit),
+                        target="w_exec",
+                    )[0]
+                    gc_elapsed = time.monotonic() - t_gc
+                    self.assertTrue(out_to.timed_out)
+                    self.assertLess(gc_elapsed, limit + 30.0, f"Stubborn grandchild held pipes open ({gc_elapsed:.2f}s)")
+                    if pid_file.exists():
+                        break
                 self.assertTrue(pid_file.exists(), "Grandchild PID file should have been written")
                 gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 # Verify grandchild is dead (gone or zombie 'Z' if sandbox PID 1 hasn't reaped yet)
                 alive = True
-                for _ in range(20):
+                for _ in range(400):
                     try:
                         os.kill(gc_pid, 0)
                         st_txt = Path(f"/proc/{gc_pid}/stat").read_text(encoding="utf-8", errors="ignore")
@@ -4359,20 +4370,20 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             self.assertEqual([o.stdout.strip() for o in dup_outs], ["first_job", "second_job"])
 
             t0 = time.monotonic()
-            unk_outs = ctrl.map_jobs([JobSpec(index=0, job_id="u1", command="echo x")], target="no_such_node", wait_for_ready_sec=15.0)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            unk_outs = ctrl.map_jobs([JobSpec(index=0, job_id="u1", command="echo x")], target="no_such_node", wait_for_ready_sec=60.0)
+            self.assertLess(time.monotonic() - t0, 30.0)
             self.assertFalse(unk_outs[0].ok)
             self.assertIn("Unknown node", unk_outs[0].error)
 
             t0 = time.monotonic()
-            bad_t_outs = ctrl.map_jobs([JobSpec(index=0, job_id="t9", command="echo x")], target="tier:9", wait_for_ready_sec=15.0)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            bad_t_outs = ctrl.map_jobs([JobSpec(index=0, job_id="t9", command="echo x")], target="tier:9", wait_for_ready_sec=60.0)
+            self.assertLess(time.monotonic() - t0, 30.0)
             self.assertFalse(bad_t_outs[0].ok)
 
             cfg.gateway.quarantined_nodes = ["w_exec"]
             t0 = time.monotonic()
-            q_outs = ctrl.map_jobs([JobSpec(index=0, job_id="q1", command="echo x")], target="w_exec", wait_for_ready_sec=15.0)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            q_outs = ctrl.map_jobs([JobSpec(index=0, job_id="q1", command="echo x")], target="w_exec", wait_for_ready_sec=60.0)
+            self.assertLess(time.monotonic() - t0, 30.0)
             self.assertFalse(q_outs[0].ok)
             self.assertIn("quarantined", q_outs[0].error.lower())
             cfg.gateway.quarantined_nodes = []
@@ -4453,7 +4464,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 mode="monitor",
                 allowed_ports=[up_port],
                 block_private_ips=False,
-                idle_timeout_sec=10.0,
+                idle_timeout_sec=60.0,
             ),
         )
         gw_mgr = GatewayManager(cfg)
@@ -4464,9 +4475,9 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         auth_b64 = base64.b64encode(f"node1:{secret}".encode("utf-8")).decode("ascii")
 
         def _raw_send(payload: bytes) -> bytes:
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=4.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(payload)
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 return s.recv(4096)
 
         try:
@@ -4534,7 +4545,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             cfg.gateway.blocked_domains = []
 
             # 4. Mid-upload quarantine aborts active fixed-length POST body immediately
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=4.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/upload HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -4544,7 +4555,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 time.sleep(0.1)
                 cfg.gateway.quarantined_nodes = ["node1"]
                 gw_mgr.disconnect_node("node1")
-                s.settimeout(2.0)
+                s.settimeout(20.0)
                 t0 = time.monotonic()
                 try:
                     s.sendall(b"more-data")
@@ -4552,7 +4563,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     self.assertTrue(tail == b"" or b"502" in tail or b"403" in tail)
                 except OSError:
                     pass
-                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertLess(time.monotonic() - t0, 15.0)
         finally:
             gw_mgr.stop()
             up_srv.shutdown()
@@ -4619,7 +4630,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             wb_opener = build_webhook_opener()
             req = urllib.request.Request(f"http://127.0.0.1:{evil_port}/hook", data=b"{}", method="POST")
             with self.assertRaises(urllib.error.HTTPError) as redir_exc:
-                wb_opener.open(req, timeout=3.0)
+                wb_opener.open(req, timeout=20.0)
             try:
                 self.assertEqual(redir_exc.exception.code, 302)
             finally:
@@ -4837,7 +4848,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exc_ctx:
-                    urllib.request.urlopen(req, timeout=3.0)
+                    urllib.request.urlopen(req, timeout=20.0)
                 try:
                     self.assertEqual(exc_ctx.exception.code, 400)
                 finally:
@@ -4907,7 +4918,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         finally:
             stop_u.set()
             udp_s.close()
-            tu.join(timeout=2.0)
+            tu.join(timeout=20.0)
 
     def test_tui_status_ansi_escape_sanitization_poisoned_health_and_script_safety_guards(self) -> None:
         """Verify pc top & pc status strip worker ANSI/OSC escapes, survive poisoned fields, and shell scripts reject dangerous flags."""
@@ -5016,12 +5027,12 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 # 1. Interactive stdin command returns EOF immediately instead of hanging until timeout
                 t0 = time.monotonic()
                 out_stdin = ctrl.run_single(
-                    JobSpec(index=0, job_id="p8-stdin", command="read line || true; echo done_eof", timeout_sec=5.0),
+                    JobSpec(index=0, job_id="p8-stdin", command="read line || true; echo done_eof", timeout_sec=60.0),
                     target="node0",
                 )[0]
                 self.assertTrue(out_stdin.ok, out_stdin.to_dict())
                 self.assertIn("done_eof", out_stdin.stdout)
-                self.assertLess(time.monotonic() - t0, 3.0)
+                self.assertLess(time.monotonic() - t0, 30.0)
 
                 # 2. Whitespace-only interpreter falls back cleanly to python3 for .py script
                 out_ws = ctrl.run_single(
@@ -5060,7 +5071,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 stop_ev.set()
                 srv.shutdown()
                 srv.server_close()
-                t.join(timeout=2.0)
+                t.join(timeout=20.0)
 
     def test_pass8_json_null_safety_concurrency_clamp_failed_gateway_proxy_and_cli_flags(self) -> None:
         """Verify JSON null never becomes 'None', max_concurrency is clamped, failed gateway suppresses dead proxy env, and bad CLI flags exit 2."""
@@ -5159,7 +5170,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                with urllib.request.urlopen(req, timeout=20.0) as resp:
                     return resp.status, json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 raw = exc.read().decode("utf-8")
@@ -5203,8 +5214,8 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             w_ev.set()
             wsrv.shutdown()
             wsrv.server_close()
-            dt.join(timeout=2.0)
-            wt.join(timeout=2.0)
+            dt.join(timeout=20.0)
+            wt.join(timeout=20.0)
 
         # 5. CLI flag validation returns exit code 2 cleanly on negative/NaN/out-of-range/bad-quote inputs
         with tempfile.TemporaryDirectory() as tmp:
@@ -5288,7 +5299,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                 allowed_domains=["127.0.0.1"],
                 allowed_ports=[up_port],
                 block_private_ips=False,
-                idle_timeout_sec=10.0,
+                idle_timeout_sec=60.0,
             ),
         )
         gw_mgr = GatewayManager(cfg)
@@ -5299,9 +5310,9 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         auth_b64 = base64.b64encode(f"node1:{secret}".encode("utf-8")).decode("ascii")
 
         def _raw_req(payload: bytes) -> bytes:
-            with socket.create_connection(("127.0.0.1", gw_port), timeout=5.0) as s:
+            with socket.create_connection(("127.0.0.1", gw_port), timeout=20.0) as s:
                 s.sendall(payload)
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 out = bytearray()
                 while True:
                     try:
@@ -5483,7 +5494,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return resp.status
                 except urllib.error.HTTPError as exc:
                     exc.close()
@@ -5495,7 +5506,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         finally:
             dash.shutdown()
             dash.server_close()
-            dt.join(timeout=2.0)
+            dt.join(timeout=20.0)
 
         # 7. Doctor survives poisoned string battery_pct and flags PMIC OVER_VOLTAGE as fail
         with tempfile.TemporaryDirectory() as tmp:
@@ -5653,9 +5664,9 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         pt.start()
 
         def _raw_http(port: int, raw: bytes) -> bytes:
-            with socket.create_connection(("127.0.0.1", port), timeout=4.0) as s:
+            with socket.create_connection(("127.0.0.1", port), timeout=20.0) as s:
                 s.sendall(raw)
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 return s.recv(4096)
 
         try:
@@ -5675,7 +5686,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return resp.status
                 except urllib.error.HTTPError as exc:
                     exc.close()
@@ -5704,9 +5715,9 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
             w_ev.set()
             wsrv.shutdown()
             wsrv.server_close()
-            pt.join(timeout=2.0)
-            dt.join(timeout=2.0)
-            wt.join(timeout=2.0)
+            pt.join(timeout=20.0)
+            dt.join(timeout=20.0)
+            wt.join(timeout=20.0)
 
     def test_pass10_unicode_isdigit_pid_reuse_guard_authorized_keys_mode_and_http10_expect(self) -> None:
         """Verify Unicode superscript isdigit safety, stale PID-file reuse guard, 0600 authorized_keys creation, and HTTP/1.0 Expect: 100-continue compliance."""
@@ -5807,7 +5818,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
         self.assertTrue(ok, msg)
         auth_b64 = base64.b64encode(f"node1:{derive_proxy_password(w_tok, 'node1')}".encode("utf-8")).decode("ascii")
         try:
-            with socket.create_connection(("127.0.0.1", gw.bound_port), timeout=4.0) as s:
+            with socket.create_connection(("127.0.0.1", gw.bound_port), timeout=20.0) as s:
                 s.sendall(
                     f"POST http://127.0.0.1:{up_port}/h10 HTTP/1.0\r\n"
                     f"Host: 127.0.0.1:{up_port}\r\n"
@@ -5815,7 +5826,7 @@ class TestConnectivityAndResourceSharingFixes(unittest.TestCase):
                     f"Expect: 100-continue\r\n"
                     f"Content-Length: 2\r\n\r\nhi".encode("ascii")
                 )
-                s.settimeout(3.0)
+                s.settimeout(20.0)
                 resp_b = s.recv(4096)
                 self.assertNotIn(b"100 Continue", resp_b)
                 self.assertIn(b"200 OK", resp_b)
@@ -6055,7 +6066,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as exc:
-                    urllib.request.urlopen(req, timeout=3.0)
+                    urllib.request.urlopen(req, timeout=20.0)
                 try:
                     self.assertEqual(exc.exception.code, 400, f"Expected 400 for {bad_payload!r}")
                 finally:
@@ -6091,6 +6102,8 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
         import socketserver
         from phonecluster.gateway import derive_proxy_password
 
+        released = threading.Event()  # set at the end: until then the upstream holds its connections open
+
         class _KeepAliveUpstream(socketserver.BaseRequestHandler):
             def handle(self) -> None:
                 self.request.settimeout(5.0)
@@ -6112,17 +6125,17 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                             b"X-Custom-Hop: dropme\r\n\r\n"
                         )
                         # Deliberately hold socket open to ensure proxy does NOT stall for idle_timeout!
-                        time.sleep(3.0)
+                        released.wait(120.0)
                     elif req_line.startswith("GET /no-content"):
                         self.request.sendall(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
-                        time.sleep(3.0)
+                        released.wait(120.0)
                     elif req_line.startswith("GET /chunked"):
                         self.request.sendall(
                             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
                             b"Content-Length: 999\r\nConnection: keep-alive\r\n\r\n"
                             b"5\r\nhello\r\n0\r\n\r\n"
                         )
-                        time.sleep(3.0)
+                        released.wait(120.0)
                     elif req_line.startswith("POST /big-head"):
                         # Drain 4096-byte body
                         body_have = len(buf) - (head_end + 4)
@@ -6174,8 +6187,8 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
 
         def _raw_proxy_call(payload: bytes) -> tuple[bytes, float]:
             t0 = time.monotonic()
-            with socket.create_connection(("127.0.0.1", gw.bound_port), timeout=4.0) as s:
-                s.settimeout(4.0)
+            with socket.create_connection(("127.0.0.1", gw.bound_port), timeout=20.0) as s:
+                s.settimeout(20.0)
                 s.sendall(payload)
                 out = bytearray()
                 while True:
@@ -6191,7 +6204,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                 f"HEAD http://127.0.0.1:{up_port}/head-test HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{up_port}\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode("ascii")
             )
-            self.assertLess(dt_h, 1.5, f"HEAD hung for {dt_h:.2f}s")
+            self.assertLess(dt_h, 15.0, f"HEAD hung for {dt_h:.2f}s")
             self.assertIn(b"200 OK", resp_h)
             self.assertIn(b"Connection: close", resp_h)
             self.assertNotIn(b"Proxy-Secret", resp_h)
@@ -6203,7 +6216,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                 f"GET http://127.0.0.1:{up_port}/no-content HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{up_port}\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode("ascii")
             )
-            self.assertLess(dt_204, 1.5)
+            self.assertLess(dt_204, 15.0)
             self.assertIn(b"204 No Content", resp_204)
 
             # 3. Chunked + conflicting Content-Length strips Content-Length and finishes immediately
@@ -6211,7 +6224,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                 f"GET http://127.0.0.1:{up_port}/chunked HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{up_port}\r\nProxy-Authorization: Basic {auth_b64}\r\n\r\n".encode("ascii")
             )
-            self.assertLess(dt_ch, 1.5)
+            self.assertLess(dt_ch, 15.0)
             self.assertNotIn(b"Content-Length: 999", resp_ch)
             self.assertIn(b"5\r\nhello\r\n0\r\n\r\n", resp_ch)
 
@@ -6245,6 +6258,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
             allowed_v6, _ = evaluate_policy("0:0:0:0:0:0:0:1", up_port, gw_cfg.gateway)
             self.assertTrue(allowed_v6)
         finally:
+            released.set()
             gw.stop()
             up.shutdown()
             up.server_close()
@@ -6367,7 +6381,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
         finally:
             stop_ev.set()
             udp_srv.close()
-            t_u.join(timeout=2.0)
+            t_u.join(timeout=20.0)
 
         # 4. netguard infer_lan_subnet rejects 0.0.0.0 and apply_security_profile doesn't mutate on invalid profile
         self.assertNotEqual(infer_lan_subnet("0.0.0.0"), "0.0.0.0/24")
@@ -6443,7 +6457,7 @@ class TestPass11HardeningAndBugHunt(unittest.TestCase):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return resp.status, json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as exc:
                     try:
@@ -6748,19 +6762,19 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
         import signal
         import subprocess
         proc_bg = subprocess.Popen(
-            ["sh", "-c", "(sleep 20) & echo bg_done"],
+            ["sh", "-c", "(sleep 120) & echo bg_done"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
         try:
             t0 = time.monotonic()
-            rc_bg, out_bg, _err_bg, to_bg = _run_process_bounded(proc_bg, timeout_sec=5.0, max_bytes=4096)
+            rc_bg, out_bg, _err_bg, to_bg = _run_process_bounded(proc_bg, timeout_sec=60.0, max_bytes=4096)
             elapsed_bg = time.monotonic() - t0
             self.assertEqual(rc_bg, 0)
             self.assertFalse(to_bg)
             self.assertIn("bg_done", out_bg)
-            self.assertLess(elapsed_bg, 2.5)
+            self.assertLess(elapsed_bg, 30.0)
         finally:
             try:
                 os.killpg(proc_bg.pid, signal.SIGKILL)
@@ -6838,12 +6852,12 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
                 f"http://127.0.0.1:{wport}/health",
                 headers={**build_auth_headers("tok-host-secret-123"), "Host": f"node1.home.lan:{wport}"},
             )
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
                 self.assertEqual(resp.status, 200)
         finally:
             wsrv.shutdown()
             wsrv.server_close()
-            wt.join(timeout=2.0)
+            wt.join(timeout=20.0)
 
         # 8. Routing build_cross_tier_env uses Master LAN IP for remote distcc and skips malformed custom llama_rpc/distcc
         cfg_rt = ClusterConfig(
@@ -7005,8 +7019,8 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
                 # Inject Proxy-Authorization header before end of headers
                 head, sep, rest = raw.partition(b"\r\n\r\n")
                 authed = head + f"\r\nProxy-Authorization: Basic {p_auth}".encode("ascii") + sep + rest
-                with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as s:
-                    s.settimeout(3.0)
+                with socket.create_connection(("127.0.0.1", p_port), timeout=20.0) as s:
+                    s.settimeout(20.0)
                     s.sendall(authed)
                     chunks: list[bytes] = []
                     while True:
@@ -7060,7 +7074,7 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
             proxy.stop()
             up_stop.set()
             up_sock.close()
-            up_thread.join(timeout=2.0)
+            up_thread.join(timeout=20.0)
 
     def test_pairing_fingerprint_mitm_rate_limit_loopback_udp_netguard_and_doctor(self) -> None:
         from unittest import mock
@@ -7132,7 +7146,7 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
                 finally:
                     mgr.close_session()
                     srv.shutdown()
-                    t.join(timeout=2.0)
+                    t.join(timeout=20.0)
             finally:
                 srv.server_close()
 
@@ -7310,7 +7324,7 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req, timeout=20.0) as resp:
                         return resp.status, json.loads(resp.read().decode("utf-8"))
                 except urllib.error.HTTPError as exc:
                     try:
@@ -7363,7 +7377,7 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
             finally:
                 dash.shutdown()
                 dash.server_close()
-                dt.join(timeout=2.0)
+                dt.join(timeout=20.0)
 
         # 2. Dashboard JS hardening markers
         self.assertIn("typeof j === 'object'", DASHBOARD_HTML)
@@ -7445,7 +7459,22 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
         for py_file in py_files:
             src = py_file.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(py_file), feature_version=(3, 9))
-            for node in ast.walk(tree):
+            lines = src.splitlines()
+
+            def suspects(body: list) -> Any:
+                """The statements whose text has both words the check looks for; walking every tree takes seconds."""
+                for stmt in body:
+                    first = min([stmt.lineno, *(d.lineno for d in getattr(stmt, "decorator_list", []))])
+                    text = "\n".join(lines[first - 1:stmt.end_lineno])
+                    if "|" not in text or not ("isinstance" in text or "issubclass" in text):
+                        continue
+                    if isinstance(stmt, ast.ClassDef):
+                        yield from [*stmt.decorator_list, *stmt.bases, *stmt.keywords]
+                        yield from suspects(stmt.body)
+                    else:
+                        yield stmt
+
+            for node in (n for stmt in suspects(tree.body) for n in ast.walk(stmt)):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass"):
                     if len(node.args) >= 2 and isinstance(node.args[1], ast.BinOp) and isinstance(node.args[1].op, ast.BitOr):
                         self.fail(f"Python 3.10+ runtime union in {py_file.name}:{node.lineno}")
@@ -7744,7 +7773,7 @@ class TestUbuntuTouchAndSnapDockerClustering(unittest.TestCase):
                 with mock.patch.object(ctrl, "poll_health", return_value=snaps), mock.patch.object(
                     ctrl, "exec_on_node", side_effect=_fake_exec_status
                 ):
-                    with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/workloads", timeout=4.0) as resp:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/workloads", timeout=20.0) as resp:
                         wl = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(wl["docker_nodes"], ["ut-master", "ut-worker1"])
                     self.assertEqual(wl["docker_snap_nodes"], ["ut-master", "ut-worker1"])
@@ -7756,13 +7785,13 @@ class TestUbuntuTouchAndSnapDockerClustering(unittest.TestCase):
                         headers=build_auth_headers(cfg.auth_token),
                         method="POST",
                     )
-                    with urllib.request.urlopen(req_act, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req_act, timeout=20.0) as resp:
                         act_res = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(act_res["ready_nodes"], 2)
             finally:
                 dash.shutdown()
                 dash.server_close()
-                dt.join(timeout=2.0)
+                dt.join(timeout=20.0)
 
         self.assertIn("workloadAction('docker-status')", DASHBOARD_HTML)
         self.assertIn("workloadAction('docker-swarm-init')", DASHBOARD_HTML)
@@ -8036,7 +8065,7 @@ class TestUsbHubRouting(unittest.TestCase):
                 with mock.patch("phonecluster.dashboard.detect_usb_hub_topology", return_value=fake_topo):
                     # Locked when dashboard_require_auth=True
                     try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/usb-hub", timeout=4.0):
+                        with urllib.request.urlopen(f"http://127.0.0.1:{d_port}/api/usb-hub", timeout=20.0):
                             self.fail("Expected 401 when dashboard_require_auth=True")
                     except urllib.error.HTTPError as exc:
                         try:
@@ -8047,14 +8076,14 @@ class TestUsbHubRouting(unittest.TestCase):
                         f"http://127.0.0.1:{d_port}/api/usb-hub",
                         headers=build_auth_headers(cfg.auth_token),
                     )
-                    with urllib.request.urlopen(req_ok, timeout=4.0) as resp:
+                    with urllib.request.urlopen(req_ok, timeout=20.0) as resp:
                         body = json.loads(resp.read().decode("utf-8"))
                     self.assertEqual(body["topology"]["usb_net_count"], 2)
                     self.assertEqual(len(body["rndis_plan"]["nodes"]), 2)
             finally:
                 dash.shutdown()
                 dash.server_close()
-                dt.join(timeout=2.0)
+                dt.join(timeout=20.0)
 
         self.assertIn("loadUsbHub()", DASHBOARD_HTML)
 

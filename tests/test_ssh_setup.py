@@ -109,19 +109,18 @@ class FakeLinuxPhone:
     def options(self, **kw: object) -> SshSetupOptions:
         base = dict(target="user@127.0.0.1", config_path=str(self.config), master_host="127.0.0.1",
                     pair_port=_free_port(), worker_port=_free_port(), ssh_binary=str(self.ssh_bin),
-                    setup_timeout=180.0, health_timeout=30.0)
+                    setup_timeout=180.0, health_timeout=120.0)
         base.update(kw)
         return SshSetupOptions(**base)  # type: ignore[arg-type]
 
     def close(self) -> None:
         fake_adb.stop_phone(self.root)
-        time.sleep(0.2)
         self._env.stop()
         self._tmp.cleanup()
 
 
 def _fast_sleep(sec: float) -> None:
-    time.sleep(min(sec, 0.2))
+    time.sleep(min(sec, 0.05))
 
 
 class TestEndToEnd(unittest.TestCase):
@@ -361,7 +360,7 @@ class TestInstaller(unittest.TestCase):
             (bindir / fake).chmod(0o755)
         script = Path(__file__).resolve().parent.parent / "install.sh"
         return subprocess.run([str(bindir / "bash"), str(script), *args], capture_output=True, text=True,
-                              env={"HOME": tmp, "PATH": str(bindir)}, timeout=60)
+                              env={"HOME": tmp, "PATH": str(bindir)}, timeout=180)
 
     def test_join_code_accepted_and_missing_tools_named(self) -> None:
         res = self._run("--join", "192.168.1.20:8767/A4F2-91C8", tools=("python3", "openssl", "tar", "curl"))

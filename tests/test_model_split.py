@@ -454,7 +454,7 @@ class StartScriptTests(unittest.TestCase):
             done = Path(tmp) / f"llama-{self._build()}"  # counts as installed, so nothing is downloaded
             done.mkdir()
             (done / ".complete").touch()
-            return subprocess.run(["sh", str(self.SCRIPT), *args], capture_output=True, text=True, timeout=30,
+            return subprocess.run(["sh", str(self.SCRIPT), *args], capture_output=True, text=True, timeout=180,
                                   env={"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "SPLIT_DATA_DIR": tmp, **env})
 
     def _build(self) -> str:
@@ -484,6 +484,26 @@ class StartScriptTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertIn(message, res.stderr)
         self.assertIn("usage", self._run().stderr)
+
+    def test_a_part_that_stays_away_is_asked_less_often(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp) / f"llama-{self._build()}"
+            build.mkdir()
+            (build / ".complete").touch()
+            for name in (f"model-{SHA}.gguf", "pauses"):
+                (Path(tmp) / name).touch()
+            (Path(tmp) / "sleep").write_text(f'#!/bin/sh\necho "$1" >> "{tmp}/pauses"\n')
+            (build / "llama-server").write_text(
+                f'#!/bin/sh\ncase "$*" in *--list-devices*) [ "$(grep -c . "{tmp}/pauses")" -lt 9 ] || echo "RPC0: (9 MiB)" ;;\n'
+                f'*) kill "$PPID" ;; esac\n')
+            for tool in (Path(tmp) / "sleep", build / "llama-server"):
+                tool.chmod(0o755)
+            res = subprocess.run(["sh", str(self.SCRIPT), "head"], capture_output=True, text=True, timeout=30, env={
+                "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}", "SPLIT_DATA_DIR": tmp, "MODEL_URL": URL, "MODEL_SHA256": SHA,
+                "LLAMA_API_KEY": "sk-abc", "RPC_SERVERS": "127.0.0.1:1"})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            pauses = (Path(tmp) / "pauses").read_text(encoding="utf-8").split()
+        self.assertEqual(pauses[:9], ["5", "10", "15", "20", "25", "30", "30", "30", "30"])
 
     def test_brackets_in_the_address_of_a_model(self) -> None:
         res = self._run("head", MODEL_URL="https://127.0.0.1:1/model[Q4].gguf", MODEL_SHA256=SHA, LLAMA_API_KEY="sk-abc")
