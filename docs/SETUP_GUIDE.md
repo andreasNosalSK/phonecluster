@@ -621,7 +621,7 @@ The command prints what is left to do, for example `pc sync --node node0` if the
 
 - **Phones that are off** are told as soon as they return. Nothing to do on them.
 - **The key is wrong or the copy is damaged:** nothing is changed. A damaged copy is passed over for the one before it.
-- **It was interrupted:** run the same command again.
+- **It was interrupted:** run the same command again, and type `replace` if it asks.
 - **This machine already has a cluster:** the command shows it and asks. The replaced files stay in
   `config/before-settings-...`.
 - **The old Master comes back to life:** the phones refuse it, and it stops its schedules, alerts and backups by itself.
