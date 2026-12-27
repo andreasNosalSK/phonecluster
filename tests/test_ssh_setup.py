@@ -150,6 +150,20 @@ class TestEndToEnd(unittest.TestCase):
         res2 = setup_linux_phone(w.options(worker_port=node.worker_port), say=lambda _m: None, sleep=_fast_sleep)
         self.assertEqual(res2["status"], "skipped")
 
+    def test_phone_that_gets_docker_becomes_a_docker_phone(self) -> None:
+        """It joins before it has Docker, so the tier noted at that moment must not stay."""
+        for answers in (True, False):
+            with self.subTest(docker_answers=answers), mock.patch("phonecluster.ssh_setup._docker_answers", return_value=answers):
+                w = FakeLinuxPhone()
+                self.addCleanup(w.close)
+                w.write(env={"PHONECLUSTER_TIER": "2"})
+                lines: list[str] = []
+                res = setup_linux_phone(w.options(docker=True, docker_timeout=0.0), say=lines.append, sleep=_fast_sleep)
+                node = next(n for n in load_config(w.config).nodes if n.id == res["node_id"])
+                self.assertEqual((node.tier, node.pool), (3, "docker") if answers else (2, "services"), lines)
+                self.assertEqual([t for t in node.tags if t.startswith("tier")], ["tier3" if answers else "tier2"])
+                self.assertEqual(any("WARNING: Docker does not answer" in line for line in lines), not answers)
+
     def test_missing_packages_are_installed_with_the_right_tool(self) -> None:
         w = FakeLinuxPhone(os_id="mobian", os_like="debian", init="systemd", has_doas="", has_sudo="1",
                            has_apk="", has_apt_get="1", has_openssl="")

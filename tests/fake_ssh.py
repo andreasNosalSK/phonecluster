@@ -43,7 +43,7 @@ def main(argv: list[str]) -> int:
         return 0
     root = Path(phone["root"])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PHONECLUSTER", "PYTHON", "FAKE_SSH"))}
-    env.update(HOME=str(root / "home"), PHONECLUSTER_NO_BOOT_SETUP="1")
+    env.update(HOME=str(root / "home"), PHONECLUSTER_NO_BOOT_SETUP="1", **phone.get("env", {}))
     if data:
         return subprocess.run(["bash", "-c", remote], input=data, env=env, cwd=str(root / "home")).returncode
     return subprocess.run(["bash", "-c", remote], env=env, cwd=str(root / "home")).returncode
