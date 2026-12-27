@@ -90,6 +90,7 @@ class FakeHub:
         self.calls: list[tuple[str, str, Any]] = []
         self.asked: list[str] = []
         self.fail_with = 0
+        self.hang_pictures = threading.Event()
         self.lock = threading.Lock()
         now = int(time.time())
         self.printers = [self._printer(i, now) for i in range(printers)]
@@ -278,6 +279,8 @@ def make_server(hub: FakeHub, port: int = 0) -> ThreadingHTTPServer:
                     "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"))
             elif path.endswith(("/snapshot", "/thumbnail")):
                 name = path.split("/")[-2]
+                while path.endswith("snapshot") and hub.hang_pictures.is_set():
+                    time.sleep(0.05)
                 if name == "sovol-sv08":
                     self.json(502, {"error": "no camera"})
                     return

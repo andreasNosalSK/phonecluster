@@ -504,8 +504,32 @@ class TestQueue(HubCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.hub.start_queued_job(job)
         self.hub = self.new_hub()
-        self.assertEqual(self.status_of(job), "queued")
+        self.assertEqual(self.status_of(job), "unknown")
         self.says("printing", 5)
+        self.assertEqual(self.status_of(job), "printing")
+
+    def test_a_job_whose_start_was_lost_does_not_start_by_itself_again(self) -> None:
+        """The phone was off until the print had ended, and nobody can say any more whether it was this job."""
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "auto_next": True})
+        job = self.queue()
+        with mock.patch.object(self.printer, "upload", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.hub.start_queued_job(job)
+        self.hub = self.new_hub()
+        self.says("printing", 40, "at_the_printer.gcode")
+        self.says("complete", 100, "at_the_printer.gcode")
+        self.assertFalse(self.hub.confirm_bed_clear("a")["started"])
+        self.assertEqual((self.status_of(job), self.printer.uploads), ("unknown", []))
+
+    def test_a_lost_start_is_known_again_long_after(self) -> None:
+        job = self.queue()
+        with mock.patch.object(self.printer, "upload", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.hub.start_queued_job(job)
+        self.hub = self.new_hub()
+        for item in self.hub.queue:
+            item["tried_at"] -= 7200
+        self.says("printing", 60, print_duration_sec=7100)
         self.assertEqual(self.status_of(job), "printing")
 
     def test_a_queue_of_the_last_version(self) -> None:

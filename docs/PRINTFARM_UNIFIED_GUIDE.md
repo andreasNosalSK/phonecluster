@@ -81,6 +81,20 @@ pc apps deploy printfarm-ai-node --node usb2 --env ENABLE_VLM=TRUE --env VLM_URL
 
 ---
 
+## Your First Print
+
+1. Open `http://<hub-ip>:8185`; `pc apps deploy` shows the address below `printfarm-hub`.
+2. Enter the **access token**: the `APP_API_TOKEN` that `pc apps credentials printfarm-hub` shows, or the dashboard under **Logs &
+   logins**. A stack has several tokens with this name; the page needs the one of `printfarm-hub`.
+3. **Add a printer**: choose the model, type its address, and its key, password or access code if it has one. Give each printer
+   a fixed address in your router, or another device may get it one day.
+4. Under **Queue**, choose the sliced file and the printer, then "Add to the queue".
+5. Under **Printers**, look at the bed and press the large key. If the file was sliced for another printer, the page says so and
+   asks again. A print sent from the slicer starts without this question, but you get a message.
+6. When the print has ended, take it off and press "Bed is clear". The print is then in the **History**.
+
+---
+
 ## Supported Brands & Built-In Presets (35+ Models)
 
 Open **PrintFarm Hub** (`http://<hub-ip>:8185`), open **Add Printer**, pick a preset, enter the printer's LAN IP (and API key / access code if required), and click **Add**:
@@ -124,6 +138,13 @@ You can use **desktop OrcaSlicer** (Windows/Linux/macOS) **OR** PhoneCluster's b
 3. Click **Test** -> **OK**, then slice and hit **Print Plate** (or **Upload**)!
    - `printfarm-hub` archives the `.gcode` / `.bgcode` / `.3mf`, parses OrcaSlicer filament grams / material / ETA metadata, pushes the file to that printer using its **native brand driver** (Moonraker, PrusaLink, Bambu FTPS+MQTT, Elegoo SDCP chunked upload, OctoPrint, Snapmaker, FlashForge, Duet), follows the print to its end, and begins AI camera monitoring!
 
+**File names** may contain letters of every language. A printer gets a name in plain letters (`Würfel.gcode` becomes
+`Wurfel.gcode`), because many firmwares cannot show or open others; the hub goes on showing yours.
+
+**Who can see and do what.** Everyone in your network can look at the page and the cameras; every change needs the token. If you
+open the hub under an internet name of your own (a reverse proxy), it shows nothing without the token, because foreign web pages
+could read along. Allow your name with `--env ALLOWED_HOSTS=prints.example.org`.
+
 ---
 
 ## What the Camera Check Can Do
@@ -148,6 +169,11 @@ starts by itself on the wrong machine.
 whether the bed is clear and names the job that then starts. Nothing starts without this, and one press starts at most one
 job. Nothing starts either if the queue has changed since, if the printer does not answer, or if it reports anything but
 being free.
+"Print" in OrcaSlicer is no such confirmation: while the last print may still lie on the bed, the file waits in the queue, and
+you get a message.
+
+**When in doubt, no start.** No print starts on a printer that does not answer or does not say what it is doing. Press stop
+while a large file is still on its way to a printer, and the hub neither sends the rest nor starts it.
 
 **How a print ended.** The hub follows every print, also one started at the printer:
 
@@ -205,7 +231,9 @@ loses its Wi-Fi in mid-print stays "printing", so an automation that switches th
 - **The fan has to be registered** as a device of the air hub (Home Assistant, WLED, Tuya, a plain web address), or listen
   to the MQTT topic `printfarm/fan/cmd`. Without either, the hub only shows what it would do.
 - **Ozone and UV-C devices** start only while the room is reported empty. After a lost MQTT connection the room must be
-  reported empty again. **Never rely on this alone to protect people or animals**: use a door switch or a key as well.
+  reported empty again, and a running cycle ends after a minute without it. With several sensors, all that saw somebody must
+  say "empty"; one that fell silent does not count. **Never rely on this alone to protect people or animals**: use a door
+  switch or a key as well.
 - **Use either the print hub or `printfarm-ai-watcher` for your printers.** If both report to one air hub, the last one wins.
 
 ---

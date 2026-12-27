@@ -632,12 +632,12 @@ class TestUploads(ServerCase):
         self.hub = self.make_hub()
         self.add_printer(self.hub)
         self.sent: list[tuple[str, bytes, bool]] = []
+        self.hub.drivers["moonraker"].poll = lambda _printer: {"online": True, "state": "idle"}
         self.hub.drivers["moonraker"].upload = self.take
         self.serve(self.hub)
 
     def take(self, _printer: Any, filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
-        self.assertIsInstance(data, bytes)
-        self.sent.append((filename, data, start_print))
+        self.sent.append((filename, data[:], start_print))
         return {"ok": True, "print_started": False, "detail": ""}  # else the hub would not start the next one on top of it
 
     def files(self) -> list[str]:

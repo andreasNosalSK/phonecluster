@@ -385,7 +385,7 @@ class RecordingDriver:
         return {"online": True, "state": self.state, "progress_pct": 50.0}
 
     def upload(self, printer: dict[str, Any], filename: str, data: bytes, *, start_print: bool = False) -> dict[str, Any]:
-        self.prints.append(data)
+        self.prints.append(bytes(data))
         self.entered.set()
         self.may_go_on.wait(10)
         return {"ok": True, "print_started": start_print, "detail": ""}

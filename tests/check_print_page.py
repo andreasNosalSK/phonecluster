@@ -135,6 +135,18 @@ class PrintPage(unittest.TestCase):
         expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3 starts on Prusa CORE One")
         self.assertEqual([c[1] for c in self.calls()], ["/api/queue/job-a/start"])
 
+    def test_a_file_for_another_printer_starts_only_after_a_question(self) -> None:
+        self.open(prepare=lambda hub: hub.queue[1].update(made_for="Snapmaker U1"))
+        card = self.card("Prusa CORE One")
+        card.locator(".bigkey").click()
+        expect(card).to_contain_text("hinge_set_v3 was sliced for another printer: Snapmaker U1")
+        card.get_by_role("button", name="Do not start").click()
+        self.assertEqual(self.calls(), [])
+        card.locator(".bigkey").click()
+        card.get_by_role("button", name="Yes, the bed is clear, start").click()
+        expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3")
+        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/prusa-core-one/bed-clear"])
+
     def test_the_hub_says_why_nothing_started(self) -> None:
         self.open()
         self.page.route("**/bed-clear", lambda route: route.fulfill(json={"ok": True, "started": False, "reason": "the printer does not answer"}))
@@ -305,7 +317,7 @@ class PrintPage(unittest.TestCase):
         self.page.locator("#up-clear").check()
         self.page.locator("#up-go").click()
         expect(self.page.locator("#up-prog")).to_be_hidden()
-        self.assertEqual(self.calls()[0][1], "/api/printers/snapmaker-u1/upload?print=1")
+        self.assertEqual(self.calls()[0][1], "/api/printers/snapmaker-u1/upload?print=1&bed_clear=1")
 
     def test_an_older_hub_shows_no_keys_it_does_not_understand(self) -> None:
         self.open(new=False)
@@ -359,6 +371,29 @@ class PrintPage(unittest.TestCase):
         count = sum("/snapshot" in x for x in self.hub.asked)
         self.update()
         self.assertEqual(sum("/snapshot" in x for x in self.hub.asked), count)
+
+    def test_an_emergency_stop_does_not_wait_for_cameras_that_hang(self) -> None:
+        """A browser opens only 6 connections to one hub."""
+        self.open(16, view="cameras", prepare=lambda hub: hub.hang_pictures.set())
+        self.addCleanup(self.hub.hang_pictures.clear)
+        self.page.wait_for_timeout(1500)
+        self.assertGreater(sum("/snapshot" in x for x in self.hub.asked), 1)
+        self.page.evaluate("location.hash = 'printers'")
+        stop = self.card("Snapmaker U1").get_by_role("button", name="Emergency stop")
+        stop.click()
+        self.page.wait_for_timeout(400)
+        self.card("Snapmaker U1").get_by_role("button", name="Press again").click()
+        expect(self.page.locator("#toast")).to_contain_text("emergency stop sent", timeout=4000)
+        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/snapmaker-u1/command"])
+
+    def test_every_camera_gets_its_turn(self) -> None:
+        self.open(view="cameras")
+        with_camera = self.page.locator("#cams .shot").count()
+        for _ in range(100):
+            if len({x.split("/")[3] for x in self.hub.asked if "/snapshot" in x}) == with_camera:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len({x.split("/")[3] for x in self.hub.asked if "/snapshot" in x}), with_camera)
 
     def test_a_hidden_page_asks_for_nothing(self) -> None:
         self.open(view="cameras")

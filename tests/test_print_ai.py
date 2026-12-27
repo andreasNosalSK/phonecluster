@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ast
 import base64
+import contextlib
 import functools
+import http.client
 import importlib.util
 import json
 import random
+import socket
 import threading
 import time
 import unittest
@@ -657,6 +661,72 @@ class TestSameTextInAllPrograms(unittest.TestCase):
         self.assertEqual(blocks[0], blocks[2])
         for name in ("VISION_QUESTION", "VISION_ANSWER", "VISION_LABELS"):
             self.assertEqual(getattr(hub_mod, name), getattr(node_mod, name))
+
+    def test_neither_do_the_guards_against_slow_devices_and_foreign_pages(self) -> None:
+        names = ("_LimitedReader", "_LimitedResponse", "_LimitedAnswers", "_DeviceHTTPHandler", "_DeviceHTTPSHandler", "is_home_address")
+        found: dict[str, set[str]] = {name: set() for name in (*names, "_HOME_NAMES")}
+        for program in ("printfarm_hub", "printfarm_ai_node", "printfarm_fleet_ai", "air_quality_hub"):
+            text = (REPO / "scripts" / "apps" / f"{program}.py").read_text(encoding="utf-8")
+            for node in ast.parse(text).body:
+                name = getattr(node, "name", "") or getattr(getattr(node, "targets", [None])[0], "id", "")
+                if name in found:
+                    found[name].add(ast.unparse(node))
+        self.assertEqual({name: len(texts) for name, texts in found.items()}, dict.fromkeys(found, 1))
+
+
+class TestNetwork(unittest.TestCase):
+    def _trickling(self, answer: bytes) -> str:
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve() -> None:
+            with contextlib.suppress(OSError):
+                conn, _addr = listener.accept()
+                with conn:
+                    conn.recv(65536)
+                    conn.sendall(answer)
+                    while True:
+                        time.sleep(0.02)
+                        conn.sendall(b"x")
+
+        threading.Thread(target=serve, daemon=True).start()
+        return f"http://127.0.0.1:{listener.getsockname()[1]}/"
+
+    def test_a_camera_or_model_that_trickles_its_answer_is_given_up(self) -> None:
+        """The watcher has one thread: it would never look at a print again."""
+        watcher = fleet_mod.PrintFarmFleetAI()
+        node = node_mod.PrintVisionEngine(allow_loopback_urls=True)
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n"
+        stream = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=b\r\n\r\n"
+        for ask, answer in ((watcher._fetch_picture, head), (watcher._fetch_picture, stream), (lambda url: node._http_call(url, timeout=8.0), head)):
+            done: list[Any] = []
+
+            def run() -> None:
+                try:
+                    done.append(ask(self._trickling(answer)))
+                except (OSError, ValueError) as exc:
+                    done.append(exc)
+
+            with mock.patch.object(fleet_mod, "is_url_safe", lambda *_a, **_k: (True, "")), \
+                    mock.patch.object(fleet_mod, "SLOW_ANSWER_FACTOR", 0.05, create=True), \
+                    mock.patch.object(node_mod, "SLOW_ANSWER_FACTOR", 0.05, create=True):
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                thread.join(20)
+            self.assertRegex(str(done), "too slowly|timed out")
+
+    def test_foreign_web_pages_cannot_read_along(self) -> None:
+        for module, thing in ((node_mod, node_mod.PrintVisionEngine()), (fleet_mod, fleet_mod.PrintFarmFleetAI())):
+            srv = module._HardenedHTTPServer(("127.0.0.1", 0), module.make_handler(thing, api_token="t"))
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            for path in ("/", "/api/status"):
+                for host, token, expected in (("evil.example", "", 403), ("evil.example", "Bearer t", 200), ("192.168.1.5:8180", "", 200), ("phone1", "", 200)):
+                    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+                    with contextlib.closing(conn):
+                        conn.request("GET", path, headers={"Host": host, "Authorization": token})
+                        self.assertEqual(conn.getresponse().status, expected, (module.__name__, path, host))
 
 
 class TestAiNode(unittest.TestCase):

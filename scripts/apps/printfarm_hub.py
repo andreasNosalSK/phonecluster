@@ -26,6 +26,7 @@ import base64
 import collections
 import csv
 import errno
+import fcntl
 import ftplib
 import functools
 import glob
@@ -50,6 +51,8 @@ import sys
 import tempfile
 import threading
 import time
+import types
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,6 +87,9 @@ PARALLEL_POLLS = 8  # printers asked at the same time
 PARALLEL_AI_CHECKS = 2  # pictures at the same time, but only one for each AI phone
 BAMBU_PUSHALL_SEC = 300.0  # P1 printers must not be asked for their full state more often
 BAMBU_MAX_PACKET_BYTES = 1024 * 1024
+BAMBU_MAX_STATE_BYTES = 1024 * 1024  # a full report has about 20 KB
+MAX_NOZZLE_C = 350.0
+MAX_BED_C = 140.0
 BAMBU_CANCELLED = 0x0300400C  # print_error after someone stopped the print
 AI_LONGEST_INTERVAL_SEC = 60.0  # while everything is calm; a longer AI_CHECK_INTERVAL_SEC stays as it is
 AI_ANSWER_SEC = 65.0  # a vision model on a phone needs its time (VLM_TIMEOUT_SEC is at most 60)
@@ -182,6 +188,7 @@ _AI_WORKER_SERVICE_KEYS = (
 _AI_WORKER_KINDS = frozenset({"printfarm-ai-node", "printfarm-ai-watcher", "openai-vlm"})
 _SPOOLMAN_SERVICE_KEYS = ("spoolman",)
 _GO2RTC_SERVICE_KEYS = ("go2rtc-camera-hub", "go2rtc")
+SLOW_ANSWER_FACTOR = 3  # a device may take this many times the timeout of one read for its whole answer
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -202,7 +209,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
 
 
-_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+class _LimitedReader(io.RawIOBase):
+    """What a device answers. A timeout of a socket starts anew with every byte: a printer or camera that sends one byte
+    now and then would keep a thread for ever. So the whole answer gets a limit as well."""
+
+    def __init__(self, sock: Any) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._pause = sock.gettimeout()
+        self._until = time.monotonic() + self._pause * SLOW_ANSWER_FACTOR if self._pause else None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        if self._until is not None:
+            left = self._until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the device answers too slowly")
+            self._sock.settimeout(min(self._pause, left))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _LimitedResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self.fp.close()
+        self.fp = io.BufferedReader(_LimitedReader(sock))
+
+
+class _LimitedAnswers:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        def connection(*args: Any, **options: Any) -> Any:
+            conn = http_class(*args, **options)
+            conn.response_class = _LimitedResponse
+            return conn
+
+        return super().do_open(connection, req, **kwargs)  # type: ignore[misc]
+
+
+class _DeviceHTTPHandler(_LimitedAnswers, urllib.request.HTTPHandler):
+    pass
+
+
+class _DeviceHTTPSHandler(_LimitedAnswers, urllib.request.HTTPSHandler):
+    pass
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler(), _DeviceHTTPHandler(), _DeviceHTTPSHandler()
+)
 
 _DISALLOWED_V4_NETS = (
     ipaddress.IPv4Network("169.254.0.0/16"),
@@ -258,6 +320,30 @@ def split_basic_auth(url: str) -> tuple[str, str]:
     password = urllib.parse.unquote(parts.password or "")
     token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
     return clean, f"Basic {token}"
+
+
+_HOME_NAMES = (
+    ".local", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".localdomain", ".localhost", ".cluster", ".ts.net", ".fritz.box",
+)
+
+
+def is_home_address(host_header: str | None, more: tuple[str, ...] = ()) -> bool:
+    """Whether a page asked under an address that only this network has.
+
+    A web page elsewhere can let its own name point to this hub for a moment (DNS rebinding). The browser then takes the
+    hub for a part of that page and hands over what it answers. An IP address or a name of the home network cannot be
+    used like that.
+    """
+    raw = str(host_header or "").strip().lower()
+    name = raw[1:].partition("]")[0] if raw.startswith("[") else raw.partition(":")[0]
+    name = name.rstrip(".")
+    if not name or "." not in name or name.endswith(_HOME_NAMES) or name in more:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
@@ -454,6 +540,11 @@ def _is_sensitive_key(key: str) -> bool:
     return any(tok in lk for tok in _SENSITIVE_KEY_TOKENS)
 
 
+# Cameras have their own names for a password: ?usr=admin&pwd=..., &loginpas=..., or even /user=admin&password=... in the path
+_URL_SECRET_RE = re.compile(r"pass|pwd|psw|loginpas|^key$|^sig", re.IGNORECASE)
+_PATH_SECRET_RE = re.compile(r"((?:pass(?:word|wd)?|pwd|psw)=)[^&/;]+", re.IGNORECASE)
+
+
 def redact_url(raw_url: str) -> str:
     """Redact credentials in userinfo or sensitive query parameters of any URL string."""
     s = str(raw_url or "")
@@ -472,9 +563,11 @@ def redact_url(raw_url: str) -> str:
             if query:
                 q_pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
                 query = urllib.parse.urlencode(
-                    [(k, REDACTED_VALUE if _is_sensitive_key(k) else v) for k, v in q_pairs]
+                    [(k, REDACTED_VALUE if v and (_is_sensitive_key(k) or _URL_SECRET_RE.search(k)) else v) for k, v in q_pairs],
+                    safe="*",  # else the page would not know it again
                 )
-            return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, p.fragment))
+            path = _PATH_SECRET_RE.sub(lambda m: m.group(1) + REDACTED_VALUE, p.path)
+            return urllib.parse.urlunsplit((p.scheme, netloc, path, query, p.fragment))
         except ValueError:
             return frag
 
@@ -518,6 +611,13 @@ def _merge_preserved_secrets(new_obj: Any, old_obj: Any) -> Any:
                 out[k] = _merge_preserved_secrets(v, old_obj.get(k))
         return out
     return new_obj
+
+
+def _error_text(exc: BaseException) -> str:
+    """What went wrong, for the person who asked."""
+    if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT, errno.EFBIG}:
+        return "Nothing was changed: the phone or computer that the hub runs on has no free space left. Delete something there and try again."
+    return redact_url(str(exc))[:240]
 
 
 def _keep_damaged(path: Path, why: object) -> None:
@@ -663,23 +763,58 @@ def normalize_material(raw: str) -> str:
     return "OTHER"
 
 
+_NAME_PUNCTUATION = frozenset("._ ()+-,'&[]#@!=~%$")
+# Letters that Unicode does not take apart into a plain one and an accent
+_PLAIN_LETTERS = str.maketrans({
+    "ß": "ss", "ẞ": "SS", "æ": "ae", "Æ": "AE", "œ": "oe", "Œ": "OE", "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D",
+    "ð": "d", "Ð": "D", "þ": "th", "Þ": "Th", "ı": "i",
+})
+
+
 def validate_upload_filename(raw_name: str) -> str:
-    """Strictly validate an uploaded G-code / 3MF filename (no traversal, NUL, slashes, or unsafe extension)."""
-    name = str(raw_name or "").strip()
+    """Strictly validate an uploaded G-code / 3MF filename (no traversal, NUL, slashes, or unsafe extension).
+
+    Letters of every script are fine here; what a printer gets is `printer_filename`.
+    """
+    name = "".join(c for c in unicodedata.normalize("NFC", str(raw_name or "")) if unicodedata.category(c) != "Cf").strip()
     if not name:
         raise ValueError("Missing upload filename")
     if "\x00" in name or "/" in name or "\\" in name or ".." in name:
         raise ValueError("Invalid filename: path traversal, slashes, and NUL bytes are forbidden")
     if any(ord(c) < 32 or ord(c) == 127 for c in name):
         raise ValueError("Invalid filename: control characters are forbidden")
-    if not _SAFE_FILENAME_RE.fullmatch(name):
-        raise ValueError("Invalid filename: use alphanumeric, dot, space, underscore, hyphen, or parentheses (max 180 chars)")
+    strange = sorted({c for c in name if c not in _NAME_PUNCTUATION and unicodedata.category(c)[0] not in "LMN" and unicodedata.category(c) != "So"})
+    if strange:
+        raise ValueError(f"Invalid filename: rename the file without {' '.join(strange[:5])}")
+    if name[0] in ".-":
+        raise ValueError("Invalid filename: it must not begin with a dot or a hyphen")
+    if len(name) > 180 or len(name.encode("utf-8", errors="replace")) > 230:
+        raise ValueError("Invalid filename: it is too long (max 180 characters, fewer with other than Latin letters)")
     low = name.lower()
     if not any(low.endswith(ext) for ext in ALLOWED_UPLOAD_EXTENSIONS):
         raise ValueError(
             f"Unsupported file extension; allowed: {', '.join(ALLOWED_UPLOAD_EXTENSIONS)}"
         )
     return name
+
+
+def printer_filename(filename: str) -> str:
+    """The name of a file on a printer: many firmwares garble or refuse anything but plain Latin letters."""
+    return _plain_name(validate_upload_filename(filename))
+
+
+def _plain_name(name: str) -> str:
+    if _SAFE_FILENAME_RE.fullmatch(name):
+        return name
+    ending = next((ext for ext in ALLOWED_UPLOAD_EXTENSIONS if name.lower().endswith(ext)), "")
+    stem = unicodedata.normalize("NFC", name[: len(name) - len(ending)])
+    letters = [c for c in unicodedata.normalize("NFKD", stem.translate(_PLAIN_LETTERS)) if not unicodedata.combining(c)]
+    plain = re.sub(r"_{2,}", "_", "".join(c if re.fullmatch(r"[A-Za-z0-9._ ()+-]", c) else "_" for c in letters)).strip("_ ")
+    if any(c.isalpha() and not c.isascii() for c in letters):  # two names must not become the same because their letters are gone
+        plain = f"{plain or 'print'}-{hashlib.sha256(stem.encode('utf-8', errors='replace')).hexdigest()[:6]}"
+    if not re.match(r"[A-Za-z0-9]", plain):
+        plain = f"print {plain}".rstrip()
+    return plain[:150] + name[len(name) - len(ending) :]
 
 
 def validate_gcode_line(raw_line: str) -> str:
@@ -694,6 +829,13 @@ def validate_gcode_line(raw_line: str) -> str:
     cmd_head = line.split()[0].upper()
     if cmd_head not in _ALLOWED_GCODE_COMMANDS:
         raise ValueError(f"G-code command '{cmd_head}' is not in the safe command allowlist")
+    limit = {"M104": MAX_NOZZLE_C, "M109": MAX_NOZZLE_C, "M140": MAX_BED_C, "M190": MAX_BED_C}.get(cmd_head)
+    for word in re.findall(r"[SR]\s*([^A-DF-Z\s]*)", line.upper().partition(" ")[2]) if limit else ():
+        try:
+            value = float(word)
+        except ValueError:
+            raise ValueError(f"'{line}' has no readable temperature") from None
+        _validate_temp(value, name="nozzle" if limit == MAX_NOZZLE_C else "bed", max_c=limit)
     return line
 
 
@@ -709,6 +851,14 @@ def _validate_temp(val: Any, *, name: str, max_c: float) -> int:
 # ---------------------------------------------------------------------------
 # Pure-Python Multipart Form-Data Parser/Builder & G-code / .3mf Metadata
 # ---------------------------------------------------------------------------
+
+
+def _utf8_or_latin1(raw: bytes) -> str:
+    """Browsers and slicers write file names in UTF-8, though headers were once Latin-1."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
 
 
 def _parse_header_params(header_val: str) -> tuple[str, dict[str, str]]:
@@ -764,7 +914,7 @@ def parse_multipart_form_data(
         if sep_idx == -1:
             continue
 
-        raw_hdrs = chunk[:sep_idx].decode("latin-1", errors="replace")
+        raw_hdrs = _utf8_or_latin1(chunk[:sep_idx])
         part_data = chunk[sep_idx + sep_len :]
         part_headers: dict[str, str] = {}
         for line in raw_hdrs.splitlines():
@@ -798,25 +948,56 @@ def parse_multipart_form_data(
     return fields, files
 
 
+class _StoredFile(io.FileIO):
+    """A file on the disk that can be used like its bytes but is read piece by piece: phones have little memory."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(str(path), "r")
+        self._size = os.fstat(self.fileno()).st_size
+
+    def __len__(self) -> int:
+        return self._size
+
+    def __getitem__(self, part: slice) -> bytes:
+        start, stop, _step = part.indices(self._size)
+        pieces = []
+        while start < stop:
+            piece = os.pread(self.fileno(), stop - start, start)
+            if not piece:
+                raise OSError("the stored file is shorter than it was")
+            pieces.append(piece)
+            start += len(piece)
+        return b"".join(pieces)
+
+    def __bytes__(self) -> bytes:
+        return self[:]
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class _UploadBody:
     """A request body made of parts that stay where they are: a 60 MB file is not copied to be sent.
 
     It goes out in pieces, so the time limit of a request is one for each piece and not for the whole file.
     """
 
-    def __init__(self, parts: list[Any]) -> None:
-        self._parts = [memoryview(part) for part in parts]
+    def __init__(self, parts: list[Any], check: Callable[[], None] | None = None) -> None:
+        self._parts = [part if isinstance(part, _StoredFile) else memoryview(part) for part in parts]
+        self.check = check  # asked before each piece; it raises when the rest is not wanted any more
 
     def __len__(self) -> int:
         return sum(len(part) for part in self._parts)
 
-    def __iter__(self) -> Iterator[memoryview]:
+    def __iter__(self) -> Iterator[Any]:
         for part in self._parts:
             for start in range(0, len(part), UPLOAD_PIECE_BYTES):
+                if self.check is not None:
+                    self.check()
                 yield part[start : start + UPLOAD_PIECE_BYTES]
 
     def __bytes__(self) -> bytes:
-        return b"".join(self._parts)
+        return b"".join(bytes(part) for part in self._parts)
 
 
 def build_multipart_form_data(
@@ -970,12 +1151,21 @@ def _read_notes(text: str, notes: dict[str, str], *, ini: bool = False) -> None:
                 break
 
 
-def _open_3mf(data: bytes) -> zipfile.ZipFile | None:
+def _open_3mf(data: bytes | _StoredFile) -> zipfile.ZipFile | None:
     """The archive, unless its list of files alone would fill the memory: a project has some dozens."""
-    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
-    if end < 0 or len(data) < end + 22 or struct.unpack_from("<I", data, end + 12)[0] > 1024 * 1024:
+    tail = data[-65557:]
+    end = tail.rfind(b"PK\x05\x06")
+    if end < 0 or len(tail) < end + 22 or struct.unpack_from("<I", tail, end + 12)[0] > 1024 * 1024:
         return None
-    return zipfile.ZipFile(io.BytesIO(data), "r")
+    return zipfile.ZipFile(data if isinstance(data, _StoredFile) else io.BytesIO(data), "r")
+
+
+def _in_3mf(archive: zipfile.ZipFile, name: str) -> bool:
+    """Slicers store or deflate. Unpacking the other kinds takes much more memory, in older versions of Python without a limit."""
+    try:
+        return archive.getinfo(name).compress_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+    except KeyError:
+        return False
 
 
 def _bgcode_blocks(data: bytes) -> Iterator[tuple[int, int, bytes, memoryview]]:
@@ -1015,14 +1205,14 @@ def _one_of(raw: str, index: int) -> str:
     return values[index] if index < len(values) else values[0]
 
 
-def _read_3mf_notes(data: bytes, notes: dict[str, str]) -> int | None:
+def _read_3mf_notes(data: bytes | _StoredFile, notes: dict[str, str]) -> int | None:
     """Collect what a sliced .3mf says about its first plate. Returns the number of the filament used most, if it is said."""
     main: int | None = None
     archive = _open_3mf(data)
     if archive is None:
         return None
     with archive as zf:
-        names = set(zf.namelist())
+        names = {name for name in zf.namelist() if _in_3mf(zf, name)}
 
         def config(name: str) -> str:
             if name not in names or zf.getinfo(name).file_size > _MAX_CONFIG_BYTES:
@@ -1073,7 +1263,7 @@ def _read_3mf_notes(data: bytes, notes: dict[str, str]) -> int | None:
     return main
 
 
-def parse_gcode_metadata(filename: str, raw_bytes: bytes) -> dict[str, Any]:
+def parse_gcode_metadata(filename: str, raw_bytes: bytes | _StoredFile) -> dict[str, Any]:
     """Extract slicer metadata from `.gcode`, `.gco`, `.bgcode`, or `.3mf`/`.gcode.3mf` archives."""
     notes: dict[str, str] = {}
     main: int | None = None
@@ -1137,7 +1327,7 @@ def _picture(data: bytes) -> tuple[bytes, str] | None:
     return (data, "image/jpeg") if data[:3] == b"\xff\xd8\xff" else None
 
 
-def extract_thumbnail(filename: str, data: bytes) -> tuple[bytes, str] | None:
+def extract_thumbnail(filename: str, data: bytes | _StoredFile) -> tuple[bytes, str] | None:
     """The slicer's preview picture out of a sliced file, and its type: PNG or JPEG of at most 512 KB."""
     found: list[tuple[int, Callable[[], bytes]]] = []  # size in pixels, and how to get it
     if str(filename or "").lower().endswith(".3mf") or data[:4] == b"PK\x03\x04":
@@ -1146,7 +1336,7 @@ def extract_thumbnail(filename: str, data: bytes) -> tuple[bytes, str] | None:
             if archive is None:
                 return None
             with archive as zf:
-                names = set(zf.namelist())
+                names = {name for name in zf.namelist() if _in_3mf(zf, name)}
                 plates = sorted(n[: -len(".gcode")] for n in names if n.startswith("Metadata/") and n.endswith(".gcode"))
                 for stem in [*plates[:1], "Metadata/plate_1"]:
                     for name in (f"{stem}.png", f"{stem}_small.png"):
@@ -1941,10 +2131,10 @@ def bambu_build_mqtt_command(
     if act == "preheat":
         lines: list[str] = []
         if p.get("nozzle") is not None:
-            nozzle = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+            nozzle = _validate_temp(p["nozzle"], name="nozzle", max_c=MAX_NOZZLE_C)
             lines.append(f"M104 S{nozzle}")
         if p.get("bed") is not None:
-            bed = _validate_temp(p["bed"], name="bed", max_c=140.0)
+            bed = _validate_temp(p["bed"], name="bed", max_c=MAX_BED_C)
             lines.append(f"M140 S{bed}")
         if not lines:
             lines = ["M104 S200", "M140 S60"]
@@ -1993,7 +2183,7 @@ def bambu_build_mqtt_command(
 def bambu_parse_report(report: dict[str, Any], *, cancelled: bool = False) -> dict[str, Any]:
     """Normalize a Bambu Lab MQTTS `device/<serial>/report` JSON packet into hub telemetry."""
     pr = report.get("print") if isinstance(report.get("print"), dict) else report
-    raw_state = str(pr.get("gcode_state") or "IDLE").strip().upper()
+    raw_state = _said(pr.get("gcode_state")).upper()
     state_map = {
         "RUNNING": "printing",
         "PREPARE": "printing",
@@ -2038,10 +2228,10 @@ def bambu_parse_report(report: dict[str, Any], *, cancelled: bool = False) -> di
                 continue
             uid = str(unit.get("id", "0"))
             for tray in unit.get("tray") or []:
-                if isinstance(tray, dict) and tray.get("tray_type"):
+                if isinstance(tray, dict) and tray.get("tray_type") and len(ams_slots) < 64:
                     ams_slots.append(
                         {
-                            "slot": f"AMS{uid}-{tray.get('id', '?')}",
+                            "slot": f"AMS{uid}-{tray.get('id', '?')}"[:16],
                             "material": str(tray.get("tray_type", "")).upper()[:24],
                             "color": str(tray.get("tray_color", ""))[:12],
                             "remain_pct": _safe_int(tray.get("remain")),
@@ -2096,6 +2286,16 @@ class _ImplicitFTPTLS(ftplib.FTP_TLS):
         self.file = self.sock.makefile("r", encoding=self.encoding)
         self.welcome = self.getresp()
         return self.welcome
+
+    def getmultiline(self) -> str:
+        self._lines = 0
+        return super().getmultiline()  # type: ignore[misc]
+
+    def getline(self) -> str:
+        self._lines += 1
+        if self._lines > 200:
+            raise OSError("the printer sends more than an answer")
+        return super().getline()  # type: ignore[misc]
 
     def ntransfercmd(self, cmd: str, rest: Any = None) -> tuple[Any, Any]:
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
@@ -2228,6 +2428,7 @@ class _BambuSession:
         self._lock = threading.Lock()
         self._conn: _BambuMqtt | None = None
         self._state: dict[str, Any] = {}
+        self._received = 0  # bytes since the size of the state was last looked at
         self._next_pushall = 0.0
         self._cancelled = False
         self._forgotten = False
@@ -2278,8 +2479,6 @@ class _BambuSession:
             try:
                 self._take(self._conn.next_packet(deadline))
             except (socket.timeout, TimeoutError):
-                if any(k in self._state for k in ("nozzle_temper", "bed_temper", "mc_percent")):
-                    return
                 raise OSError("Timed out waiting for Bambu status report") from None
 
     def _read_news(self, deadline: float) -> None:
@@ -2315,6 +2514,11 @@ class _BambuSession:
             active = {"PREPARE", "SLICING", "RUNNING", "PAUSE"}
             was_active = self._state.get("gcode_state") in active
             _merge_bambu_report(self._state, report["print"])
+            self._received += len(pkt["payload"])
+            if self._received > BAMBU_MAX_STATE_BYTES:
+                self._received = 0
+                if len(json.dumps(self._state)) > BAMBU_MAX_STATE_BYTES:
+                    raise OSError("the printer reports far more than a printer has to say")
             if not was_active and self._state.get("gcode_state") in active:
                 self._cancelled = False  # a new print
             if _safe_int(report["print"].get("print_error")) == BAMBU_CANCELLED:
@@ -2597,6 +2801,8 @@ def sdcp_parse_status(msg: dict[str, Any]) -> dict[str, Any]:
     cur_list = status.get("CurrentStatus")
     cur_code = cur_list[0] if isinstance(cur_list, list) and cur_list else _safe_int(cur_list, 0)
     p_status = _safe_int(pinfo.get("Status"), 0)
+    if cur_list in (None, []) and pinfo.get("Status") is None:
+        _said(None)
 
     word, state = _SDCP_PRINT_STATUS.get(p_status or 0, (str(p_status), "idle"))
     if state == "idle" and cur_code == 1 and p_status != 8:
@@ -2665,7 +2871,7 @@ def flashforge_parse_progress(text: str) -> float:
 
 def flashforge_parse_status(text: str) -> tuple[str, str]:
     s = str(text or "")
-    m_st = re.search(r"MachineStatus:\s*([A-Z0-9_]+)", s, flags=re.IGNORECASE)
+    m_st = re.search(r"MachineStatus:[ \t]*([A-Z0-9_]+)", s, flags=re.IGNORECASE)
     raw_st = m_st.group(1).upper() if m_st else "READY"
     if "COMPLETED" in raw_st:  # BUILDING_COMPLETED: stays until someone confirms it on the printer
         state = "complete"
@@ -2677,7 +2883,7 @@ def flashforge_parse_status(text: str) -> tuple[str, str]:
         state = "idle"
     else:
         state = "idle"
-    m_fn = re.search(r"CurrentFile:\s*([^\r\n]+)", s, flags=re.IGNORECASE)
+    m_fn = re.search(r"CurrentFile:[ \t]*([^\r\n]+)", s, flags=re.IGNORECASE)
     fname = m_fn.group(1).strip()[:180] if m_fn else ""
     return state, fname
 
@@ -2700,6 +2906,8 @@ def _tcp_command_session_live(host: str, port: int, commands: list[str], timeout
                 if not chunk:
                     break
                 buf += chunk
+                if len(buf) > 64 * 1024:
+                    raise OSError("the printer sends more than an answer")
                 if b"ok\r\n" in buf or b"ok\n" in buf:
                     break
             responses.append(buf.decode("utf-8", errors="replace"))
@@ -2755,6 +2963,14 @@ def _seconds_left(elapsed: float, done: float, estimate: float | None, done_is_t
         return own_pace
     planned = estimate * (1.0 - done) if done_is_time else max(0.0, estimate - elapsed)
     return planned if own_pace is None else (1.0 - done) * planned + done * own_pace
+
+
+def _said(word: Any) -> str:
+    """The printer's word for its state. Without one nobody knows whether it prints, and "idle" would be a dangerous guess."""
+    text = str(word or "").strip()
+    if not text:
+        raise OSError("the printer answered, but did not say what it is doing")
+    return text
 
 
 def _add_progress(telemetry: dict[str, Any], raw_state: Any, elapsed: Any, remaining: Any) -> dict[str, Any]:
@@ -2880,7 +3096,7 @@ class BaseDriver:
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
@@ -2980,11 +3196,11 @@ class MoonrakerDriver(BaseDriver):
             chamber_temp = _safe_float(ch_s.get("temperature"))
         chamber_target = _safe_float(ch_h.get("target"))
 
-        raw_state = str(ps.get("state") or "standby").strip().lower()
         wh_state = str(wh.get("state") or "ready").strip().lower()
         if wh_state in {"shutdown", "error"}:
             state, raw_state = "failed", wh_state
         else:
+            raw_state = _said(ps.get("state")).lower()
             state = {"printing": "printing", "paused": "paused", "complete": "complete", "error": "failed"}.get(raw_state, "idle")
 
         # display_status holds the slicer's M73 progress, which is a share of the time, or else a copy of virtual_sdcard's
@@ -3058,9 +3274,9 @@ class MoonrakerDriver(BaseDriver):
         elif act == "preheat":
             lines: list[str] = []
             if p.get("nozzle") is not None:
-                lines.append(f"M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+                lines.append(f"M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=MAX_NOZZLE_C)}")
             if p.get("bed") is not None:
-                lines.append(f"M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+                lines.append(f"M140 S{_validate_temp(p['bed'], name='bed', max_c=MAX_BED_C)}")
             if not lines:
                 lines = ["M104 S200", "M140 S60"]
             ok, code, txt = self.hub._http_call(
@@ -3085,11 +3301,11 @@ class MoonrakerDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         ctype, body = _multipart_body(
             {"print": "true" if start_print else "false"},
@@ -3156,7 +3372,7 @@ class OctoPrintDriver(BaseDriver):
         bed = temps.get("bed") if isinstance(temps.get("bed"), dict) else {}
         chamber = temps.get("chamber") if isinstance(temps.get("chamber"), dict) else {}
 
-        raw_st = str((j_obj.get("state") or (p_obj.get("state") or {}).get("text") or "Operational")).strip().lower()
+        raw_st = _said(j_obj.get("state") or (p_obj.get("state") or {}).get("text")).lower()
         prog = j_obj.get("progress") if isinstance(j_obj.get("progress"), dict) else {}
         completion = _safe_float(prog.get("completion"), 0.0) or 0.0
         if "error" in raw_st:
@@ -3219,7 +3435,7 @@ class OctoPrintDriver(BaseDriver):
             overall_ok = True
             last_code = 200
             if p.get("nozzle") is not None:
-                nt = _validate_temp(p["nozzle"], name="nozzle", max_c=350.0)
+                nt = _validate_temp(p["nozzle"], name="nozzle", max_c=MAX_NOZZLE_C)
                 ok1, c1, t1 = self.hub._http_call(
                     f"{base}/api/printer/tool",
                     method="POST",
@@ -3230,7 +3446,7 @@ class OctoPrintDriver(BaseDriver):
                 last_code = c1
                 details.append(f"tool:{c1}")
             if p.get("bed") is not None:
-                bt = _validate_temp(p["bed"], name="bed", max_c=140.0)
+                bt = _validate_temp(p["bed"], name="bed", max_c=MAX_BED_C)
                 ok2, c2, t2 = self.hub._http_call(
                     f"{base}/api/printer/bed",
                     method="POST",
@@ -3270,11 +3486,11 @@ class OctoPrintDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         ctype, body = _multipart_body(
             {"select": "true", "print": "true" if start_print else "false"},
@@ -3369,7 +3585,7 @@ class PrusaLinkDriver(BaseDriver):
         pr = st_obj.get("printer") if isinstance(st_obj.get("printer"), dict) else {}
         job_inline = st_obj.get("job") if isinstance(st_obj.get("job"), dict) else {}
 
-        raw_st = str(pr.get("state") or "IDLE").strip().upper()
+        raw_st = _said(pr.get("state")).upper()
         # BUSY with a job is a part of the print (heating, a filament change), without one it is a menu or a self-test.
         has_job = bool(job_inline)
         st_map = {
@@ -3466,11 +3682,11 @@ class PrusaLinkDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         d_user, d_pass = self._digest_creds(printer)
         storage = str(printer.get("storage") or "usb").strip().strip("/") or "usb"
@@ -3575,11 +3791,11 @@ class BambuLanDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         host, _mqtt_port, serial, access_code = self._validate_target(printer)
         ftps_port = int(printer.get("ftps_port") or 990)
         ok_f, err_f = is_host_safe(host, ftps_port, allow_public=self.hub.allow_public_urls, allow_loopback=self.hub.allow_loopback_urls)
@@ -3591,13 +3807,15 @@ class BambuLanDriver(BaseDriver):
             if not up_res.get("ok", True):
                 return {"ok": False, "driver": self.name, "filename": safe_fn, "print_started": False, "detail": str(up_res.get("detail", "FTPS failed"))}
         else:
+            pieces = iter(_UploadBody([data], self.hub.check_start))
+            source = types.SimpleNamespace(read=lambda _size: next(pieces, b""))
             ftp = _ImplicitFTPTLS(tls_insecure=bool(printer.get("tls_insecure", True)), timeout=20.0)
             try:
                 ftp.connect(host, ftps_port)
                 ftp.login("bblp", access_code)
                 ftp.prot_p()
                 remote_path = f"/{safe_fn}"
-                ftp.storbinary(f"STOR {remote_path}", io.BytesIO(data), blocksize=65536)
+                ftp.storbinary(f"STOR {remote_path}", source)
                 ftp.quit()
             finally:
                 try:
@@ -3608,6 +3826,7 @@ class BambuLanDriver(BaseDriver):
         started = False
         detail = "FTPS upload complete"
         if start_print:
+            self.hub.check_start()
             cmd_res = self.command(
                 printer,
                 "project_file",
@@ -3702,20 +3921,20 @@ class ElegooSdcpDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
-        file_md5 = hashlib.md5(data).hexdigest()
+        file_md5 = _digest_of("md5", data)
         file_uuid = uuid.uuid4().hex
         total_size = len(data)
         chunks_sent = 0
 
         offset = 0
         while offset < total_size or (total_size == 0 and chunks_sent == 0):
-            chunk = memoryview(data)[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
+            chunk = data[offset : offset + SDCP_UPLOAD_CHUNK_BYTES]
             ctype, body = _multipart_body(
                 {
                     "S-File-MD5": file_md5,
@@ -3766,6 +3985,7 @@ class ElegooSdcpDriver(BaseDriver):
         started = False
         detail = f"Uploaded in {chunks_sent} chunk(s)"
         if start_print:
+            self.hub.check_start()
             cmd_res = self.command(printer, "start_print", {"filename": safe_fn})
             started = bool(cmd_res.get("ok"))
             detail = f"{detail}; start_print={'ok' if started else 'failed'}"
@@ -3789,7 +4009,7 @@ class SnapmakerV1Driver(BaseDriver):
         if not ok:
             raise OSError(f"Snapmaker v1 status failed (HTTP {code}): {txt[:140]}")
         obj = json.loads(txt) if txt.strip() else {}
-        raw_st = str(obj.get("status") or "IDLE").strip().upper()
+        raw_st = _said(obj.get("status")).upper()
         st_map = {"RUNNING": "printing", "PAUSED": "paused", "PAUSING": "paused", "STOPPING": "printing", "IDLE": "idle", "STOPPED": "idle"}
         nozzle = _safe_float(obj.get("nozzleTemperature"))
         nozzle_t = _safe_float(obj.get("nozzleTargetTemperature"))
@@ -3846,11 +4066,11 @@ class SnapmakerV1Driver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         tok = self._token(printer)
         q = f"?token={urllib.parse.quote(tok)}" if tok else ""
@@ -3865,6 +4085,7 @@ class SnapmakerV1Driver(BaseDriver):
         )
         started = False
         if ok and start_print:
+            self.hub.check_start()
             s_body = urllib.parse.urlencode({"token": tok, "filename": safe_fn}).encode("utf-8")
             ok_s, _cs, _ts = self.hub._http_call(
                 f"{base}/api/v1/start_print",
@@ -3907,7 +4128,8 @@ class FlashForgeDriver(BaseDriver):
         temps = flashforge_parse_temps(combined_temps)
         prog = flashforge_parse_progress(combined_prog)
         state, fname = flashforge_parse_status(combined_stat)
-        word = re.search(r"MachineStatus:\s*([A-Z0-9_]+)", str(combined_stat or ""), flags=re.IGNORECASE)
+        word = re.search(r"MachineStatus:[ \t]*([A-Z0-9_]+)", str(combined_stat or ""), flags=re.IGNORECASE)
+        _said(word and word.group(1))
         layers = re.search(r"Layer:\s*(\d+)\s*/\s*(\d+)", str(combined_prog or ""), flags=re.IGNORECASE)
         telemetry = {
             "online": True,
@@ -3927,7 +4149,7 @@ class FlashForgeDriver(BaseDriver):
             "updated_at": int(time.time()),
             "error": "",
         }
-        return _add_progress(telemetry, word.group(1) if word else "", None, None)
+        return _add_progress(telemetry, word.group(1), None, None)
 
     def command(self, printer: dict[str, Any], action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         act = str(action or "").strip().lower()
@@ -3945,9 +4167,9 @@ class FlashForgeDriver(BaseDriver):
             cmds.append("~G28")
         elif act == "preheat":
             if p.get("nozzle") is not None:
-                cmds.append(f"~M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=350.0)}")
+                cmds.append(f"~M104 S{_validate_temp(p['nozzle'], name='nozzle', max_c=MAX_NOZZLE_C)}")
             if p.get("bed") is not None:
-                cmds.append(f"~M140 S{_validate_temp(p['bed'], name='bed', max_c=140.0)}")
+                cmds.append(f"~M140 S{_validate_temp(p['bed'], name='bed', max_c=MAX_BED_C)}")
             if len(cmds) == 1:
                 cmds.extend(["~M104 S200", "~M140 S60"])
         elif act == "gcode":
@@ -3965,11 +4187,11 @@ class FlashForgeDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         host, _tcp_port = _printer_host_port(printer, self.default_port)
         up_port = int(printer.get("upload_port") or 8898)
         url_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
@@ -4139,7 +4361,7 @@ class DuetRrfDriver(BaseDriver):
         primary = toolheads[0] if toolheads else {"temp": None, "target": None}
 
         st_obj = res.get("state") if isinstance(res.get("state"), dict) else {}
-        raw_st = str(st_obj.get("status") or "idle").strip().lower()
+        raw_st = _said(st_obj.get("status")).lower()
         job = res.get("job") if isinstance(res.get("job"), dict) else {}
         st_map = {
             "processing": "printing",
@@ -4203,8 +4425,8 @@ class DuetRrfDriver(BaseDriver):
         elif act == "home":
             gcode = "G28"
         elif act == "preheat":
-            nozzle = _validate_temp(p.get("nozzle", 200), name="nozzle", max_c=350.0)
-            bed = _validate_temp(p.get("bed", 60), name="bed", max_c=140.0)
+            nozzle = _validate_temp(p.get("nozzle", 200), name="nozzle", max_c=MAX_NOZZLE_C)
+            bed = _validate_temp(p.get("bed", 60), name="bed", max_c=MAX_BED_C)
             gcode = f"M104 S{nozzle}\nM140 S{bed}"
         elif act == "gcode":
             gcode = validate_gcode_line(str(p.get("gcode") or p.get("line") or ""))
@@ -4222,11 +4444,11 @@ class DuetRrfDriver(BaseDriver):
         self,
         printer: dict[str, Any],
         filename: str,
-        data: bytes,
+        data: bytes | _StoredFile,
         *,
         start_print: bool = False,
     ) -> dict[str, Any]:
-        safe_fn = validate_upload_filename(filename)
+        safe_fn = printer_filename(filename)
         base = _printer_base_url(printer, self.default_port)
         dest = urllib.parse.quote(f"0:/gcodes/{safe_fn}", safe="/:")
         ok, code, txt = self._rrf_http(
@@ -4245,6 +4467,7 @@ class DuetRrfDriver(BaseDriver):
             ok = False
         started = False
         if ok and start_print:
+            self.hub.check_start()
             cmd = urllib.parse.quote(f'M32 "0:/gcodes/{safe_fn}"')
             ok_s, _cs, _ts = self._rrf_http(printer, f"{base}/rr_gcode?gcode={cmd}", method="GET", timeout=6.0)
             started = ok_s
@@ -4667,6 +4890,7 @@ _BUSY_WORDS = frozenset(
 _FREE_WORDS = frozenset(
     {"", "idle", "standby", "ready", "operational", "complete", "finish", "finished", "building_completed", "cancelled", "stopped"}
 )
+_START_STOPPED = "The start was stopped before the print began"
 _SILENT_DRIVERS = frozenset({"duet_rrf", "snapmaker_v1", "flashforge"})  # "idle" after a good and after a bad end
 OFFLINE_ALERT_SEC = 120.0  # a printer that prints and does not answer: Wi-Fi comes and goes, tell a person after this time
 OFFLINE_GIVE_UP_SEC = 24 * 3600.0  # on top of the time the print still needed
@@ -4697,13 +4921,15 @@ def _print_name(raw: Any) -> str:
     return str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()[:180]
 
 
+def _name_stem(raw: Any) -> str:
+    """The name as a printer has it, without the ending."""
+    name = _plain_name(_print_name(raw))
+    return next((name[: -len(ext)] for ext in ALLOWED_UPLOAD_EXTENSIONS if name.lower().endswith(ext)), name)
+
+
 def _name_key(raw: Any) -> str:
     """To compare names: printers leave out the ending, or change its case."""
-    name = _print_name(raw).lower()
-    for ext in ALLOWED_UPLOAD_EXTENSIONS:
-        if name.endswith(ext):
-            return name[: -len(ext)]
-    return name
+    return _name_stem(raw).lower()
 
 
 def _first_num(telem: dict[str, Any], *keys: str) -> float | None:
@@ -4733,7 +4959,23 @@ def _printer_model_keys(printer: dict[str, Any]) -> set[str]:
     return (keys | {_model_key(printer.get("preset_id"))}) - {"", brand}
 
 
-_KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() for key in _printer_model_keys({**x, "preset_id": x["id"]}))
+_KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() if x["brand"] != "Generic" for key in _printer_model_keys({**x, "preset_id": x["id"]}))
+
+
+@functools.lru_cache(maxsize=512)
+def _made_for_another(brand: str, model: str, preset_id: str, made_for: str) -> bool:
+    """Whether a file was sliced for a printer that the hub knows and that is not this one."""
+    models = _printer_model_keys({"brand": brand, "model": model, "preset_id": preset_id})
+    return _model_key(made_for) in _KNOWN_MODELS - models and bool(models & _KNOWN_MODELS)
+
+
+def _other_model(printer: dict[str, Any] | None, job: dict[str, Any]) -> str:
+    """The model this file was sliced for, if that is not the printer it is meant to run on."""
+    meta = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+    made_for = str(meta.get("printer_model") or "")
+    if printer is None or not made_for:
+        return ""
+    return made_for if _made_for_another(*(str(printer.get(k) or "") for k in ("brand", "model", "preset_id")), made_for) else ""
 
 
 _HISTORY_FIELDS = (
@@ -4865,30 +5107,27 @@ class _UploadToDisk:
 
     def discard(self) -> None:
         """Nothing is left behind, unless the file was moved to its place."""
-        self._out.close()
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        for step in (self._out.close, self.path.unlink):  # closing writes the rest, which fails again on a full disk
+            try:
+                step()
+            except OSError:
+                pass
 
 
-def _file_for_details(filename: str, path: Path) -> bytes:
+def _file_for_details(filename: str, path: Path) -> bytes | _StoredFile:
     """As much of a sliced file as its details need: the start and the end, but all of an archive."""
-    size = path.stat().st_size
-    with path.open("rb") as fh:
-        head = fh.read(UPLOAD_HEAD_BYTES)
-        if filename.lower().endswith(".3mf") or head[:4] == b"PK\x03\x04" or size <= UPLOAD_HEAD_BYTES + UPLOAD_TAIL_BYTES:
-            fh.seek(0)
-            return fh.read()
-        fh.seek(-UPLOAD_TAIL_BYTES, os.SEEK_END)
-        return head + fh.read()
+    stored = _StoredFile(path)
+    if len(stored) <= UPLOAD_HEAD_BYTES + UPLOAD_TAIL_BYTES:
+        return stored[:]
+    if filename.lower().endswith(".3mf") or stored[:4] == b"PK\x03\x04":
+        return stored
+    return stored[:UPLOAD_HEAD_BYTES] + stored[-UPLOAD_TAIL_BYTES:]
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for piece in iter(lambda: fh.read(ARRIVING_PIECE_BYTES), b""):
-            digest.update(piece)
+def _digest_of(kind: str, data: bytes | _StoredFile) -> str:
+    digest = hashlib.new(kind)
+    for start in range(0, len(data), UPLOAD_PIECE_BYTES):
+        digest.update(data[start : start + UPLOAD_PIECE_BYTES])
     return digest.hexdigest()
 
 
@@ -5063,6 +5302,8 @@ class PrintFarmHub:
         self._ai_slots = threading.BoundedSemaphore(PARALLEL_AI_CHECKS)
         self._starting_jobs: set[str] = set()
         self._starting_printers: set[str] = set()
+        self._stoppable: dict[str, str] = {}  # printers whose start can still be called off -> "cancel", "stop" or "estop" if it was
+        self._sending = threading.local()
         self._poll_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
         self._poll_wake = threading.Event()
@@ -5154,15 +5395,27 @@ class PrintFarmHub:
             except (OSError, ValueError, TypeError) as exc:
                 _keep_damaged(s_file, exc)
 
-    def _save_printers_locked(self) -> None:
+    def _save_printers_locked(self, without: str = "") -> None:
         if self.data_dir is None:
             return
-        _atomic_write_json(self.data_dir / "printers.json", self.printers, mode=0o600)
+        _atomic_write_json(self.data_dir / "printers.json", {k: v for k, v in self.printers.items() if k != without}, mode=0o600)
 
     def _save_queue_locked(self) -> None:
         if self.data_dir is None:
             return
         _atomic_write_json(self.data_dir / "queue.json", self.queue, mode=0o644)
+
+    def _change_queue_locked(self, new: list[dict[str, Any]]) -> None:
+        """What could not be saved did not happen: else a job would be there although an error was answered."""
+        old, self.queue = self.queue, new
+        try:
+            self._save_queue_locked()
+        except OSError:
+            self.queue = old
+            raise
+
+    def _add_job_locked(self, job: dict[str, Any]) -> None:
+        self._change_queue_locked([*self._queue_with_room_locked(), job])
 
     def _save_workers_locked(self) -> None:
         if self.data_dir is None:
@@ -5267,7 +5520,10 @@ class PrintFarmHub:
         running = {job["job_id"] for job in self.prints.values() if job["job_id"]}
         for item in self.queue:
             jid = str(item.get("id") or "")
-            wanted = "printing" if jid in running else (results.get(jid, "unknown") if item.get("status") == "printing" else item.get("status"))
+            # Still waiting, but sent to a printer: the hub stopped during the start. It may have been printed, so it must not
+            # start by itself again.
+            seen = item.get("status") == "printing" or (item.get("status") == "queued" and item.get("tried_on"))
+            wanted = "printing" if jid in running else results.get(jid, "unknown") if seen else item.get("status")
             if wanted != item.get("status"):
                 item["status"] = wanted
                 changed = True
@@ -5357,6 +5613,7 @@ class PrintFarmHub:
             hdrs["Authorization"] = basic_hdr
         if isinstance(body, _UploadBody):
             hdrs["Content-Length"] = str(len(body))
+            body.check = self.check_start
         extra_sec = (digest_pass,) if digest_pass else ()
         if self._http_client_override is not None:
             try:
@@ -5460,6 +5717,7 @@ class PrintFarmHub:
         parts = urllib.parse.urlsplit(url)
         kind = http.client.HTTPSConnection if parts.scheme.lower() == "https" else http.client.HTTPConnection
         conn = kind(str(parts.hostname), parts.port or kind.default_port, timeout=timeout)
+        conn.response_class = _LimitedResponse
         conn.auto_open = 0  # it must never connect by itself, without these checks
         try:
             conn.connect()
@@ -5766,6 +6024,11 @@ class PrintFarmHub:
                 raise ValueError(f"Printer registry limit reached (max {MAX_PRINTERS})")
 
         merged_in = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
+        for key in ("url", "camera_url"):  # as the hub shows them, without the password
+            if REDACTED_VALUE in str(merged_in.get(key) or ""):
+                if redact_url(str(existing.get(key) or "")) != str(merged_in[key]).strip():
+                    raise ValueError(f"Enter the whole {key} again, with its password: the hub does not show the saved one")
+                merged_in[key] = existing[key]
 
         preset_id = str(merged_in.get("preset_id") or merged_in.get("preset") or existing.get("preset_id") or "").strip().lower()
         preset = PRINTER_PRESETS.get(preset_id) if preset_id else None
@@ -5889,8 +6152,16 @@ class PrintFarmHub:
             record["telemetry"]["online"] = record["state"] != "offline"
 
         with self._lock:
+            before = self.printers.get(pid)
             self.printers[pid] = record
-            self._save_printers_locked()
+            try:
+                self._save_printers_locked()
+            except OSError:
+                if before is None:
+                    del self.printers[pid]
+                else:
+                    self.printers[pid] = before
+                raise
             if bool(existing.get("auto_next")) != record["auto_next"]:
                 # Nobody has said yet that the bed is free. While something prints, its end will ask for that.
                 self._printer_state_locked(pid)["bed_clear"] = not record["auto_next"] or pid in self.prints
@@ -5912,6 +6183,7 @@ class PrintFarmHub:
         with self._lock:
             if pid not in self.printers:
                 return False
+            self._save_printers_locked(without=pid)
             if pid in self.prints:
                 self._end_print_locked(pid, "unknown")
             del self.printers[pid]
@@ -5922,7 +6194,6 @@ class PrintFarmHub:
             self._picture_watch.forget(pid)
             self._snapshot_cache.pop(pid, None)
             self._snapshot_turns.pop(pid, None)
-            self._save_printers_locked()
         self._forget_connections(pid)
         self._sync_fleet_transitions()
         return True
@@ -6333,12 +6604,13 @@ class PrintFarmHub:
     def _link_queued_job_locked(self, pid: str, job: dict[str, Any]) -> None:
         """A print that began at the printer may be a file the hub sent there, or one whose start was not confirmed."""
         for item in reversed(self.queue):
-            tried = item.get("tried_on") == pid and 0 <= time.time() - _num(item.get("tried_at"), top=1e11) < 900
+            tried = item.get("tried_on") == pid and -120 <= job["started_at"] - _num(item.get("tried_at"), top=1e11) < 900
             sent = item.get("status") == "uploaded" and item.get("printer_id") == pid
             if (sent or (tried and item.get("status") != "printing")) and _name_key(item.get("filename")) == _name_key(job["seen_name"]):
                 item["status"] = "printing"
                 item["started_at"] = int(job["started_at"])
                 job["job_id"] = str(item["id"])
+                job["filename"] = str(item["filename"])
                 job["source"] = str(item.get("source") or "")
                 self._describe_print_locked(job, item.get("metadata") or {}, str(item.get("thumb") or ""))
                 return
@@ -6352,21 +6624,20 @@ class PrintFarmHub:
             name = job["filename"]
         if self.data_dir is None or not name:
             return
-        for ext in ("",) + ALLOWED_UPLOAD_EXTENSIONS:
-            if _SAFE_FILENAME_RE.fullmatch(name + ext) and ".." not in name:
-                path = self.data_dir / "uploads" / pid / (name + ext)
-                try:
-                    data = _file_for_details(path.name, path) if path.is_file() else b""
-                except OSError:
-                    data = b""
-                if data:
-                    meta = parse_gcode_metadata(name + ext, data)
-                    thumb = self._keep_thumbnail(name + ext, data)
-                    with self._lock:
-                        if self.prints.get(pid) is job:
-                            self._describe_print_locked(job, meta, thumb)
-                            self._save_tracking_locked()
-                    return
+        try:
+            stored = [path for path in (self.data_dir / "uploads" / pid).glob("*") if _name_stem(path.name) == _name_stem(name) and path.is_file()]
+            path = max(stored, key=lambda x: (x.name == name, x.stat().st_mtime), default=None)
+            data = _file_for_details(path.name, path) if path is not None else b""
+        except OSError:
+            return
+        if path is None or not data:
+            return
+        meta = parse_gcode_metadata(path.name, data)
+        thumb = self._keep_thumbnail(path.name, data)
+        with self._lock:
+            if self.prints.get(pid) is job:
+                self._describe_print_locked(job, meta, thumb)
+                self._save_tracking_locked()
 
     # ------------------------------------------------------------------
     # Print History & Settings for Its Costs
@@ -6447,11 +6718,23 @@ class PrintFarmHub:
         """Execute a native brand command (`pause`, `resume`, `cancel`, `estop`, `home`, `preheat`, `gcode`)."""
         printer = self._get_printer_internal(printer_id)
         driver = self.drivers[printer["driver"]]
-        res = driver.command(printer, action, params or {})
+        act = str(action or "").strip().lower()
+        with self._lock:
+            starting = act in {"cancel", "stop", "estop"} and printer["id"] in self._stoppable
+            if starting:  # before the printer is told: the file may be on its way to it, and would be printed then
+                self._stoppable[printer["id"]] = act
+        try:
+            res = driver.command(printer, action, params or {})
+        except Exception as exc:
+            if not starting or act == "estop":
+                raise
+            res = {"ok": False, "driver": driver.name, "action": act, "detail": str(exc)}
+        if starting and act != "estop":  # there was nothing yet for the printer to cancel
+            res.update({"ok": True, "detail": _START_STOPPED})
         res["printer_id"] = printer["id"]
         if res.get("detail"):
             res["detail"] = scrub_text(str(res["detail"]), _printer_secrets(printer))
-        if res.get("ok") and str(action or "").strip().lower() in {"cancel", "stop", "estop"}:
+        if res.get("ok") and act in {"cancel", "stop", "estop"}:
             with self._lock:
                 job = self.prints.get(printer["id"])
                 if job is not None:
@@ -6473,10 +6756,13 @@ class PrintFarmHub:
         enqueue: bool = False,
         source: str = "api",
         needs: Any = None,
+        bed_clear: bool = False,
     ) -> dict[str, Any]:
         """Validate, parse metadata, archive file, and push via native driver or enqueue.
 
-        The printer "any" is for the queue: `needs` then says which printers may take the job.
+        The printer "any" is for the queue: `needs` then says which printers may take the job. `bed_clear`: the person who
+        starts this print has looked at the bed. A slicer cannot say so: on a printer whose last print nobody has removed yet,
+        its file waits in the queue, where "Bed is clear" on the page starts it.
         """
         if str(printer_id or "").strip().lower() == "any" and "any" not in self.printers:
             if not enqueue:
@@ -6485,6 +6771,10 @@ class PrintFarmHub:
         else:
             printer = self._get_printer_internal(printer_id)
         safe_fn = validate_upload_filename(filename)
+        waits = False
+        if start_print and not enqueue and not bed_clear:
+            with self._lock:
+                waits = enqueue = not self._printer_state_locked(printer["id"])["bed_clear"]
         on_disk = data if isinstance(data, _UploadToDisk) else None
         size = on_disk.size if on_disk is not None else len(data)
         if size > MAX_UPLOAD_BYTES:
@@ -6496,8 +6786,6 @@ class PrintFarmHub:
         details = _file_for_details(safe_fn, on_disk.path) if on_disk is not None else data
         meta = parse_gcode_metadata(safe_fn, details)
         thumb = self._keep_thumbnail(safe_fn, details)
-        if on_disk is not None:
-            data = details if len(details) == size else b""  # read again only if a printer gets it now
         del details
 
         archived_path = ""
@@ -6540,10 +6828,14 @@ class PrintFarmHub:
 
         if enqueue:
             with self._lock:
-                if not self._room_in_queue_locked():
-                    raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-                self.queue.append(job_rec)
-                self._save_queue_locked()
+                self._add_job_locked(job_rec)
+            if waits:
+                name = printer.get("name") or printer["id"]
+                self._emit_alert(
+                    "bed_not_clear",
+                    f"{safe_fn} waits in the queue: nobody has confirmed yet that the bed of {name} is clear. Do that on the page of the hub.",
+                    {"printer_id": printer["id"], "job_id": job_id, "filename": safe_fn},
+                )
             return {
                 "ok": True,
                 "queued": True,
@@ -6557,25 +6849,28 @@ class PrintFarmHub:
         busy = self._claim_printer(printer["id"]) if start_print else ""
         claimed = start_print and not busy
         try:
-            if not data and on_disk is not None:
-                data = Path(archived_path or on_disk.path).read_bytes()
-            driver_res = driver.upload(printer, safe_fn, data, start_print=claimed)
+            if on_disk is not None:
+                data = _StoredFile(Path(archived_path or on_disk.path))
+            driver_res = self._send_and_start(printer, safe_fn, data) if claimed else driver.upload(printer, safe_fn, data, start_print=False)
             driver_res["detail"] = scrub_text(str(driver_res.get("detail") or ""), _printer_secrets(printer))
             if claimed and driver_res.get("ok") and driver_res.get("print_started"):
                 self._print_was_started(printer, job_rec, queued=False)
         finally:
             if claimed:
                 self._release_printer(printer["id"])
+        other = _other_model(printer, job_rec)
+        if other and driver_res.get("print_started"):
+            self._emit_alert(
+                "other_model",
+                f"{safe_fn} was sliced for a {other} and now starts on {printer.get('name') or printer['id']}. If that is wrong, stop it now.",
+                {"printer_id": printer["id"], "job_id": job_id, "filename": safe_fn},
+            )
         if busy and driver_res.get("ok"):
             driver_res["detail"] = f"The file was sent, but not started: {busy}"
         job_rec["status"] = "printing" if driver_res.get("print_started") else ("uploaded" if driver_res.get("ok") else "upload_failed")
         job_rec["driver_result"] = driver_res
 
-        if meta.get("filament_type"):
-            with self._lock:
-                if printer["id"] in self.printers:
-                    self.printers[printer["id"]]["material"] = normalize_material(str(meta["filament_type"]))
-                    self._save_printers_locked()
+        self._note_material(printer["id"], meta)
 
         return {
             "ok": bool(driver_res.get("ok")),
@@ -6592,19 +6887,21 @@ class PrintFarmHub:
 
     def list_queue(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._job_view(item) for item in self.queue]
+            return [self._job_view(item, _other_model(self.printers.get(str(item.get("printer_id"))), item)) for item in self.queue]
 
     @staticmethod
-    def _job_view(item: dict[str, Any]) -> dict[str, Any]:
+    def _job_view(item: dict[str, Any], made_for: str = "") -> dict[str, Any]:
         view = {k: v for k, v in item.items() if k not in {"archived_path", "tried_on", "tried_at", "thumb"}}
         view["has_thumbnail"] = bool(item.get("thumb"))
+        if made_for:
+            view["made_for"] = made_for
         return view
 
     # ------------------------------------------------------------------
     # Pictures of the Sliced Files
     # ------------------------------------------------------------------
 
-    def _keep_thumbnail(self, filename: str, data: bytes) -> str:
+    def _keep_thumbnail(self, filename: str, data: bytes | _StoredFile) -> str:
         """Store the picture that the slicer put into a file. Returns its name, or "" if there is none."""
         extract = globals().get("extract_thumbnail")
         if self.data_dir is None or extract is None:
@@ -6681,16 +6978,17 @@ class PrintFarmHub:
             if shutil.disk_usage(root).free >= KEEP_FREE_BYTES + size:
                 return
 
-    def _room_in_queue_locked(self) -> bool:
+    def _queue_with_room_locked(self) -> list[dict[str, Any]]:
         """Jobs that were sent to a printer stay listed, but the oldest of them make room for new ones."""
-        while len(self.queue) >= MAX_QUEUE_ITEMS:
-            done = next((item for item in self.queue if item.get("status") in _DONE_JOBS), None) or next(
-                (item for item in self.queue if item.get("status") == "printing"), None
+        queue = list(self.queue)
+        while len(queue) >= MAX_QUEUE_ITEMS:
+            done = next((item for item in queue if item.get("status") in _DONE_JOBS), None) or next(
+                (item for item in queue if item.get("status") == "printing"), None
             )
             if done is None:
-                return False
-            self.queue.remove(done)
-        return True
+                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
+            queue.remove(done)
+        return queue
 
     def enqueue_job(self, raw: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(raw, dict):
@@ -6718,7 +7016,7 @@ class PrintFarmHub:
                 candidate = max(found, key=lambda p: p.stat().st_mtime)
                 archived_path = str(candidate)
                 size_bytes = candidate.stat().st_size
-                sha256 = _file_sha256(candidate)
+                sha256 = _digest_of("sha256", _StoredFile(candidate))
                 details = _file_for_details(safe_fn, candidate)
                 meta = parse_gcode_metadata(safe_fn, details)
                 thumb = self._keep_thumbnail(safe_fn, details)
@@ -6741,10 +7039,7 @@ class PrintFarmHub:
         if anywhere:
             job_rec["needs"] = self._clean_needs(raw.get("needs"), meta)
         with self._lock:
-            if not self._room_in_queue_locked():
-                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-            self.queue.append(job_rec)
-            self._save_queue_locked()
+            self._add_job_locked(job_rec)
         return {"ok": True, "job": self._job_view(job_rec)}
 
     @staticmethod
@@ -6774,9 +7069,9 @@ class PrintFarmHub:
             raise ValueError("Provide the new place in the queue as the whole number 'to'")
         with self._lock:
             job = self._find_job_locked(job_id)
-            self.queue.remove(job)
-            self.queue.insert(max(0, min(to, len(self.queue))), job)
-            self._save_queue_locked()
+            queue = [item for item in self.queue if item is not job]
+            queue.insert(max(0, min(to, len(queue))), job)
+            self._change_queue_locked(queue)
             return {"ok": True, "queue": self.list_queue()}
 
     def repeat_job(self, job_id: str) -> dict[str, Any]:
@@ -6789,10 +7084,7 @@ class PrintFarmHub:
             job.update({"id": f"job-{secrets.token_hex(6)}", "status": "queued", "start_print": False, "created_at": int(time.time())})
             if "needs" in job:
                 job["printer_id"] = "any"
-            if not self._room_in_queue_locked():
-                raise ValueError(f"Print queue limit reached (max {MAX_QUEUE_ITEMS})")
-            self.queue.append(job)
-            self._save_queue_locked()
+            self._add_job_locked(job)
             return {"ok": True, "job": self._job_view(job)}
 
     def _find_job_locked(self, job_id: str) -> dict[str, Any]:
@@ -6886,14 +7178,16 @@ class PrintFarmHub:
     def _claim_printer(self, printer_id: str, *, must_be_free: bool = False) -> str:
         """Reserve a printer for the start of one print, after a look at what it does right now.
 
-        Returns why it cannot start, or "" if it is reserved; then `_release_printer` must follow. A person may try a
-        printer that does not answer or shows an error; the hub itself (`must_be_free`) may not.
+        Returns why it cannot start, or "" if it is reserved; then `_release_printer` must follow. Nothing starts on a
+        printer that does not answer: it may be printing. A person may try one that shows an error; the hub itself
+        (`must_be_free`) may not.
         """
         pid = str(printer_id)
         with self._lock:
             if pid in self._starting_printers:
                 return "another print is just being started on this printer"
             self._starting_printers.add(pid)
+            self._stoppable[pid] = ""
         why = "the printer could not be checked"
         try:
             res = self.poll_printer(pid, settle=True)
@@ -6906,8 +7200,8 @@ class PrintFarmHub:
                     why += " (it does not answer now)" if state == "offline" else ""
                 elif state in _ACTIVE_STATES:
                     why = "the printer is printing"
-                elif must_be_free and (not res["ok"] or state == "offline" or not telem.get("online")):
-                    why = "the printer does not answer"
+                elif not res["ok"] or state == "offline" or not telem.get("online"):
+                    why = "the printer does not answer, so nobody knows whether it is free. Check that it is on and in the network"
                 elif must_be_free and (state not in {"idle", "complete"} or str(telem.get("raw_state") or "").strip().lower() not in _FREE_WORDS):
                     why = f"the printer says '{telem.get('raw_state') or state}'"
                 else:
@@ -6920,6 +7214,40 @@ class PrintFarmHub:
     def _release_printer(self, printer_id: str) -> None:
         with self._lock:
             self._starting_printers.discard(str(printer_id))
+            self._stoppable.pop(str(printer_id), None)
+
+    def check_start(self) -> None:
+        """Asked while a file goes to a printer, and right before its start: somebody may have pressed stop meanwhile."""
+        pid = getattr(self._sending, "printer_id", "")
+        with self._lock:
+            if self._stoppable.get(pid):
+                raise OSError(_START_STOPPED)
+
+    def _send_and_start(self, printer: dict[str, Any], filename: str, data: Any) -> dict[str, Any]:
+        """Send a file to a claimed printer and start it, unless somebody presses stop before that."""
+        pid = str(printer["id"])
+        driver = self.drivers[printer["driver"]]
+        self._sending.printer_id = pid
+        try:
+            res = driver.upload(printer, filename, data, start_print=True)
+        except Exception:
+            with self._lock:
+                if not self._stoppable.get(pid):
+                    raise
+            res = {"ok": False}
+        finally:
+            self._sending.printer_id = ""
+        with self._lock:
+            action = self._stoppable.pop(pid, "")  # from here on, a stop is the matter of the printer alone
+        if action:
+            # The start may have reached the printer after the stop did.
+            try:
+                driver.command(printer, action, {})
+            except Exception as exc:
+                if res.get("print_started"):
+                    raise OSError(f"The print was to be stopped, but that failed. Stop it at the printer now: {exc}") from None
+            res = {**res, "ok": False, "print_started": False, "detail": _START_STOPPED}
+        return res
 
     def start_queued_job(self, job_id: str, printer_id: str = "") -> dict[str, Any]:
         """A person starts a job of the queue; one for "any" printer needs a printer, unless only one is possible."""
@@ -6967,6 +7295,16 @@ class PrintFarmHub:
             raise ValueError(f"Choose a printer for this job: {', '.join(free)}" if free else "No free printer fits this job")
         return free[0]
 
+    def _note_material(self, pid: str, meta: dict[str, Any]) -> None:
+        """What was sent last is what the printer is loaded with. The print is under way: a full disk must not turn it into an error."""
+        with self._lock:
+            if meta.get("filament_type") and pid in self.printers:
+                self.printers[pid]["material"] = normalize_material(str(meta["filament_type"]))
+                try:
+                    self._save_printers_locked()
+                except OSError as exc:
+                    print(f"WARN: the printers could not be saved: {exc}", flush=True)
+
     def _start_queued_job(self, jid: str, pid: str) -> dict[str, Any]:
         """Send a job to a printer that is reserved for it, and start it."""
         with self._lock:
@@ -6976,14 +7314,13 @@ class PrintFarmHub:
         arch = str(job_copy.get("archived_path") or "")
         if not arch or not Path(arch).is_file():
             raise ValueError("Queued job file is not archived on disk")
-        data = Path(arch).read_bytes()
+        data = _StoredFile(Path(arch))
         printer = self._get_printer_internal(pid)
-        driver = self.drivers[printer["driver"]]
         with self._lock:
             # Kept on the disk first: if the hub stops now, it knows this print again and does not start it twice.
             target.update({"tried_on": pid, "tried_at": int(time.time()), "status": "queued"})
             self._save_queue_locked()
-        dres = driver.upload(printer, fn, data, start_print=True)
+        dres = self._send_and_start(printer, fn, data)
         dres["detail"] = scrub_text(str(dres.get("detail") or ""), _printer_secrets(printer))
 
         if dres.get("ok") and dres.get("print_started"):
@@ -6994,11 +7331,8 @@ class PrintFarmHub:
             new_status = "failed"
 
         meta = job_copy.get("metadata") if isinstance(job_copy.get("metadata"), dict) else {}
-        if meta.get("filament_type") and dres.get("ok"):
-            with self._lock:
-                if pid in self.printers:
-                    self.printers[pid]["material"] = normalize_material(str(meta["filament_type"]))
-                    self._save_printers_locked()
+        if dres.get("ok"):
+            self._note_material(pid, meta)
         with self._lock:
             if dres.get("ok"):
                 target["printer_id"] = pid
@@ -7009,7 +7343,7 @@ class PrintFarmHub:
                 self._print_was_started(printer, target, queued=True)
             elif target["status"] == "queued":
                 target["status"] = new_status
-            self._save_queue_locked()
+            self._save_tracking_locked(queue=True)
         return {
             "ok": bool(dres.get("ok")),
             "status": new_status,
@@ -7122,11 +7456,10 @@ class PrintFarmHub:
     def delete_queued_job(self, job_id: str) -> bool:
         jid = str(job_id or "").strip()
         with self._lock:
-            before = len(self.queue)
-            self.queue = [item for item in self.queue if item.get("id") != jid]
-            if len(self.queue) == before:
+            queue = [item for item in self.queue if item.get("id") != jid]
+            if len(queue) == len(self.queue):
                 return False
-            self._save_queue_locked()
+            self._change_queue_locked(queue)
             return True
 
     # ------------------------------------------------------------------
@@ -7172,7 +7505,9 @@ class PrintFarmHub:
                 )
             fetch_url = f"{self.go2rtc_url}/api/frame.jpeg?src={urllib.parse.quote(pid)}"
             routed_go2rtc = True
-        elif printer["driver"] == "prusalink":
+        elif printer["driver"] == "prusalink" and (  # another camera must not learn the printer's password
+            urllib.parse.urlsplit(cam_url).hostname == _printer_host_port(printer, 80)[0].strip("[]").lower()
+        ):
             if printer.get("api_key"):
                 hdrs["X-Api-Key"] = str(printer["api_key"])
             digest_user = str(printer.get("username") or "maker").strip() or "maker"
@@ -8868,7 +9203,7 @@ main{padding-top:16px;}
 </nav>
 <main id="main" tabindex="-1">
   <div class="notice" id="lock" hidden>
-    <p id="lock-say">You can look. To control printers, enter the access token (APP_API_TOKEN).</p>
+    <p id="lock-say">You can look. To control printers, enter the access token. It is the APP_API_TOKEN that "pc apps credentials printfarm-hub" shows on the Master, or the dashboard under Logs &amp; logins.</p>
     <form id="lock-form"><input type="text" name="username" value="printlab" autocomplete="username" hidden>
       <input id="lock-token" type="password" aria-label="Access token" autocomplete="current-password" placeholder="Access token"><button class="main">Unlock</button></form>
   </div>
@@ -9090,24 +9425,25 @@ main{padding-top:16px;}
     if (text) { $("lock-say").textContent = text; }
     show($("lock"), !!text || !token);
   }
+  var WHERE = 'It is the APP_API_TOKEN that "pc apps credentials printfarm-hub" shows on the Master, or the dashboard under Logs & logins.';
   function setToken(val) {
     token = keep("sessionStorage", "pc_hub_token", String(val || "").trim());
     $("token").value = token;
     $("lock-token").value = "";
-    $("lock-say").textContent = "You can look. To control printers, enter the access token (APP_API_TOKEN).";
+    $("lock-say").textContent = "You can look. To control printers, enter the access token. " + WHERE;
     show($("lock"), !token);
     toast(token ? "Token set. It is kept until this tab is closed." : "Token forgotten.");
   }
   function refused(code) {
     if (code !== 401 && code !== 403) { return; }
-    lockSay(token ? "The hub did not accept this token. Nothing was changed." : "Nothing was changed: this needs the access token (APP_API_TOKEN).");
+    lockSay((token ? "The hub did not accept this token. Nothing was changed. " : "Nothing was changed: this needs the access token. ") + WHERE);
     $("lock-token").focus();
   }
   function answer(code, text) {
     var data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
     if (code >= 200 && code < 300) { return data; }
-    var err = new Error(data.error || ("The hub answered with error " + code));
+    var err = new Error(code === 401 ? "Nothing was changed: the access token is missing or wrong" : data.error || ("The hub answered with error " + code));
     err.code = code;
     throw err;
   }
@@ -9149,24 +9485,34 @@ main{padding-top:16px;}
   function picture(cls, none) {
     var img = el("img", cls + " noimg");
     img._bad = 0; img._at = -1e9;
-    img.addEventListener("load", function(){ img._busy = false; img._bad = 0; img.classList.remove("noimg"); show(none, false); });
-    img.addEventListener("error", function(){ img._busy = false; img._bad += 1; if (img._bad > 1 || img.classList.contains("noimg")) { img.classList.add("noimg"); show(none, true); } });
+    img._none = function(){ img._busy = false; img._bad += 1; if (img._bad > 1 || img.classList.contains("noimg")) { img.classList.add("noimg"); show(none, true); } };
+    img.addEventListener("load", function(){ img._busy = false; img._bad = 0; img.classList.remove("noimg"); show(none, false); loadPics(); });
+    img.addEventListener("error", function(){ img._none(); loadPics(); });
     show(none, false);
     return img;
   }
   function load(img, pid, every) {
     var now = Date.now();
-    if (img._busy && now - img._at < 30000) { return; }
+    if (img._busy) { return; }
     if (now - img._at < (img._bad ? 30000 : every)) { return; }
     img._busy = true; img._at = now;
     img.src = "/api/printers/" + encodeURIComponent(pid) + "/snapshot?t=" + now;
   }
   function loadPics() {
     if (document.hidden || !$("full").hidden) { return; }
-    pics.forEach(function(c){ if (c._seen && c.shows()) { load(c.img, c.item.id, 4500); } });
+    var now = Date.now(), busy = 0;
+    pics.forEach(function(c){
+      if (c.img._busy && now - c.img._at >= 30000) { c.img.removeAttribute("src"); c.img._none(); }
+      busy += c.img._busy ? 1 : 0;
+    });
+    // A browser opens only 6 connections to one hub. Cameras that hang must leave some for the emergency stop.
+    pics.slice().sort(function(a, b){ return a.img._at - b.img._at; }).forEach(function(c){
+      if (busy < 3 && c._seen && c.shows()) { load(c.img, c.item.id, 4500); busy += c.img._busy && c.img._at >= now ? 1 : 0; }
+    });
   }
   function gone(node) {
     sight.unobserve(node);
+    if (node.img) { node.img.removeAttribute("src"); }
     pics = pics.filter(function(c){ return c !== node; });
   }
 
@@ -9329,6 +9675,7 @@ main{padding-top:16px;}
     return !made || isModel(p, made) || !S.status.printers.some(function(x){ return isModel(x, made); });
   }
   // The hub only waits for a look at the bed where the next job starts by itself. Elsewhere its "clear" was never confirmed.
+  function madeFor(j) { return j.made_for ? title(j.filename) + " was sliced for another printer: " + j.made_for + ". " : ""; }
   function sureClear(p) { return p.auto_next === true && p.bed_clear === true; }
   function plan(st) {
     var by = {};
@@ -9466,6 +9813,11 @@ main{padding-top:16px;}
     // Sending a large file to the printer takes a while: the key says so until the hub has answered.
     function busy(text) { c.busy = true; put(h.bigT, text); put(h.bigS, j ? title(j.filename) : ""); }
     function rested() { c.busy = false; fillCard(c, c.item); }
+    if (c.big === "clear" && p.auto_next && j && j.made_for && !c.meant) {
+      sure(c, h.big, madeFor(j) + "Start it on " + p.name + " all the same?", "Do not start", "Yes, the bed is clear, start", function(){ c.meant = true; bigPress(c); });
+      return;
+    }
+    c.meant = false;
     if (c.big === "clear") {
       // The ended print and the job this key named go along, so the hub can refuse if either has changed meanwhile.
       busy(p.auto_next && j ? "Starting, please wait" : "One moment");
@@ -9477,8 +9829,8 @@ main{padding-top:16px;}
     }
     if (!j) { return; }
     var go = function(btn){ busy("Starting, please wait"); startJob(btn, j, p).then(rested); };
-    if (sureClear(p)) { go(h.big); return; }
-    sure(c, h.big, "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
+    if (sureClear(p) && !j.made_for) { go(h.big); return; }
+    sure(c, h.big, madeFor(j) + "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
   }
   function startJob(btn, j, p) {
     return press(btn, "POST", jUrl(j, "/start"), j.printer_id === "any" ? { printer_id: p.id } : undefined, function(r){
@@ -9557,12 +9909,12 @@ main{padding-top:16px;}
     var named = t.filename && state !== "idle" && state !== "offline";
     show(h.file, named);
     if (named) {
-      put(h.fileN, title(t.filename));
+      put(h.fileN, title((p.current_print || {}).filename || t.filename));
       put(h.fileS, dots([live && num(t.layer) !== null ? "Layer " + t.layer + (t.total_layers ? " of " + t.total_layers : "") : "", state === "failed" && pct ? "stopped at " + Math.floor(pct) + " %" : "", p.material]));
       attr(h.file, "title", t.filename);
     }
     var st = p.stats || {}, due = num(p.service_every_hours) > 0 && num(st.hours_since_service) >= p.service_every_hours;
-    var warn = state === "offline" ? (t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
+    var warn = state === "offline" ? (/HTTP 40[13]\b|CONNACK rejected/.test(t.error || "") ? "It answers, but does not accept the hub. Check its key, password or access code: Settings, Edit." : t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
       : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? aiSay(ai) + ". Please look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
     put(h.warn, warn); show(h.warn, !!warn);
 
@@ -9709,7 +10061,7 @@ main{padding-top:16px;}
     attr(r.name, "title", j.filename);
     var who = printerName(j.printer_id);
     if (j.printer_id === "any" && (n.material || n.model)) { who += " with " + [n.material, n.model].filter(Boolean).join(", "); }
-    put(r.sub, dots([waits ? "" : RESULT[j.status] || j.status, who, secondsOf(j) ? span(secondsOf(j)) : "", gramsOf(j) ? weight(gramsOf(j)) : "", md.filament_type]));
+    put(r.sub, dots([waits ? "" : RESULT[j.status] || j.status, who, secondsOf(j) ? span(secondsOf(j)) : "", gramsOf(j) ? weight(gramsOf(j)) : "", md.filament_type, waits && j.made_for ? "sliced for " + j.made_for : ""]));
     thumbOf(r.pic, j.filename, j.has_thumbnail, jUrl(j, "/thumbnail"));
     if (waits) {
       var movable = S.modern && count > 1;
@@ -9727,8 +10079,8 @@ main{padding-top:16px;}
     function go(p, from) { from.textContent = "Starting"; startJob(from, j, p).then(function(){ from.textContent = from === btn ? "Start" : p.name; close(); }); }
     function close() { if (r.ask) { var had = r.ask.contains(document.activeElement); li.removeChild(r.ask); r.ask = null; show(r.acts, true); if (had) { btn.focus(); } } }
     if (!fit.length) { toast(j.printer_id === "any" ? "No free printer fits this job" : printerName(j.printer_id) + " is busy or not reachable"); return; }
-    if (fit.length === 1 && sureClear(fit[0])) { go(fit[0], btn); return; }
-    var one = fit.length === 1, text = one ? "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
+    if (fit.length === 1 && sureClear(fit[0]) && !j.made_for) { go(fit[0], btn); return; }
+    var one = fit.length === 1, text = one ? madeFor(j) + "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
     r.ask = add(el("div", "acts"), el("p", "", text));
     var keys = add(r.ask, el("div", "row")).lastChild, no = key("Not now", "", close);
     keys.appendChild(no);
@@ -9830,7 +10182,7 @@ main{padding-top:16px;}
         var pct = e.lengthComputable ? e.loaded / e.total * 100 : 0;
         css($("up-bar").firstChild, "transform", "translateX(" + (pct - 100).toFixed(1) + "%)");
         attr($("up-bar"), "aria-valuenow", String(Math.round(pct)));
-        put($("up-say"), pct >= 100 ? file.name + " is with the hub, which now reads it and passes it on" : file.name + ": " + Math.round(pct) + " % of " + (file.size / 1048576).toFixed(1) + " MB");
+        put($("up-say"), pct >= 100 ? file.name + " has arrived at the hub. One moment" : file.name + ": " + Math.round(pct) + " % of " + (file.size / 1048576).toFixed(1) + " MB");
       };
       xhr.onload = function(){ var c = xhr.status, t = xhr.responseText; refused(c); try { done(answer(c, t)); } catch (e) { fail(e); } };
       xhr.onerror = function(){ fail(new Error("The connection to the hub broke while sending " + file.name)); };
@@ -9849,6 +10201,7 @@ main{padding-top:16px;}
     if (mode === "print=1" && !$("up-clear").checked) { toast("Say first that the bed is clear"); $("up-clear").focus(); return; }
     if (mode === "print=1" && files.length > 1) { toast("Only one file can start at once. Add the others to the queue."); return; }
     var url = "/api/printers/" + encodeURIComponent(pid) + "/upload?" + mode;
+    if (mode === "print=1") { url += "&bed_clear=1"; }
     if (any && $("up-mat").value) { url += "&material=" + encodeURIComponent($("up-mat").value); }
     if (any && $("up-model").value) { url += "&model=" + encodeURIComponent($("up-model").value); }
     show($("up-prog"), true); show($("up-stop"), true); $("up-go").disabled = true;
@@ -10221,7 +10574,7 @@ main{padding-top:16px;}
       S.wait = Math.min(30000, S.wait * 1.6);
       document.body.classList.add("lost");
       put($("live-say"), S.since ? "No answer since " + clock(S.since) : "The hub does not answer");
-      if (!S.status) { put($("sum"), "Waiting for the hub"); }
+      if (!S.status) { put($("sum"), e.code === 403 ? e.message : "Waiting for the hub"); }
     }).then(function(){
       clearTimeout(late);
       asking = false;
@@ -10341,6 +10694,7 @@ def _truthy_flag(val: Any) -> bool:
 
 def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     write_token = resolve_api_token(api_token, env_key="APP_API_TOKEN")
+    allowed_hosts = tuple(name.strip().lower() for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip())
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -10445,6 +10799,16 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": f"unauthorized: send {hint}"})
             return False
 
+        def _may_read(self) -> bool:
+            host = self.headers.get("Host")
+            if is_home_address(host, allowed_hosts) or bearer_matches(self.headers.get("Authorization"), write_token):
+                return True
+            name = re.sub(r"[^A-Za-z0-9.:-]", "", str(host))[:100]
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": (
+                f"The hub does not know the address {name} and shows nothing there without the access token, because foreign web pages could "
+                f"read along. Open the hub by its IP address, or set ALLOWED_HOSTS={name.partition(':')[0]} for it.")})
+            return False
+
         def _send_continue_if_expected(self) -> None:
             if str(self.headers.get("Expect") or "").strip().lower() == "100-continue":
                 try:
@@ -10539,6 +10903,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
 
         def do_GET(self) -> None:  # noqa: N802
             path, qs = self._parse_path_and_query()
+            if path not in {"/", "/health"} and not self._may_read():
+                return
             if path == "/":
                 self._send_page(
                     "text/html; charset=utf-8",
@@ -10839,8 +11205,8 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except KeyError as exc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
-            except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            except (ValueError, TypeError, OSError, RecursionError, http.client.HTTPException) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
             finally:
                 self._look_again(path)
 
@@ -10867,12 +11233,14 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                     self.close_connection = True
                     return
                 incoming.finish()
-                fn = str(self.headers.get("X-Filename") or qs.get("filename") or "") if plain else incoming.filename
+                given_name = _utf8_or_latin1(str(self.headers.get("X-Filename") or "").encode("latin-1", errors="replace"))
+                fn = (given_name or qs.get("filename") or "") if plain else incoming.filename
                 start_p = _truthy_flag(incoming.fields.get("print") or qs.get("print"))
                 enq = _truthy_flag(incoming.fields.get("queue") or qs.get("queue"))
                 given = {k: str(incoming.fields.get(k) or qs.get(k) or "") for k in ("material", "model") if k in incoming.fields or k in qs}
                 source = "orcaslicer-octoprint" if octo else ("orcaslicer-moonraker" if moon else "hub-upload")
-                res = hub.handle_upload(match.group(1), fn, incoming, start_print=start_p, enqueue=enq, source=source, needs=given or None)
+                res = hub.handle_upload(match.group(1), fn, incoming, start_print=start_p, enqueue=enq, source=source, needs=given or None,
+                                        bed_clear=page is not None and _truthy_flag(qs.get("bed_clear")))
                 if not res.get("ok"):
                     dres = res.get("driver_result") if isinstance(res.get("driver_result"), dict) else {}
                     detail = str(dres.get("detail") or res.get("error") or "printer upload failed")
@@ -10897,7 +11265,7 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc).strip("'")})
             except (ValueError, TypeError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
                 self.close_connection = True
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
             finally:
                 if incoming is not None:
                     incoming.discard()
@@ -10932,13 +11300,19 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
                 view = hub.upsert_printer(obj, explicit_id=m_pr.group(1))
                 self._look_again(path)
                 self._send_json(HTTPStatus.OK, {"ok": True, "printer": view})
-            except (ValueError, TypeError) as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": redact_url(str(exc))[:240]})
+            except (ValueError, TypeError, OSError, RecursionError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
 
         def do_DELETE(self) -> None:  # noqa: N802
             path, _qs = self._parse_path_and_query()
             if not self._require_write_auth(allow_api_key=path.startswith("/slicer/")):
                 return
+            try:
+                self._delete(path)
+            except OSError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": _error_text(exc)})
+
+        def _delete(self, path: str) -> None:
             m_pr = re.fullmatch(r"/api/printers/([a-z0-9][a-z0-9_-]{0,47})", path)
             if m_pr:
                 if hub.delete_printer(m_pr.group(1)):
@@ -10966,6 +11340,27 @@ def make_handler(hub: PrintFarmHub, api_token: str | None = None) -> type[BaseHT
     return Handler
 
 
+def _claim_folder(data_dir: Path, patience: float = 20.0) -> Any:
+    """Two hubs with the same files would start the same jobs. Returns what must stay open as long as this one runs."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(data_dir / ".hub.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    until = time.monotonic() + patience  # during an update, the old hub may still be stopping
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                os.close(fd)
+                raise SystemExit(
+                    f"Another PrintFarm Hub already uses the folder {data_dir}. Stop that one first, or give this one a folder of its own (DATA_DIR)."
+                ) from None
+            time.sleep(0.25)
+        except OSError as exc:  # some shared folders of Android know no locks
+            print(f"WARN: cannot check whether another hub uses {data_dir}: {exc}", flush=True)
+            return fd
+
+
 def main() -> None:
     # Blocked in every thread, and awaited below. With a handler, a signal that another thread happened to get
     # did not wake the main thread, which waits for connections: now and then stopping took 10 seconds.
@@ -10973,6 +11368,7 @@ def main() -> None:
     signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     data_dir = Path(os.environ.get("DATA_DIR", "./data"))
+    folder = _claim_folder(data_dir)
     hub = PrintFarmHub(
         data_dir=data_dir,
         auto_pause=_truthy_flag(os.environ.get("AUTO_PAUSE", "FALSE")),
@@ -11014,6 +11410,7 @@ def main() -> None:
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 3600}, name="printfarm-hub-http", daemon=True).start()
     signal.sigwait(stop_signals)
     hub.stop_background_threads()
+    os.close(folder)
 
 
 if __name__ == "__main__":
