@@ -3080,6 +3080,8 @@ class AppManager:
             remove_cmd = f"pc apps remove {name} --node {src}"
             if purge_source:
                 remove_cmd += " --purge-data"
+            if offline_ports:  # not served by this process: usually by the dashboard service
+                offline_ports = self._not_switched_yet(name, dest, offline_ports)
             if offline_ports:
                 return {"ok": False, "phase": "awaiting_ingress", "ports_to_verify": offline_ports,
                         "error": f"Inspect the listed ingress ports. Reload Config from Disk in the dashboard or restart "
@@ -3094,6 +3096,35 @@ class AppManager:
             return {"ok": True, "phase": "complete", "source_cleanup": cleanup}
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             return {"ok": False, "phase": phase, "error": str(exc)}
+
+    def _not_switched_yet(self, name: str, dest: str, ports: list[int]) -> list[int]:
+        """Those of `ports` that the running dashboard on this computer does not send to `dest` yet.
+
+        It reads the saved config again before it answers. Without a dashboard, or with a route that is not this
+        app's own, nothing is certain, so the ports stay in the list.
+        """
+        import urllib.request
+
+        with self.controller.config_lock:
+            port, token = int(self.controller.config.dashboard_port or 0), self.controller.config.auth_token
+        if not port or not token:
+            return ports
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def ask(path: str, **headers: str) -> dict[str, Any]:
+            with opener.open(urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers), timeout=10.0) as resp:
+                data = json.loads(resp.read(4 * 1024 * 1024))
+            return data if isinstance(data, dict) else {}
+
+        try:
+            if "login_required" not in ask("/api/auth/status"):
+                return ports  # another program: it must not see the token
+            routes = [r for r in ask("/api/ingress", Authorization=f"Bearer {token}").get("routes") or [] if isinstance(r, dict)]
+        except (OSError, ValueError, RecursionError):
+            return ports
+        switched = {p for p in ports if (found := [r for r in routes if r.get("listen_port") == p and r.get("enabled")]) and all(
+            r.get("app_name") == name and r.get("target_node") == dest and r.get("running") is True for r in found)}
+        return [p for p in ports if p not in switched]
 
     def move_app(
         self,
