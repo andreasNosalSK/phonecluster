@@ -409,8 +409,8 @@ class TestLiveHttpDualPlaneFailover(unittest.TestCase):
         usb_port = usb_srv.server_address[1]
         wifi_port = wifi_srv.server_address[1]
 
-        usb_thread = threading.Thread(target=usb_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        wifi_thread = threading.Thread(target=wifi_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        usb_thread = threading.Thread(target=usb_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        wifi_thread = threading.Thread(target=wifi_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         usb_thread.start()
         wifi_thread.start()
         usb_stopped = False
@@ -497,7 +497,7 @@ class TestDashboardAndCliDualPlane(unittest.TestCase):
                 enable_transport_prober=False,
             )
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:

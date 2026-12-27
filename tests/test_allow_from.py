@@ -691,7 +691,7 @@ class TestWorkerGuard(unittest.TestCase):
             health_provider=lambda: {"temp_c": 30.0, "ready_for_jobs": True},
         )
         srv = WorkerHTTPServer(("127.0.0.1", 0), state)
-        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
         try:
             import urllib.request

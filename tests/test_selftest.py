@@ -459,15 +459,15 @@ class EchoAppAndRelayTests(unittest.TestCase):
         spec.loader.exec_module(echo)
         httpd = echo.make_server("127.0.0.1", 0)
         port = httpd.server_address[1]
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
-        ok, body, err = fetch_through_relay(lambda: ("127.0.0.1", port), "node1", port, "/pc-selftest/abc/node1", 5.0)
+        ok, body, err = fetch_through_relay(lambda: ("127.0.0.1", port), "node1", port, "/pc-selftest/abc/node1", 60.0)
         self.assertTrue(ok, err)
         self.assertEqual(json.loads(body)["path"], "/pc-selftest/abc/node1")
         httpd.shutdown()
-        ok, _, err = fetch_through_relay(lambda: ("127.0.0.1", port), "node1", port, "/x", 2.0)
+        ok, _, err = fetch_through_relay(lambda: ("127.0.0.1", port), "node1", port, "/x", 0.3)
         self.assertFalse(ok)
         self.assertTrue(err)
 

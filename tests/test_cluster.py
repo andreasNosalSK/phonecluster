@@ -7459,7 +7459,22 @@ class TestPass12HardeningAndBugHunt(unittest.TestCase):
         for py_file in py_files:
             src = py_file.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=str(py_file), feature_version=(3, 9))
-            for node in ast.walk(tree):
+            lines = src.splitlines()
+
+            def suspects(body: list) -> Any:
+                """The statements whose text has both words the check looks for; walking every tree takes seconds."""
+                for stmt in body:
+                    first = min([stmt.lineno, *(d.lineno for d in getattr(stmt, "decorator_list", []))])
+                    text = "\n".join(lines[first - 1:stmt.end_lineno])
+                    if "|" not in text or not ("isinstance" in text or "issubclass" in text):
+                        continue
+                    if isinstance(stmt, ast.ClassDef):
+                        yield from [*stmt.decorator_list, *stmt.bases, *stmt.keywords]
+                        yield from suspects(stmt.body)
+                    else:
+                        yield stmt
+
+            for node in (n for stmt in suspects(tree.body) for n in ast.walk(stmt)):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass"):
                     if len(node.args) >= 2 and isinstance(node.args[1], ast.BinOp) and isinstance(node.args[1].op, ast.BitOr):
                         self.fail(f"Python 3.10+ runtime union in {py_file.name}:{node.lineno}")

@@ -105,7 +105,7 @@ class ConnectionTests(unittest.TestCase):
 
     def test_large_unproven_requests_do_not_fill_the_memory(self) -> None:
         srv = self.server()
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         self.addCleanup(t.join, 10)
         self.addCleanup(srv.shutdown)

@@ -492,7 +492,7 @@ class CliTest(unittest.TestCase):
             port = srv.server_address[1]
             import threading
 
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 info = mgr.open_session(ttl_sec=60, pair_port=port)

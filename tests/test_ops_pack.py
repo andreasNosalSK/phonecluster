@@ -852,7 +852,7 @@ class CatalogHardeningCliAndDashboardTests(unittest.TestCase):
                 enable_ingress=False,
                 enable_alerts=False,
             )
-            t = threading.Thread(target=srv_off.serve_forever, daemon=True)
+            t = threading.Thread(target=srv_off.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             port = srv_off.server_address[1]
             try:

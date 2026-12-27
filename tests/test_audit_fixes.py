@@ -341,7 +341,7 @@ class VaultStorageNodeEncryptionAndPruneTests(unittest.TestCase):
                 w_obj.supervisor._save_services_locked()
             srv, _guard, stop_ev = create_worker_server("127.0.0.1", 0, w_obj, tls_context=tls_ctx)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             self.workers[nid] = {
                 "server": srv,
@@ -643,7 +643,7 @@ class StackSyncAlertsBatteryAndDashboardTests(unittest.TestCase):
                 enable_alerts=False,
             )
             port = srv.server_address[1]
-            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             try:
                 auth_hdr = {"Authorization": f"Bearer {cfg.auth_token}"}
@@ -1169,7 +1169,7 @@ class UpdaterInstallAndLaunchersTests(unittest.TestCase):
             bridge = tuya.TuyaLocalBridge(Path(td_tuya) / "tuya_devices.json", api_token="{{secret:tuya-bridge}}")
             srv = ThreadingHTTPServer(("127.0.0.1", 0), tuya.make_handler(bridge))
             port = srv.server_address[1]
-            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             try:
                 code, _raw = _direct_http(

@@ -642,7 +642,7 @@ class EndToEndCanaryAutoUpdateTests(unittest.TestCase):
 
             srv, _guard, stop_ev = create_worker_server("127.0.0.1", 0, w_state_obj, tls_context=tls_ctx)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             self.workers[nid] = {
                 "server": srv,
@@ -923,7 +923,7 @@ class DashboardAuthLockoutAndScriptsTests(unittest.TestCase):
                 home_dir=root,
             )
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             base = f"http://127.0.0.1:{port}"
             headers = {

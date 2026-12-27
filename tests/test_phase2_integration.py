@@ -205,7 +205,7 @@ class Phase2CliAndDashboardIntegrationTests(unittest.TestCase):
                 enable_alerts=False,
             )
             srv.ingress_manager.ca_dir = ca_dir
-            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             port = srv.server_address[1]
             try:

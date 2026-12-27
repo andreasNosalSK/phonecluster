@@ -328,7 +328,7 @@ class TestLogStream(unittest.TestCase):
             t = threading.Thread(
                 target=stream_sse_response,
                 args=(h, stream),
-                kwargs={"stop_event": stop_evt, "limiter": limiter, "poll_interval": 0.2},
+                kwargs={"stop_event": stop_evt, "limiter": limiter, "poll_interval": 0.02},
             )
             t.start()
             threads.append(t)

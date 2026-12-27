@@ -110,7 +110,7 @@ class TestPass14CoreAndWorkerFixes(unittest.TestCase):
             cfg = load_config(cfg_path)
             rev_before = cfg_path.read_bytes()
 
-            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             try:
                 ctrl = MasterController(cfg)
@@ -146,7 +146,7 @@ class TestPass14CoreAndWorkerFixes(unittest.TestCase):
         token = "strong-test-token-1234567890"
         state = WorkerState("node1", "worker", token, SafetyConfig())
         srv = WorkerHTTPServer(("127.0.0.1", 0), state)
-        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         th.start()
         try:
             port = srv.server_address[1]
@@ -475,7 +475,7 @@ class TestPass14DashboardCliRoutingAndTui(unittest.TestCase):
             )
             dash.sample_live_in_background = True
             dash.latest_live = {"summary": {"cluster_name": "stale"}, "jobs": [], "history": {"cluster": [], "nodes": {}}}
-            th = threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th = threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             th.start()
             try:
                 port = dash.server_address[1]

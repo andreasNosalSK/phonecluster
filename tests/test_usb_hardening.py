@@ -1156,7 +1156,7 @@ class TestDoctorCliAndDashboardTab5(unittest.TestCase):
                     enable_pairing_beacon=False,
                 )
                 port = srv.server_address[1]
-                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
                 t.start()
                 try:
                     base = f"http://127.0.0.1:{port}"

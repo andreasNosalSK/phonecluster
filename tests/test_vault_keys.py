@@ -38,6 +38,8 @@ class TestVaultKeys(unittest.TestCase):
             self.assertEqual(self.derived.call_count, 2)
 
     def test_the_nightly_check_of_many_archives_derives_each_key_once(self) -> None:
+        # How often is counted here, so each derivation may be a cheap one.
+        mock.patch.object(state_vault, "_VAULT_ENC_PBKDF2_ITERS", 2).start()
         sealed = [encrypt_vault_bytes(b"app %d" % i, b"k" * 32) for i in range(40)]
         for _night in range(2):
             for i, data in enumerate(sealed):

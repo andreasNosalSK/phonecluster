@@ -185,7 +185,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         # Live HTTP smoke test
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(watcher, api_token="watcher-test-token"))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, html_body = _http_req(f"http://127.0.0.1:{port}/")
             self.assertEqual(c1, 200)
@@ -214,7 +214,7 @@ class TestCustomEdgeServices(unittest.TestCase):
             guardian = mod.AirQualityGuardian(Path(td) / "air_quality.db")
             srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(guardian, api_token="hub-test-token"))
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             try:
                 base_ts = 1700000000.0
                 # Feed 6 nominal baseline readings -> fan duty 0%
@@ -280,7 +280,7 @@ class TestCustomEdgeServices(unittest.TestCase):
         state = mod.VibrationAnalyzerState()
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(state, api_token="vib-test-token"))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c_post, body_p = _http_req(
                 f"http://127.0.0.1:{port}/api/ingest",
@@ -319,7 +319,7 @@ class TestCustomEdgeServices(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(analyzer))
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, txt1 = _http_req(f"http://127.0.0.1:{port}/api/frames")
             self.assertEqual(c1, 200)
@@ -363,7 +363,7 @@ class TestCustomEdgeServices(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             c1, html_txt = _http_req(f"http://127.0.0.1:{port}/")
             self.assertEqual(c1, 200)
@@ -488,7 +488,7 @@ class TestSimulationTemplatesAndCategoryFilters(unittest.TestCase):
                 enable_ingress=False,
             )
             port = srv.server_address[1]
-            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             try:
                 hdrs = build_auth_headers(token)
                 code, raw = _http_req(f"http://127.0.0.1:{port}/api/apps/catalog?category=embedded", headers=hdrs)

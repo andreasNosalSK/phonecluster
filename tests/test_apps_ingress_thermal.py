@@ -421,7 +421,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             srv = WorkerHTTPServer(("127.0.0.1", 0), state)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -683,7 +683,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg_path = td_path / "cluster.json"
             cfg = ClusterConfig(
@@ -715,7 +715,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 enable_ingress=True,
             )
             d_port = d_srv.server_address[1]
-            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             try:
                 base = f"http://127.0.0.1:{d_port}"
@@ -916,7 +916,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg_path = td_path / "cluster.json"
             cfg = ClusterConfig(
@@ -1015,7 +1015,7 @@ class TestAppsIngressThermal(unittest.TestCase):
             )
             w_srv = WorkerHTTPServer(("127.0.0.1", 0), w_state)
             w_port = w_srv.server_address[1]
-            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=w_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             cfg = ClusterConfig(
                 cluster_name="stack-test",
@@ -1036,7 +1036,7 @@ class TestAppsIngressThermal(unittest.TestCase):
                 enable_ingress=False,
             )
             d_port = d_srv.server_address[1]
-            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+            threading.Thread(target=d_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
             try:
                 # 1. Invalid chroot_path rejected cleanly by worker POST /exec
