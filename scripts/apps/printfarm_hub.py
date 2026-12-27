@@ -182,6 +182,7 @@ _AI_WORKER_SERVICE_KEYS = (
 _AI_WORKER_KINDS = frozenset({"printfarm-ai-node", "printfarm-ai-watcher", "openai-vlm"})
 _SPOOLMAN_SERVICE_KEYS = ("spoolman",)
 _GO2RTC_SERVICE_KEYS = ("go2rtc-camera-hub", "go2rtc")
+SLOW_ANSWER_FACTOR = 3  # a device may take this many times the timeout of one read for its whole answer
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -202,7 +203,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
 
 
-_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+class _LimitedReader(io.RawIOBase):
+    """What a device answers. A timeout of a socket starts anew with every byte: a printer or camera that sends one byte
+    now and then would keep a thread for ever. So the whole answer gets a limit as well."""
+
+    def __init__(self, sock: Any) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._pause = sock.gettimeout()
+        self._until = time.monotonic() + self._pause * SLOW_ANSWER_FACTOR if self._pause else None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        if self._until is not None:
+            left = self._until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the device answers too slowly")
+            self._sock.settimeout(min(self._pause, left))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _LimitedResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self.fp.close()
+        self.fp = io.BufferedReader(_LimitedReader(sock))
+
+
+class _LimitedAnswers:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        def connection(*args: Any, **options: Any) -> Any:
+            conn = http_class(*args, **options)
+            conn.response_class = _LimitedResponse
+            return conn
+
+        return super().do_open(connection, req, **kwargs)  # type: ignore[misc]
+
+
+class _DeviceHTTPHandler(_LimitedAnswers, urllib.request.HTTPHandler):
+    pass
+
+
+class _DeviceHTTPSHandler(_LimitedAnswers, urllib.request.HTTPSHandler):
+    pass
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler(), _DeviceHTTPHandler(), _DeviceHTTPSHandler()
+)
 
 _DISALLOWED_V4_NETS = (
     ipaddress.IPv4Network("169.254.0.0/16"),
@@ -5460,6 +5516,7 @@ class PrintFarmHub:
         parts = urllib.parse.urlsplit(url)
         kind = http.client.HTTPSConnection if parts.scheme.lower() == "https" else http.client.HTTPConnection
         conn = kind(str(parts.hostname), parts.port or kind.default_port, timeout=timeout)
+        conn.response_class = _LimitedResponse
         conn.auto_open = 0  # it must never connect by itself, without these checks
         try:
             conn.connect()
