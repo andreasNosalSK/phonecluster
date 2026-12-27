@@ -7814,6 +7814,10 @@ Keep it safe
   pc failover status       What happens to apps if a phone dies
   pc update --sync         Update the Master and every phone
 
+When something is wrong
+  pc report                One file to send to somebody who helps you, without passwords or keys
+  pc fieldtest             Test everything step by step on your own phones
+
 More
   pc                       A menu with all of this
   pc help all              Every command
@@ -7836,6 +7840,18 @@ def _print_add_methods() -> None:
     print("  - Android or Ubuntu Touch: turn on USB debugging, plug it in, then run: pc add")
     print("  - A Linux phone with SSH (postmarketOS, Mobian...): pc add <user>@<phone-ip>")
     print("  - Over Wi-Fi without a cable, run pc pair and follow the instructions it prints")
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    from .support_report import cmd_report
+
+    return cmd_report(args)
+
+
+def _cmd_fieldtest(args: argparse.Namespace) -> int:
+    from .fieldtest import cmd_fieldtest
+
+    return cmd_fieldtest(args)
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
@@ -8052,6 +8068,14 @@ def build_parser(only_subcommand: tuple[str, ...] = ()) -> argparse.ArgumentPars
     p_self.add_argument("--cleanup", action="store_true", help="Only remove a test app left by an interrupted self-test")
     p_self.add_argument("--json", action="store_true", help="Output the report as JSON")
     p_self.set_defaults(func=_cmd_selftest)
+
+    p_rep = sub.add_parser("report", help="Write one file for somebody who helps you: state, errors and settings, without secrets")
+    p_rep.add_argument("--output", "-o", default="", help="File or folder to write to (default: a new file in your home folder)")
+    p_rep.set_defaults(func=_cmd_report)
+
+    p_ft = sub.add_parser("fieldtest", help="Guided test of a real cluster, step by step (docs/FIELD_TEST.md); stop and continue any time")
+    p_ft.add_argument("--restart", action="store_true", help="Forget the answers so far and begin again")
+    p_ft.set_defaults(func=_cmd_fieldtest)
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Run automated health, SSH, thermal, and 24/7 battery checks")

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import logging
 import os
 import queue
 import secrets
@@ -42,6 +43,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import __version__
+
+LOG = logging.getLogger("phonecluster.selftest")
 
 TEST_APP_NAME = "pc-selftest"
 DEFAULT_APP_PORT = 18799
@@ -510,13 +513,17 @@ class SelfTest:
 
         self.check_backups(nodes, online)
         counts = {s: sum(1 for r in self.results if r.status == s) for s in (PASS, FAIL, SKIP)}
-        return {
+        report = {
             "ok": counts[FAIL] == 0,
             "dry_run": self.dry_run,
             "counts": counts,
             "duration_sec": round(self.clock() - started, 1),
             "results": [r.to_dict() for r in self.results],
         }
+        save = getattr(self.ops, "save_report", None)
+        if save is not None:
+            save(report)
+        return report
 
     def cleanup_only(self) -> dict[str, Any]:
         """`pc selftest --cleanup`: remove a leftover test app from the selected nodes."""
@@ -668,6 +675,18 @@ class ClusterOps:
     def local_version(self) -> str:
         return __version__
 
+    def save_report(self, report: dict[str, Any]) -> None:
+        """Keep the last result for `pc report`. A result that cannot be saved is no reason to fail the test."""
+        from .state_vault import _atomic_write_bytes
+
+        if not self.config_path.is_file():
+            return
+        try:
+            _atomic_write_bytes(last_report_path(self.config_path), report_json(
+                {**report, "finished_at": int(time.time()), "version": __version__}).encode("utf-8"), mode=0o600)
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not save the self-test result: %s", exc)
+
     def transport_mode(self, node: Any) -> str:
         from .workertls import node_transport_summary
 
@@ -801,6 +820,10 @@ class ClusterOps:
         return {"ok": bool(res.get("valid") and res.get("writable") and not res.get("error")),
                 "path": res.get("resolved_path") or raw, "free_mb": res.get("free_mb"),
                 "error": res.get("error") or res.get("warning") or ""}
+
+
+def last_report_path(config_path: Path) -> Path:
+    return Path(config_path).parent / "selftest_last.json"
 
 
 def report_json(report: dict[str, Any]) -> str:
