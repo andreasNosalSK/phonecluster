@@ -1273,7 +1273,7 @@ class OffsiteManager:
                 "_config": cfg, "_sealed": sealed}
 
     def apply_settings(self, fetched: dict[str, Any], *, place: dict[str, Any] | None = None, key_file: str = "",
-                       address: str = "") -> dict[str, Any]:
+                       address: str = "", s3_secret: str = "") -> dict[str, Any]:
         """Replace this Master's settings by those from `fetch_settings`, and keep the old files beside them.
 
         cluster.json comes last and in one step, so an interrupted restore can simply be repeated. `place` is where
@@ -1296,6 +1296,8 @@ class OffsiteManager:
             done = restore_master_state_snapshot(
                 archive, config_path=config_path, repo_root=vault.repo_root, state_dir=vault.state_dir,
                 key_bytes=fetched["_key"], private_home=vault.home_dir, skip_config=True)
+        if s3_secret:
+            self._secret_store().set_secret(S3_SECRET_NAME, s3_secret)
         cfg: ClusterConfig = fetched["_config"]
         before = cfg.backups.get("offsite")
         before = before if isinstance(before, dict) else {}

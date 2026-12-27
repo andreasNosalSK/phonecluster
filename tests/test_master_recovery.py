@@ -25,6 +25,7 @@ from phonecluster.config import ClusterConfig, NodeConfig, SafetyConfig, load_co
 from phonecluster.master import MasterController  # noqa: E402
 from phonecluster.state_vault import create_master_state_snapshot  # noqa: E402
 from phonecluster.worker import WorkerHTTPServer, WorkerState  # noqa: E402
+from test_backup_offsite import ACCESS, SECRET, FakeS3  # noqa: E402
 
 TOKEN = "tok-12345678"
 PROOF = "p" * 64
@@ -402,6 +403,24 @@ class RestoreTests(PhoneFixture):
         self.assertIn("the phones refuse it", out)
         self.assertEqual(load_config(self.root / "new" / "cluster.json").auth_token, TOKEN)
         self.assertFalse((self.root / "home2" / ".phonecluster" / "secrets.vault").exists())
+
+    def test_from_s3_storage_and_it_stays_the_place_for_new_copies(self) -> None:
+        for name in ("secrets.vault", "secrets.key"):
+            (self.root / "home" / ".phonecluster" / name).unlink()  # let the program make real ones
+        copy = self.store()
+        srv = FakeS3()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        srv.objects[f"phonecluster/{copy.name}"] = copy.read_bytes()
+        code, out = self.restore("--type", "s3", "--endpoint", srv.url, "--allow-http", "on", "--region", srv.region,
+                                 "--bucket", srv.bucket, "--access-key-id", ACCESS, "--key-file", str(self.key_text),
+                                 stdin=SECRET + "\n")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(SECRET, out + (self.root / "new" / "cluster.json").read_text())
+        with mock.patch.dict(os.environ, {"HOME": str(self.root / "home2")}):
+            ctrl = MasterController(load_config(self.root / "new" / "cluster.json"))
+            ctrl.app_backups._config_path = self.root / "new" / "cluster.json"
+            self.assertEqual(len(ctrl.offsite.list_remote()["settings"]), 1)
 
     def test_apps_that_the_old_master_had_paused_are_named(self) -> None:
         self.store()

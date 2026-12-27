@@ -7768,7 +7768,7 @@ def _master_restore(args: argparse.Namespace) -> int:
     import getpass
 
     from .app_backups import describe_age
-    from .backup_offsite import S3_SECRET_NAME, key_id
+    from .backup_offsite import key_id
     from .master_recovery import align_apps
     from .onboard import ensure_master_ssh_key
     from .state_vault import init_vault_keyfile, validate_vault_keyfile
@@ -7823,12 +7823,10 @@ def _master_restore(args: argparse.Namespace) -> int:
         key_path = key_path.with_name(f"backup-{key_id(key)[:8]}.key")
     if not key_path.exists():
         init_vault_keyfile(str(key_path), repo_root=REPO_ROOT, key_bytes=key)
-    done = mgr.apply_settings(found, place=place, key_file=str(key_path), address=address)
+    done = mgr.apply_settings(found, place=place, key_file=str(key_path), address=address, s3_secret=secret)
 
     ctrl, cfg_path = _reliability_ctrl(args)  # from here on as the new Master
     cfg, mgr = ctrl.config, ctrl.offsite
-    if secret:
-        ctrl.secrets_store.set_secret(S3_SECRET_NAME, secret)
     print("Settings restored." + (f" The previous ones are in {done['previous']}." if phones or here else ""))
     try:
         pubkey = str(ensure_master_ssh_key()["public_key"])
