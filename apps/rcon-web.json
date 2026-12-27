@@ -11,7 +11,7 @@
     "source",
     "gaming"
   ],
-  "hardware_notes": "Browser RCON console for managing Minecraft, CS2, TF2, GMod and Source servers (4326 web, 4327 WS, amd64). Admin login is generated (pc apps credentials rcon-web). ~96 MB RAM.",
+  "hardware_notes": "Browser RCON console for managing Minecraft, CS2, TF2, GMod and Source servers (4326 web, 4327 WS, amd64). Admin login is generated (pc apps credentials rcon-web). ~96 MB RAM. No longer updated (last version from 2020), so keep it inside your network.",
   "description": "RCON Web Admin Console for Game Servers (amd64, 4326 web, generated login)",
   "arch": "amd64",
   "arches": [

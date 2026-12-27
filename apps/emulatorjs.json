@@ -11,7 +11,7 @@
     "emulation",
     "gaming"
   ],
-  "hardware_notes": "Self-hosted retro console arcade in the browser (8125 web UI, 3020 ROM manager). No built-in login: deploy with --allow-from <LAN> and drop your legal ROMs in data/. ~192 MB RAM.",
+  "hardware_notes": "Self-hosted retro console arcade in the browser (8125 web UI, 3020 ROM manager). No built-in login: deploy with --allow-from <LAN> and drop your legal ROMs in data/. ~192 MB RAM. No longer updated: LinuxServer stopped this image in June 2025.",
   "description": "EmulatorJS Self-Hosted Browser Retro Arcade (8125 arcade, 3020 manager)",
   "arch": "any",
   "arches": [
