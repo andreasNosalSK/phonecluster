@@ -89,7 +89,7 @@ from .gateway import GATEWAY_PRESETS, GatewayManager, _rndis_master_host_for_nod
 from .ingress import IngressManager
 from .master import JobSpec, MasterController, NodeSnapshot
 from .netguard import apply_security_profile, audit_cluster_network, infer_lan_subnet
-from .pairing import NoLookupHTTPServer, PairingManager
+from .pairing import NoLookupHTTPServer, PairingManager, ensure_master_ssh_key_for_pairing
 from .routing import resolve_node_tier_and_pool
 from .stack_sync import apply_cluster_stack, export_cluster_stack, plan_cluster_stack
 from .usb_hardening import (
@@ -18942,6 +18942,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except (TypeError, ValueError, OverflowError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ttl_sec and max_devices must be integers"})
                 return
+            ensure_master_ssh_key_for_pairing()
             data = self.server.pairing_manager.open_session(ttl_sec=ttl, max_devices=slots)
             self._send_json(HTTPStatus.OK, data)
             return

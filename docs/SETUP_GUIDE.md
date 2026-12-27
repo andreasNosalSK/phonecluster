@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/in
 # already installed?  pc join 192.168.1.20:8767/A4F2-91C8
 ```
 
-Type the PIN when asked. The code carries the Master's fingerprint, so the phone refuses an impostor before it sends anything derived from the PIN. Auto-start on boot is set up the same way as in option A; on Android, open the **Termux:Boot** app once yourself.
+Type the PIN when asked. A fresh phone installs for several minutes first; if the 2-minute window has closed by then, run `pc pair` again and type the new code on the phone. The code carries the Master's fingerprint, so the phone refuses an impostor before it sends anything derived from the PIN. Auto-start on boot is set up the same way as in option A; on Android, open the **Termux:Boot** app once yourself.
 
 Plain Linux phones and boards (postmarketOS, Mobian, Droidian, Raspberry Pi) usually have no ADB: set them up over SSH with `pc ssh-setup user@<phone-ip>`, or use option B.
 

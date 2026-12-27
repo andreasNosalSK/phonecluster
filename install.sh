@@ -911,7 +911,20 @@ echo
 if [[ -n "${JOIN_CODE}" ]]; then
   echo "Joining the cluster with code ${JOIN_CODE} (type the 6-digit PIN shown on the Master)..."
   if has_tty; then
-    "${BIN_DIR}/phonecluster" join "${JOIN_CODE}" --trust-ssh < /dev/tty
+    while true; do
+      JOIN_RC=0
+      "${BIN_DIR}/phonecluster" join "${JOIN_CODE}" --trust-ssh < /dev/tty || JOIN_RC=$?
+      case "${JOIN_RC}" in
+        2|3) ;;  # 3: the pairing window closed, often while this phone installed. 2: a mistyped code
+        *) exit "${JOIN_RC}" ;;
+      esac
+      JOIN_CODE="$(ask "New join code (Enter to stop): " "")"
+      if [[ -z "${JOIN_CODE}" ]]; then
+        echo "PhoneCluster is installed, but this phone has not joined yet. Run \`pc pair\` on the Master, then here:" >&2
+        echo "  pc join <code>" >&2
+        exit 1
+      fi
+    done
   else
     echo "Error: --join needs a terminal to type the PIN. Run: pc join ${JOIN_CODE}" >&2
     exit 1

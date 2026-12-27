@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+import pty
+import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from phonecluster import attention, doctor, telemetry, worker
+from phonecluster import attention, cli, doctor, pairing, telemetry, worker
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
 from phonecluster.master import NodeSnapshot
 
@@ -101,6 +106,77 @@ class SetupScript(unittest.TestCase):
                 res = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((root / "sshd.log").read_text(), "started\n")
+
+
+class JoiningAFreshPhone(unittest.TestCase):
+    """Installing Termux's packages took 177 s on a fast laptop; a pairing window is open for 120 s."""
+
+    def test_a_closed_window_is_noticed_before_the_pin_is_asked(self) -> None:
+        cfg = ClusterConfig("t", "local-test-token-0123456789", [NodeConfig(id="node0", host="127.0.0.1", role="master")])
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = pairing.PairingManager(config=cfg, config_path=Path(tmp, "master.json"), enable_beacon=False)
+            server = pairing.StandalonePairingServer(("127.0.0.1", 0), manager)
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            port = server.server_address[1]
+
+            def join(fingerprint: str) -> tuple[int, str]:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch("builtins.input", side_effect=AssertionError("asked for the PIN")):
+                    rc = cli.main(["--config", str(Path(tmp, "phone.json")), "join", f"127.0.0.1:{port}/{fingerprint}"])
+                return rc, err.getvalue()
+
+            try:
+                rc, said = join("ABCD-0123")
+                self.assertEqual((rc, "window on the Master is closed" in said), (3, True), said)
+                right = manager.open_session(ttl_sec=60, pair_port=port)["fingerprint"]
+                rc, said = join("0000-0000" if right != "0000-0000" else "1111-1111")
+                self.assertEqual((rc, "does not belong" in said), (3, True), said)
+                self.assertEqual(pairing.pairing_window_problem("127.0.0.1", port, right), "")
+            finally:
+                server.shutdown()
+                server.server_close()
+            rc, said = join("ABCD-0123")
+            self.assertEqual((rc, "pc pair" in said), (3, True), said)
+
+    def test_the_installer_asks_for_a_new_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            code = root / "phonecluster"
+            code.mkdir()
+            (code / "install.sh").write_bytes((REPO / "install.sh").read_bytes())
+            # Stands in for PhoneCluster: the first pairing window has closed, the second one is open.
+            (code / "phonecluster_cli.py").write_text(
+                f"import sys\nopen({str(root / 'calls')!r}, 'a').write(sys.argv[2] + '\\n')\n"
+                "sys.exit(0 if 'FFFF' in sys.argv[2] else 3)\n")
+            pid, fd = pty.fork()  # the installer asks on the terminal, like with `curl ... | bash`
+            if pid == 0:
+                os.environ.update(HOME=tmp, PREFIX="", TERMUX_VERSION="", PHONECLUSTER_NO_MODIFY_PATH="1")
+                os.execvp("bash", ["bash", str(code / "install.sh"), "--join", "192.0.2.1:8767/AAAA-0000"])
+            said, answered = b"", False
+            while True:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:  # the installer has ended
+                    break
+                if not chunk:
+                    break
+                said += chunk
+                if b"New join code" in said and not answered:
+                    answered = True
+                    os.write(fd, b"192.0.2.1:8767/FFFF-0000\n")
+            os.close(fd)
+            self.assertEqual(os.waitpid(pid, 0)[1], 0, said.decode(errors="replace"))
+            self.assertEqual((root / "calls").read_text().split(), ["192.0.2.1:8767/AAAA-0000", "192.0.2.1:8767/FFFF-0000"])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
+    def test_a_master_without_an_ssh_key_gets_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp}):
+            pairing.ensure_master_ssh_key_for_pairing()
+            key = pairing._read_master_ssh_pubkey()
+            self.assertTrue(key.startswith("ssh-ed25519 "))
+            pairing.ensure_master_ssh_key_for_pairing()
+            self.assertEqual(pairing._read_master_ssh_pubkey(), key, "an existing key stays")
 
 
 if __name__ == "__main__":

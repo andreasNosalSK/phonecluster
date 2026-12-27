@@ -78,7 +78,9 @@ pc adb setup
 curl -fsSL https://raw.githubusercontent.com/andreasNosalSK/phonecluster/main/install.sh | bash -s -- --join 192.168.1.20:8767/A4F2-91C8
 ```
 
-Type the PIN when asked, then open the **Termux:Boot** app once so Android lets it start the worker after a reboot.
+The phone installs for several minutes first, longer than a PIN is valid. If it then asks for a **new join code**, run
+`pc pair` on the Master again and type the code it shows now. Type the PIN when asked, then open the **Termux:Boot** app
+once so Android lets it start the worker after a reboot.
 
 **Check it:** `pc adb list` shows the phone with its node name, and the dashboard's Health tab shows it **Ready**.
 
