@@ -271,7 +271,7 @@ def detect_os_environment() -> str:
         or shutil.which("repowerd-cli")
         or shutil.which("powerd-cli")
     )
-    if OS_RELEASE_PATH.exists():
+    if os.path.exists(OS_RELEASE_PATH):
         try:
             text = OS_RELEASE_PATH.read_text(encoding="utf-8", errors="ignore")
             kv: dict[str, str] = {}
@@ -769,7 +769,7 @@ def read_battery_info() -> BatteryInfo:
 
 def read_memory_info(meminfo_path: Path = MEMINFO_PATH) -> dict[str, int]:
     """Parse /proc/meminfo into megabytes without external dependencies."""
-    if not meminfo_path.exists():
+    if not os.path.exists(meminfo_path):
         return {"total_mb": 0, "available_mb": 0, "used_mb": 0}
     values_kb: dict[str, int] = {}
     try:
@@ -947,7 +947,8 @@ def _read_net_bytes(
     proc_net_path: Path = PROC_NET_DEV_PATH, sys_net_dir: Path = SYS_NET_DIR
 ) -> tuple[int, int] | None:
     """Return total non-loopback `(rx_bytes, tx_bytes)` across active interfaces."""
-    if proc_net_path.exists():
+    # os.path.exists, not Path.exists: before Python 3.14 that raises where Android denies /proc/net and /sys/class/net.
+    if os.path.exists(proc_net_path):
         try:
             rx_total = 0
             tx_total = 0
@@ -969,7 +970,7 @@ def _read_net_bytes(
         except OSError:
             pass
 
-    if sys_net_dir.exists():
+    if os.path.exists(sys_net_dir):
         try:
             rx_total = 0
             tx_total = 0
@@ -1163,7 +1164,7 @@ def _read_listening_tcp_map(
     ports: dict[int, bool] = {}
     read_any = False
     for path, is_v6 in ((tcp_path, False), (tcp6_path, True)):
-        if not path.exists():
+        if not os.path.exists(path):
             continue
         try:
             lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]

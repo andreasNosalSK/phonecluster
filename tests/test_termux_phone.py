@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from phonecluster import attention, cli, doctor, pairing, supervisor, sysinfo, telemetry, worker
+from phonecluster import attention, cli, discovery, doctor, pairing, supervisor, sysinfo, telemetry, worker
 from phonecluster.config import ClusterConfig, NodeConfig, save_config
 from phonecluster.master import NodeSnapshot
 
@@ -192,6 +192,21 @@ class ReadingsAndroidDenies(unittest.TestCase):
 
         with mock.patch.object(sysinfo, "_read_small", side_effect=denied):
             self.assertTrue(sysinfo._read_process_table_proc(5, Path("/proc")), "it would start `ps` every few seconds")
+
+    def test_files_in_a_denied_folder_count_as_missing(self) -> None:
+        # Path.exists() raises PermissionError here before Python 3.14, and that ended the worker at its start.
+        denied = PermissionError(13, "Permission denied")
+        with mock.patch.object(telemetry.Path, "exists", side_effect=denied), \
+                mock.patch.object(telemetry.Path, "is_dir", side_effect=denied), \
+                mock.patch.object(telemetry.Path, "read_text", side_effect=denied), \
+                mock.patch.object(telemetry.Path, "iterdir", side_effect=denied), \
+                mock.patch.object(telemetry.socket, "socket", side_effect=denied):
+            self.assertIsNone(telemetry._read_net_bytes())
+            self.assertFalse(telemetry._read_listening_tcp_map())
+            telemetry.NetSampler()
+            telemetry.read_memory_info()
+            self.assertIsNone(discovery._detect_ipv4_via_sys_net())
+            self.assertEqual(discovery._detect_interface_broadcasts(), [])
 
 
 class JoiningAFreshPhone(unittest.TestCase):
