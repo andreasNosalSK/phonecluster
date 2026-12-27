@@ -88,6 +88,8 @@ rm -rf ~/phonecluster ~/.phonecluster ~/.cache/phonecluster ~/.cache/phonecluste
 
 Then open `~/.ssh/authorized_keys` and delete the line with the Master's key.
 
+The SSH server and the wake lock stay on until the phone restarts. To end them now: `pkill sshd; termux-wake-unlock`.
+
 Setup also told Android not to stop background apps. To undo that, connect the phone by USB and run on the Master:
 
 ```bash
