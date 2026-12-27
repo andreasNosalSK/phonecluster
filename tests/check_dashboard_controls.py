@@ -704,7 +704,8 @@ class DashboardControls(unittest.TestCase):
         self.page.evaluate(again)
         expect(self.page.locator("#reliability-backups")).to_contain_text("Last verify failed")
         expect(checks).to_be_focused()
-        self.page.keyboard.press("Enter")
+        with self.page.expect_response("**/api/backup/verify"):
+            self.page.keyboard.press("Enter")
         self.assertEqual(self.calls[-1], ("/api/backup/verify", {"app": "db"}))
         search, rows = self.page.locator("#apps-deployed-search"), self.page.locator("#apps-deployed-table tr[data-key]")
         search.fill("nothing like it")
@@ -768,7 +769,8 @@ class DashboardControls(unittest.TestCase):
         expect(modal).to_contain_text("Stop 16.2 and start 16.1")
         self.assertNotIn("/api/apps/rollback", [path for path, _ in self.calls])
         self.page.clock.run_for(600)
-        modal.get_by_role("button", name="Go back to 16.1").click()
+        with self.page.expect_response("**/api/apps/rollback"):
+            modal.get_by_role("button", name="Go back to 16.1").click()
         self.assertIn(("/api/apps/rollback", {"app": "db"}), self.calls)
 
     def test_a_question_about_versions_goes_away_when_they_change(self):
@@ -2111,6 +2113,14 @@ class DashboardControls(unittest.TestCase):
         return {"name": "Drawer", "phones": [{**phone, "id": f"phone-{i}"} for i in range(1, phones + 1)],
                 "apps": [{"name": n, "node_id": p, "state": s} for n, p, s in apps], "links": []}
 
+    def open_map(self) -> None:
+        """Click once the page stands still: scrolling there draws the cards above, which moves the map."""
+        summary = self.page.locator("#topo-card > summary")
+        frames_drawn(self.page)
+        summary.scroll_into_view_if_needed()
+        frames_drawn(self.page)
+        summary.click()
+
     def test_cluster_map_is_loaded_on_open_and_works_by_keyboard(self):
         page = self.page
         asked = []
@@ -2123,8 +2133,7 @@ class DashboardControls(unittest.TestCase):
         page.evaluate("refreshLive()")
         self.assertEqual(asked, [])
         page.set_viewport_size({"width": 320, "height": 640})
-        frames_drawn(page)  # the cards above change their height, and the click would miss
-        page.locator("#topo-card > summary").click()
+        self.open_map()
         expect(page.locator(".topo-svg")).to_be_visible()
         self.assertEqual(len(asked), 1)
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
@@ -2166,7 +2175,7 @@ class DashboardControls(unittest.TestCase):
 
     def test_locking_clears_the_cluster_map(self):
         self.get_json["/api/topology"] = self.topology(1, [("private-notes", "phone-1", "running")])
-        self.page.locator("#topo-card > summary").click()
+        self.open_map()
         self.page.locator(".topo-app").click()
         self.page.evaluate("clearToken(true)")
         self.assertFalse(self.page.evaluate("document.getElementById('topo-card').open"))
@@ -2178,7 +2187,7 @@ class DashboardControls(unittest.TestCase):
         data["links"] = [{"from": f"application-{i}", "to": f"application-{(i + 7) % 60}", "kind": "link", "ok": True} for i in range(60)]
         data["links"].append({"from": "nobody", "to": "application-1", "kind": "link", "ok": False})
         self.get_json["/api/topology"] = data
-        self.page.locator("#topo-card > summary").click()
+        self.open_map()
         for width in (1280, 320):
             self.page.set_viewport_size({"width": width, "height": 800})
             expect(self.page.locator(".topo-svg")).to_have_attribute("width", str(self.page.evaluate("document.getElementById('topo-map').clientWidth")))
@@ -2201,7 +2210,7 @@ class DashboardControls(unittest.TestCase):
         data["links"] = [{"from": f, "to": t, "kind": "link", "ok": ok} for f, t, ok in (
             (apps[0][0], "db", True), ("db", "cache", True), ("cache", "queue", False), ("db", "ghost", False), ("alone", apps[0][0], True))]
         self.get_json["/api/topology"] = data
-        self.page.locator("#topo-card > summary").click()
+        self.open_map()
         expect(self.page.locator(".topo-svg")).to_be_visible()
         # The same as a map that is drawn from nothing, whatever was chosen before.
         self.assertEqual(self.page.evaluate("""names => {
