@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import random
@@ -286,15 +287,17 @@ class LiveBroker:
         return [text for _kind, name, text in self.messages if name == topic]
 
     def hang_up(self) -> None:
-        self.conn.shutdown(socket.SHUT_RDWR)
+        conn = self.conn
+        if conn is not None:
+            with contextlib.suppress(OSError):  # the client may have left at this very moment
+                conn.shutdown(socket.SHUT_RDWR)
 
     def close(self) -> None:
         if self.sock.fileno() >= 0:
             self.sock.shutdown(socket.SHUT_RDWR)
             self.sock.close()
             self.thread.join(5)
-        if self.conn is not None:
-            self.hang_up()
+        self.hang_up()
 
 
 class TestMqtt(_HubCase):

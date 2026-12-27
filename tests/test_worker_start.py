@@ -427,7 +427,11 @@ supervisor.APP_BUSY_WAIT_SEC = 0.0
 state = worker.WorkerState(node_id="n1", role="worker", auth_token="local-test-token-0123456789", safety=t.SafetyConfig(),
                            supervisor_dir=Path(sys.argv[2]), workdir=Path(sys.argv[2]))
 eng = t.Engine()
-eng.gates["zdb"] = threading.Event()  # never opened
+class NeverOpened(threading.Event):
+    def wait(self, timeout=None):
+        Path(sys.argv[2], "zdb-begun").touch()
+        return super().wait(timeout)
+eng.gates["zdb"] = NeverOpened()
 state.supervisor.docker_data_root = Path(sys.argv[2]) / "data"
 state.supervisor._cmd_runner = eng
 state.supervisor._container_engine = lambda: eng
@@ -455,6 +459,7 @@ class WholeWorkerTests(StartFixture):
             soon(online, "an answer", 30.0)
             self.assertEqual({s["name"]: s["status"] for s in snaps[-1].health["managed_services"]},
                              {n: "restarting" for n in ("api", "web", "zdb")})
+            soon((self.dir / "zdb-begun").exists, "the start of the database", 60.0)
             proc.send_signal(signal.SIGTERM)
             out, err = proc.communicate(timeout=180)
         finally:
