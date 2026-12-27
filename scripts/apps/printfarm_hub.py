@@ -4959,7 +4959,23 @@ def _printer_model_keys(printer: dict[str, Any]) -> set[str]:
     return (keys | {_model_key(printer.get("preset_id"))}) - {"", brand}
 
 
-_KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() for key in _printer_model_keys({**x, "preset_id": x["id"]}))
+_KNOWN_MODELS = frozenset(key for x in PRINTER_PRESETS.values() if x["brand"] != "Generic" for key in _printer_model_keys({**x, "preset_id": x["id"]}))
+
+
+@functools.lru_cache(maxsize=512)
+def _made_for_another(brand: str, model: str, preset_id: str, made_for: str) -> bool:
+    """Whether a file was sliced for a printer that the hub knows and that is not this one."""
+    models = _printer_model_keys({"brand": brand, "model": model, "preset_id": preset_id})
+    return _model_key(made_for) in _KNOWN_MODELS - models and bool(models & _KNOWN_MODELS)
+
+
+def _other_model(printer: dict[str, Any] | None, job: dict[str, Any]) -> str:
+    """The model this file was sliced for, if that is not the printer it is meant to run on."""
+    meta = job.get("metadata") if isinstance(job.get("metadata"), dict) else {}
+    made_for = str(meta.get("printer_model") or "")
+    if printer is None or not made_for:
+        return ""
+    return made_for if _made_for_another(*(str(printer.get(k) or "") for k in ("brand", "model", "preset_id")), made_for) else ""
 
 
 _HISTORY_FIELDS = (
@@ -6842,6 +6858,13 @@ class PrintFarmHub:
         finally:
             if claimed:
                 self._release_printer(printer["id"])
+        other = _other_model(printer, job_rec)
+        if other and driver_res.get("print_started"):
+            self._emit_alert(
+                "other_model",
+                f"{safe_fn} was sliced for a {other} and now starts on {printer.get('name') or printer['id']}. If that is wrong, stop it now.",
+                {"printer_id": printer["id"], "job_id": job_id, "filename": safe_fn},
+            )
         if busy and driver_res.get("ok"):
             driver_res["detail"] = f"The file was sent, but not started: {busy}"
         job_rec["status"] = "printing" if driver_res.get("print_started") else ("uploaded" if driver_res.get("ok") else "upload_failed")
@@ -6864,12 +6887,14 @@ class PrintFarmHub:
 
     def list_queue(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [self._job_view(item) for item in self.queue]
+            return [self._job_view(item, _other_model(self.printers.get(str(item.get("printer_id"))), item)) for item in self.queue]
 
     @staticmethod
-    def _job_view(item: dict[str, Any]) -> dict[str, Any]:
+    def _job_view(item: dict[str, Any], made_for: str = "") -> dict[str, Any]:
         view = {k: v for k, v in item.items() if k not in {"archived_path", "tried_on", "tried_at", "thumb"}}
         view["has_thumbnail"] = bool(item.get("thumb"))
+        if made_for:
+            view["made_for"] = made_for
         return view
 
     # ------------------------------------------------------------------
@@ -9178,7 +9203,7 @@ main{padding-top:16px;}
 </nav>
 <main id="main" tabindex="-1">
   <div class="notice" id="lock" hidden>
-    <p id="lock-say">You can look. To control printers, enter the access token (APP_API_TOKEN).</p>
+    <p id="lock-say">You can look. To control printers, enter the access token. It is the APP_API_TOKEN that "pc apps credentials printfarm-hub" shows on the Master, or the dashboard under Logs &amp; logins.</p>
     <form id="lock-form"><input type="text" name="username" value="printlab" autocomplete="username" hidden>
       <input id="lock-token" type="password" aria-label="Access token" autocomplete="current-password" placeholder="Access token"><button class="main">Unlock</button></form>
   </div>
@@ -9400,24 +9425,25 @@ main{padding-top:16px;}
     if (text) { $("lock-say").textContent = text; }
     show($("lock"), !!text || !token);
   }
+  var WHERE = 'It is the APP_API_TOKEN that "pc apps credentials printfarm-hub" shows on the Master, or the dashboard under Logs & logins.';
   function setToken(val) {
     token = keep("sessionStorage", "pc_hub_token", String(val || "").trim());
     $("token").value = token;
     $("lock-token").value = "";
-    $("lock-say").textContent = "You can look. To control printers, enter the access token (APP_API_TOKEN).";
+    $("lock-say").textContent = "You can look. To control printers, enter the access token. " + WHERE;
     show($("lock"), !token);
     toast(token ? "Token set. It is kept until this tab is closed." : "Token forgotten.");
   }
   function refused(code) {
     if (code !== 401 && code !== 403) { return; }
-    lockSay(token ? "The hub did not accept this token. Nothing was changed." : "Nothing was changed: this needs the access token (APP_API_TOKEN).");
+    lockSay((token ? "The hub did not accept this token. Nothing was changed. " : "Nothing was changed: this needs the access token. ") + WHERE);
     $("lock-token").focus();
   }
   function answer(code, text) {
     var data = {};
     try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
     if (code >= 200 && code < 300) { return data; }
-    var err = new Error(data.error || ("The hub answered with error " + code));
+    var err = new Error(code === 401 ? "Nothing was changed: the access token is missing or wrong" : data.error || ("The hub answered with error " + code));
     err.code = code;
     throw err;
   }
@@ -9649,6 +9675,7 @@ main{padding-top:16px;}
     return !made || isModel(p, made) || !S.status.printers.some(function(x){ return isModel(x, made); });
   }
   // The hub only waits for a look at the bed where the next job starts by itself. Elsewhere its "clear" was never confirmed.
+  function madeFor(j) { return j.made_for ? title(j.filename) + " was sliced for another printer: " + j.made_for + ". " : ""; }
   function sureClear(p) { return p.auto_next === true && p.bed_clear === true; }
   function plan(st) {
     var by = {};
@@ -9786,6 +9813,11 @@ main{padding-top:16px;}
     // Sending a large file to the printer takes a while: the key says so until the hub has answered.
     function busy(text) { c.busy = true; put(h.bigT, text); put(h.bigS, j ? title(j.filename) : ""); }
     function rested() { c.busy = false; fillCard(c, c.item); }
+    if (c.big === "clear" && p.auto_next && j && j.made_for && !c.meant) {
+      sure(c, h.big, madeFor(j) + "Start it on " + p.name + " all the same?", "Do not start", "Yes, the bed is clear, start", function(){ c.meant = true; bigPress(c); });
+      return;
+    }
+    c.meant = false;
     if (c.big === "clear") {
       // The ended print and the job this key named go along, so the hub can refuse if either has changed meanwhile.
       busy(p.auto_next && j ? "Starting, please wait" : "One moment");
@@ -9797,8 +9829,8 @@ main{padding-top:16px;}
     }
     if (!j) { return; }
     var go = function(btn){ busy("Starting, please wait"); startJob(btn, j, p).then(rested); };
-    if (sureClear(p)) { go(h.big); return; }
-    sure(c, h.big, "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
+    if (sureClear(p) && !j.made_for) { go(h.big); return; }
+    sure(c, h.big, madeFor(j) + "Is the bed of " + p.name + " clear? " + title(j.filename) + " starts right away.", "Not yet", "Yes, start", go);
   }
   function startJob(btn, j, p) {
     return press(btn, "POST", jUrl(j, "/start"), j.printer_id === "any" ? { printer_id: p.id } : undefined, function(r){
@@ -9877,12 +9909,12 @@ main{padding-top:16px;}
     var named = t.filename && state !== "idle" && state !== "offline";
     show(h.file, named);
     if (named) {
-      put(h.fileN, title(t.filename));
+      put(h.fileN, title((p.current_print || {}).filename || t.filename));
       put(h.fileS, dots([live && num(t.layer) !== null ? "Layer " + t.layer + (t.total_layers ? " of " + t.total_layers : "") : "", state === "failed" && pct ? "stopped at " + Math.floor(pct) + " %" : "", p.material]));
       attr(h.file, "title", t.filename);
     }
     var st = p.stats || {}, due = num(p.service_every_hours) > 0 && num(st.hours_since_service) >= p.service_every_hours;
-    var warn = state === "offline" ? (t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
+    var warn = state === "offline" ? (/HTTP 40[13]\b|CONNACK rejected/.test(t.error || "") ? "It answers, but does not accept the hub. Check its key, password or access code: Settings, Edit." : t.error ? "The hub cannot reach it: " + t.error : "The hub cannot reach it. Is it switched on?")
       : state === "failed" && t.error ? "The printer says: " + t.error : ai.is_failure && live ? aiSay(ai) + ". Please look at the camera." : due ? "Service is due: " + Math.round(st.hours_since_service) + " hours since the last one." : "";
     put(h.warn, warn); show(h.warn, !!warn);
 
@@ -10029,7 +10061,7 @@ main{padding-top:16px;}
     attr(r.name, "title", j.filename);
     var who = printerName(j.printer_id);
     if (j.printer_id === "any" && (n.material || n.model)) { who += " with " + [n.material, n.model].filter(Boolean).join(", "); }
-    put(r.sub, dots([waits ? "" : RESULT[j.status] || j.status, who, secondsOf(j) ? span(secondsOf(j)) : "", gramsOf(j) ? weight(gramsOf(j)) : "", md.filament_type]));
+    put(r.sub, dots([waits ? "" : RESULT[j.status] || j.status, who, secondsOf(j) ? span(secondsOf(j)) : "", gramsOf(j) ? weight(gramsOf(j)) : "", md.filament_type, waits && j.made_for ? "sliced for " + j.made_for : ""]));
     thumbOf(r.pic, j.filename, j.has_thumbnail, jUrl(j, "/thumbnail"));
     if (waits) {
       var movable = S.modern && count > 1;
@@ -10047,8 +10079,8 @@ main{padding-top:16px;}
     function go(p, from) { from.textContent = "Starting"; startJob(from, j, p).then(function(){ from.textContent = from === btn ? "Start" : p.name; close(); }); }
     function close() { if (r.ask) { var had = r.ask.contains(document.activeElement); li.removeChild(r.ask); r.ask = null; show(r.acts, true); if (had) { btn.focus(); } } }
     if (!fit.length) { toast(j.printer_id === "any" ? "No free printer fits this job" : printerName(j.printer_id) + " is busy or not reachable"); return; }
-    if (fit.length === 1 && sureClear(fit[0])) { go(fit[0], btn); return; }
-    var one = fit.length === 1, text = one ? "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
+    if (fit.length === 1 && sureClear(fit[0]) && !j.made_for) { go(fit[0], btn); return; }
+    var one = fit.length === 1, text = one ? madeFor(j) + "Is the bed of " + (fit[0].name || fit[0].id) + " clear? " + title(j.filename) + " starts right away." : "Which bed is clear? " + title(j.filename) + " starts there right away.";
     r.ask = add(el("div", "acts"), el("p", "", text));
     var keys = add(r.ask, el("div", "row")).lastChild, no = key("Not now", "", close);
     keys.appendChild(no);
@@ -10150,7 +10182,7 @@ main{padding-top:16px;}
         var pct = e.lengthComputable ? e.loaded / e.total * 100 : 0;
         css($("up-bar").firstChild, "transform", "translateX(" + (pct - 100).toFixed(1) + "%)");
         attr($("up-bar"), "aria-valuenow", String(Math.round(pct)));
-        put($("up-say"), pct >= 100 ? file.name + " is with the hub, which now reads it and passes it on" : file.name + ": " + Math.round(pct) + " % of " + (file.size / 1048576).toFixed(1) + " MB");
+        put($("up-say"), pct >= 100 ? file.name + " has arrived at the hub. One moment" : file.name + ": " + Math.round(pct) + " % of " + (file.size / 1048576).toFixed(1) + " MB");
       };
       xhr.onload = function(){ var c = xhr.status, t = xhr.responseText; refused(c); try { done(answer(c, t)); } catch (e) { fail(e); } };
       xhr.onerror = function(){ fail(new Error("The connection to the hub broke while sending " + file.name)); };

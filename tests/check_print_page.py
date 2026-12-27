@@ -135,6 +135,18 @@ class PrintPage(unittest.TestCase):
         expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3 starts on Prusa CORE One")
         self.assertEqual([c[1] for c in self.calls()], ["/api/queue/job-a/start"])
 
+    def test_a_file_for_another_printer_starts_only_after_a_question(self) -> None:
+        self.open(prepare=lambda hub: hub.queue[1].update(made_for="Snapmaker U1"))
+        card = self.card("Prusa CORE One")
+        card.locator(".bigkey").click()
+        expect(card).to_contain_text("hinge_set_v3 was sliced for another printer: Snapmaker U1")
+        card.get_by_role("button", name="Do not start").click()
+        self.assertEqual(self.calls(), [])
+        card.locator(".bigkey").click()
+        card.get_by_role("button", name="Yes, the bed is clear, start").click()
+        expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3")
+        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/prusa-core-one/bed-clear"])
+
     def test_the_hub_says_why_nothing_started(self) -> None:
         self.open()
         self.page.route("**/bed-clear", lambda route: route.fulfill(json={"ok": True, "started": False, "reason": "the printer does not answer"}))

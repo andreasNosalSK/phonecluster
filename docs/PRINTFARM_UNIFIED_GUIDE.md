@@ -81,6 +81,20 @@ pc apps deploy printfarm-ai-node --node usb2 --env ENABLE_VLM=TRUE --env VLM_URL
 
 ---
 
+## Your First Print
+
+1. Open `http://<hub-ip>:8185`; `pc apps deploy` shows the address below `printfarm-hub`.
+2. Enter the **access token**: the `APP_API_TOKEN` that `pc apps credentials printfarm-hub` shows, or the dashboard under **Logs &
+   logins**. A stack has several tokens with this name; the page needs the one of `printfarm-hub`.
+3. **Add a printer**: choose the model, type its address, and its key, password or access code if it has one. Give each printer
+   a fixed address in your router, or another device may get it one day.
+4. Under **Queue**, choose the sliced file and the printer, then "Add to the queue".
+5. Under **Printers**, look at the bed and press the large key. If the file was sliced for another printer, the page says so and
+   asks again. A print sent from the slicer starts without this question, but you get a message.
+6. When the print has ended, take it off and press "Bed is clear". The print is then in the **History**.
+
+---
+
 ## Supported Brands & Built-In Presets (35+ Models)
 
 Open **PrintFarm Hub** (`http://<hub-ip>:8185`), open **Add Printer**, pick a preset, enter the printer's LAN IP (and API key / access code if required), and click **Add**:

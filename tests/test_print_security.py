@@ -551,6 +551,24 @@ class PlainTls:
         return sock
 
 
+class TestSlicedForAnotherPrinter(jobs.HubCase):
+    FILE = b"; printer_model = Snapmaker U1\n; filament_type = PLA\nG28\n"
+
+    def test_the_hub_says_so(self) -> None:
+        self.hub.upsert_printer({"id": "a", "host": "127.0.0.1", "port": 9, "preset_id": "sovol-sv08"})
+        self.hub.handle_upload("a", "wrong.gcode", self.FILE, enqueue=True)
+        self.hub.handle_upload("a", "right.gcode", self.FILE.replace(b"Snapmaker U1", b"Sovol SV08"), enqueue=True)
+        self.hub.handle_upload("a", "unknown.gcode", self.FILE.replace(b"Snapmaker U1", b"My own printer"), enqueue=True)
+        self.assertEqual({j["filename"]: j.get("made_for", "") for j in self.hub.list_queue()},
+                         {"wrong.gcode": "Snapmaker U1", "right.gcode": "", "unknown.gcode": ""})
+        self.assertTrue(self.hub.handle_upload("a", "now.gcode", self.FILE, start_print=True, bed_clear=True)["print_started"])
+        self.assertEqual(self.kinds().count("other_model"), 1)
+
+    def test_nothing_is_said_about_a_printer_whose_model_is_not_known(self) -> None:
+        self.hub.handle_upload("a", "x.gcode", self.FILE, enqueue=True)
+        self.assertNotIn("made_for", self.hub.list_queue()[0])
+
+
 class TestTemperatures(unittest.TestCase):
     def test_gcode_by_hand_has_the_limits_of_the_heat_keys(self) -> None:
         for line in ("M104 S210", "m109 T1 S350", "M140 S140", "M190 R60", "M104 S0", "G1 X10 S400"):
