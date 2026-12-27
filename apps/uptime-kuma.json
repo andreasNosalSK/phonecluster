@@ -25,8 +25,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "louislam/uptime-kuma:1",
+      "image": "louislam/uptime-kuma:1.23.17",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "install_script": "scripts/apps/uptime_kuma_start.sh",
       "command": ["sh", "/opt/phonecluster/uptime_kuma_start.sh", "node", "server/server.js"],
       "mounts": [
