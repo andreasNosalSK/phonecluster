@@ -50,7 +50,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "timescale/timescaledb:2.32.3-pg18",
+      "image": "timescale/timescaledb:2.32.3-pg17",
       "network_mode": "bridge",
       "mounts": [
         {
