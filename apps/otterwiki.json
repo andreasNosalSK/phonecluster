@@ -55,7 +55,7 @@
   "require_cluster_login": true,
   "adapters": {
     "tier3_docker": {
-      "image": "redimp/otterwiki:2.28.1-slim",
+      "image": "redimp/otterwiki:2.28.2-slim",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

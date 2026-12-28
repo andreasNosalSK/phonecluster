@@ -53,7 +53,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/krita:5.3.5-ls162",
+      "image": "lscr.io/linuxserver/krita:5.3.5-ls163",
       "network_mode": "bridge",
       "mounts": [
         {

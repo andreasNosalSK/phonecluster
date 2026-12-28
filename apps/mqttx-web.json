@@ -42,7 +42,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "emqx/mqttx-web:v1.13.3",
+      "image": "emqx/mqttx-web:v1.14.1",
       "network_mode": "bridge",
       "mounts": [],
       "env": {},

@@ -47,7 +47,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "diygod/rsshub:2026-12-23",
+      "image": "diygod/rsshub:2026-12-28",
       "network_mode": "bridge",
       "mounts": [],
       "env": {},

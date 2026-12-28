@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "factoriotools/factorio:2.1.26",
+      "image": "factoriotools/factorio:2.1.28",
       "network_mode": "bridge",
       "mounts": [
         {

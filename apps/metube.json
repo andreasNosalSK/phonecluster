@@ -44,7 +44,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/alexta69/metube:2026.12.08",
+      "image": "ghcr.io/alexta69/metube:2026.12.25",
       "network_mode": "bridge",
       "mounts": [
         {

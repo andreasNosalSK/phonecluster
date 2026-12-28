@@ -25,7 +25,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/muchobien/pocketbase:0.25.0",
+      "image": "ghcr.io/muchobien/pocketbase:0.25.9",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

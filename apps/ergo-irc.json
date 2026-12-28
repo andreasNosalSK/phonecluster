@@ -56,7 +56,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/ergochat/ergo:v2.19.1",
+      "image": "ghcr.io/ergochat/ergo:v2.19.2",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -25,7 +25,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "woodpeckerci/woodpecker-agent:v3.2.0",
+      "image": "woodpeckerci/woodpecker-agent:v3.21.0",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

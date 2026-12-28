@@ -42,7 +42,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/requarks/wiki:2.5.317",
+      "image": "ghcr.io/requarks/wiki:2.5.318",
       "network_mode": "bridge",
       "mounts": [
         {

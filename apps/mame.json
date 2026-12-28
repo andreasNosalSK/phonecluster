@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/mame:0.289dfsg1-0-ls87",
+      "image": "lscr.io/linuxserver/mame:0.289dfsg1-0-ls88",
       "network_mode": "bridge",
       "mounts": [
         {

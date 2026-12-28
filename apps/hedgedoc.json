@@ -50,7 +50,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/hedgedoc:1.12.3-ls218",
+      "image": "lscr.io/linuxserver/hedgedoc:1.12.3-ls220",
       "network_mode": "bridge",
       "mounts": [
         {

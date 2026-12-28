@@ -23,7 +23,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/actualbudget/actual-server:25.2.1",
+      "image": "ghcr.io/actualbudget/actual-server:25.12.0",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

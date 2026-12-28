@@ -74,7 +74,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "python:3.12-slim",
+      "image": "python:3.15-slim",
       "network_mode": "bridge",
       "install_script": "scripts/apps/printfarm_hub.py",
       "mounts": [

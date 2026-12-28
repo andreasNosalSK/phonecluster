@@ -44,7 +44,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/librespeed/speedtest:6.3.1",
+      "image": "ghcr.io/librespeed/speedtest:6.3.3",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE",

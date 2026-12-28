@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/firefox:1162.0.1build1-1xtradeb1.2404.1-ls145",
+      "image": "lscr.io/linuxserver/firefox:1162.0.3build1-1xtradeb1.2404.1-ls148",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -29,7 +29,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/pairdrop:1.11.2",
+      "image": "lscr.io/linuxserver/pairdrop:1.11.3",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

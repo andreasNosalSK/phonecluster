@@ -55,7 +55,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/freecad:26.3-ls163",
+      "image": "lscr.io/linuxserver/freecad:26.3-ls165",
       "network_mode": "bridge",
       "mounts": [
         {

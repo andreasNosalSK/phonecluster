@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/ppsspp:1.20.4-4-ls53",
+      "image": "lscr.io/linuxserver/ppsspp:1.20.4-4-ls54",
       "network_mode": "bridge",
       "mounts": [
         {

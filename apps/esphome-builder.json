@@ -45,7 +45,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/esphome/esphome:2026.11.2",
+      "image": "ghcr.io/esphome/esphome:2026.12.2",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE",

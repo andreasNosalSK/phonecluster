@@ -40,7 +40,7 @@
       "start_cmd": "python3 /srv/phonecluster/usb-pm-sds011-bridge/usb_pm_sds011_bridge.py"
     },
     "tier3_docker": {
-      "image": "python:3.12-slim",
+      "image": "python:3.15-slim",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

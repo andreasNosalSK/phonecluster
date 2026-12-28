@@ -43,7 +43,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/bazarr:v1.6.2-ls376",
+      "image": "lscr.io/linuxserver/bazarr:v1.6.3-ls378",
       "network_mode": "bridge",
       "mounts": [
         {

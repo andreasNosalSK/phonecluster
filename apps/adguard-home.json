@@ -26,7 +26,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "adguard/adguardhome:v0.107.55",
+      "image": "adguard/adguardhome:v0.107.80",
       "network_mode": "bridge",
       "entrypoint": "/bin/sh",
       "install_script": "scripts/apps/install_adguard.sh",

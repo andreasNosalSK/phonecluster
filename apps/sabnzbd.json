@@ -49,7 +49,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/sabnzbd:5.2.0-ls288",
+      "image": "lscr.io/linuxserver/sabnzbd:5.2.0-ls289",
       "network_mode": "bridge",
       "mounts": [
         {

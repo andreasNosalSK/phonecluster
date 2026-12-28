@@ -51,7 +51,7 @@
   "require_cluster_login": true,
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/fccview/jotty:1.32.0",
+      "image": "ghcr.io/fccview/jotty:1.33.0",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

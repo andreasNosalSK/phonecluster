@@ -50,7 +50,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/scummvm:v2026.4.0-ls46",
+      "image": "lscr.io/linuxserver/scummvm:v2026.4.0-ls47",
       "network_mode": "bridge",
       "mounts": [
         {

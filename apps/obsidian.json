@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/obsidian:v1.15.1-ls157",
+      "image": "lscr.io/linuxserver/obsidian:v1.16.2-ls159",
       "network_mode": "bridge",
       "mounts": [
         {

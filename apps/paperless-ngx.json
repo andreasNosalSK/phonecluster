@@ -51,7 +51,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/paperless-ngx/paperless-ngx:3.6.2",
+      "image": "ghcr.io/paperless-ngx/paperless-ngx:3.6.3",
       "network_mode": "bridge",
       "mounts": [
         {

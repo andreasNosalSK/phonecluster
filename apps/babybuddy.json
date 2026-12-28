@@ -50,7 +50,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/babybuddy:v2.11.0-ls265",
+      "image": "lscr.io/linuxserver/babybuddy:v2.11.0-ls266",
       "network_mode": "bridge",
       "mounts": [
         {

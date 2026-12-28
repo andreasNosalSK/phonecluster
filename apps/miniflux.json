@@ -35,7 +35,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/miniflux/miniflux:2.2.6",
+      "image": "ghcr.io/miniflux/miniflux:2.3.7",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

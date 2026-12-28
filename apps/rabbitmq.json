@@ -48,7 +48,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "rabbitmq:4.4.1-management-alpine",
+      "image": "rabbitmq:4.4.2-management-alpine",
       "network_mode": "bridge",
       "mounts": [
         {

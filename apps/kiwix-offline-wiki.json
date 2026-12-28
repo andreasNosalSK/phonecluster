@@ -22,7 +22,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/kiwix/kiwix-serve:3.7.0",
+      "image": "ghcr.io/kiwix/kiwix-serve:3.8.2",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

@@ -51,7 +51,7 @@
   "require_cluster_login": false,
   "adapters": {
     "tier3_docker": {
-      "image": "victoriametrics/victoria-logs:v1.56.0",
+      "image": "victoriametrics/victoria-logs:v1.57.0",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

@@ -54,7 +54,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "etherpad/etherpad:3.3.30",
+      "image": "etherpad/etherpad:3.5.0",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

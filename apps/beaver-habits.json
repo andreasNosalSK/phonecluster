@@ -49,7 +49,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "daya0576/beaverhabits:0.11.1",
+      "image": "daya0576/beaverhabits:0.11.2",
       "network_mode": "bridge",
       "mounts": [
         {

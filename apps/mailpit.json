@@ -50,7 +50,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "axllent/mailpit:v1.34.1",
+      "image": "axllent/mailpit:v1.35.1",
       "network_mode": "bridge",
       "mounts": [
         {

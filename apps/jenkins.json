@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "jenkins/jenkins:2.580.3-lts-jdk21",
+      "image": "jenkins/jenkins:2.580.3-lts-jdk25",
       "network_mode": "bridge",
       "mounts": [
         {

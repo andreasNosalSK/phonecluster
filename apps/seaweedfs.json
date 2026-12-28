@@ -51,7 +51,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "chrislusf/seaweedfs:4.57",
+      "image": "chrislusf/seaweedfs:4.59",
       "network_mode": "bridge",
       "mounts": [
         {

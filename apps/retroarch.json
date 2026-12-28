@@ -53,7 +53,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/retroarch:1.22.2ppa1.1-1ubuntu24.04.1-ls102",
+      "image": "lscr.io/linuxserver/retroarch:1.22.2ppa1.1-1ubuntu24.04.1-ls104",
       "network_mode": "bridge",
       "mounts": [
         {

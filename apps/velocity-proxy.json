@@ -23,7 +23,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/mc-proxy:2026.12.1-java25",
+      "image": "itzg/mc-proxy:2026.12.2-java25",
       "network_mode": "bridge",
       "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
       "no_new_privileges": true,

@@ -49,7 +49,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "n8nio/n8n:3.6.1",
+      "image": "n8nio/n8n:3.8.2",
       "network_mode": "bridge",
       "mounts": [
         {

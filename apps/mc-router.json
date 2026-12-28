@@ -49,7 +49,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/mc-router:1.57.4",
+      "image": "itzg/mc-router:1.58.9",
       "network_mode": "bridge",
       "mounts": [],
       "env": {},

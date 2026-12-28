@@ -47,7 +47,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "b3log/siyuan:v3.9.0",
+      "image": "b3log/siyuan:v3.9.1",
       "network_mode": "bridge",
       "mounts": [
         {

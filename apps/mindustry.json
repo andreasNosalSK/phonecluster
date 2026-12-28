@@ -48,7 +48,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "eclipse-temurin:21.0.9_10-jre-noble",
+      "image": "eclipse-temurin:21.0.13_9-jre-noble",
       "network_mode": "bridge",
       "entrypoint": "/bin/sh",
       "install_script": "scripts/apps/mindustry_start.sh",

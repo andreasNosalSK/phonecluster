@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/handbrake:1.11.2-ls57",
+      "image": "lscr.io/linuxserver/handbrake:1.12.0-ls59",
       "network_mode": "bridge",
       "mounts": [
         {

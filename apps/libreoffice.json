@@ -53,7 +53,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/libreoffice:25.8.7.3-r5-ls16",
+      "image": "lscr.io/linuxserver/libreoffice:25.8.7.3-r5-ls17",
       "network_mode": "bridge",
       "mounts": [
         {

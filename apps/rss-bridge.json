@@ -40,7 +40,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "rssbridge/rss-bridge:2026-09-30",
+      "image": "rssbridge/rss-bridge:2026-12-19",
       "network_mode": "bridge",
       "mounts": [
         {

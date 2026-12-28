@@ -61,7 +61,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/healthchecks:v5.1-ls376",
+      "image": "lscr.io/linuxserver/healthchecks:v5.1-ls377",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

@@ -51,7 +51,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/calibre-web:0.6.28-ls415",
+      "image": "lscr.io/linuxserver/calibre-web:0.6.28-ls416",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -43,7 +43,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "registry:3.1.4",
+      "image": "registry:3.1.5",
       "network_mode": "bridge",
       "mounts": [
         {

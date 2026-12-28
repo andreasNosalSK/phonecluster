@@ -31,7 +31,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "victoriametrics/victoria-metrics:v1.107.0",
+      "image": "victoriametrics/victoria-metrics:v1.159.0",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

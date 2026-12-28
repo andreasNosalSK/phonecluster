@@ -47,7 +47,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "glanceapp/glance:v0.8.8",
+      "image": "glanceapp/glance:v0.8.9",
       "network_mode": "bridge",
       "mounts": [
         {

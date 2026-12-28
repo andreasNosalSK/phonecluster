@@ -23,7 +23,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/advplyr/audiobookshelf:2.19.5",
+      "image": "ghcr.io/advplyr/audiobookshelf:2.39.0",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

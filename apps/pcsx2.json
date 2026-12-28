@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/pcsx2:2.8.2-ls93",
+      "image": "lscr.io/linuxserver/pcsx2:2.8.2-ls95",
       "network_mode": "bridge",
       "mounts": [
         {

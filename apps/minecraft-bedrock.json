@@ -47,7 +47,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/minecraft-bedrock-server:2026.12.0",
+      "image": "itzg/minecraft-bedrock-server:2026.12.3",
       "network_mode": "bridge",
       "mounts": [
         {

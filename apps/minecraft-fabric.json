@@ -49,7 +49,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "itzg/minecraft-server:2026.11.1-java21",
+      "image": "itzg/minecraft-server:2026.12.1-java25",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -44,7 +44,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/mainsail-crew/mainsail:v2.19.0-unprivileged",
+      "image": "ghcr.io/mainsail-crew/mainsail:v2.20.0-unprivileged",
       "entrypoint": "nginx",
       "command": [
         "-g",

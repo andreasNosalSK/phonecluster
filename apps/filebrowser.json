@@ -25,7 +25,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "filebrowser/filebrowser:v2.31.2",
+      "image": "filebrowser/filebrowser:v2.63.23",
       "network_mode": "bridge",
       "entrypoint": "/bin/sh",
       "install_script": "scripts/apps/install_filebrowser.sh",

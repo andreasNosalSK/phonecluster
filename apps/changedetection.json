@@ -30,7 +30,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/dgtlmoon/changedetection.io:0.49.2",
+      "image": "ghcr.io/dgtlmoon/changedetection.io:0.49.18",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

@@ -54,7 +54,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/cura:5.14.1-ls169",
+      "image": "lscr.io/linuxserver/cura:5.14.1-ls171",
       "network_mode": "bridge",
       "mounts": [
         {

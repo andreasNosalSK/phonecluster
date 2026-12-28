@@ -51,7 +51,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "prefecthq/prefect:3.9.9-python3.12",
+      "image": "prefecthq/prefect:3.9.9-python3.15",
       "network_mode": "bridge",
       "mounts": [
         {

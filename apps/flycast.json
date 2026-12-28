@@ -52,7 +52,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/flycast:v2.7-ls88",
+      "image": "lscr.io/linuxserver/flycast:v2.7-ls90",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -42,7 +42,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "registry.gitlab.com/crafty-controller/crafty-4:4.11.1",
+      "image": "registry.gitlab.com/crafty-controller/crafty-4:4.11.2",
       "network_mode": "bridge",
       "mounts": [
         {

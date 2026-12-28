@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/oliverbravery/printguard:3.1.1",
+      "image": "ghcr.io/oliverbravery/printguard:3.2.0",
       "network_mode": "bridge",
       "mounts": [
         {

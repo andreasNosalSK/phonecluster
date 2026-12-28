@@ -42,7 +42,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "verdaccio/verdaccio:6.11.4",
+      "image": "verdaccio/verdaccio:6.11.6",
       "network_mode": "bridge",
       "mounts": [
         {

@@ -44,7 +44,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "shlinkio/shlink:5.1.9",
+      "image": "shlinkio/shlink:5.2.1",
       "network_mode": "bridge",
       "mounts": [
         {

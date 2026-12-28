@@ -48,7 +48,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/heimdall:v2.8.8-ls378",
+      "image": "lscr.io/linuxserver/heimdall:v2.8.9-ls379",
       "network_mode": "bridge",
       "mounts": [
         {

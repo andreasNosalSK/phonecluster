@@ -26,7 +26,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "couchdb:3.4.2",
+      "image": "couchdb:3.5.4",
       "network_mode": "bridge",
       "cap_drop": ["ALL"],
       "no_new_privileges": true,

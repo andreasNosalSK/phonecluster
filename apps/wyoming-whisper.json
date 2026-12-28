@@ -24,7 +24,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "rhasspy/wyoming-whisper:2.4.0",
+      "image": "rhasspy/wyoming-whisper:2.5.0",
       "network_mode": "bridge",
       "cap_drop": [
         "AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE",

@@ -51,7 +51,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/smokeping:2.9.0-r0-ls195",
+      "image": "lscr.io/linuxserver/smokeping:2.9.0-r0-ls196",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

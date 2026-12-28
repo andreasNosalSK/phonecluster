@@ -40,7 +40,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "memcached:1.6.46-alpine",
+      "image": "memcached:1.6.47-alpine",
       "network_mode": "bridge",
       "mounts": [],
       "env": {},

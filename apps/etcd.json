@@ -41,7 +41,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "gcr.io/etcd-development/etcd:v3.7.4",
+      "image": "gcr.io/etcd-development/etcd:v3.7.5",
       "network_mode": "bridge",
       "mounts": [
         {

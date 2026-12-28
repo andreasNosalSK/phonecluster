@@ -57,7 +57,7 @@
   "require_cluster_login": false,
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/speedtest-tracker:v1.15.3-ls189",
+      "image": "lscr.io/linuxserver/speedtest-tracker:v1.17.0-ls190",
       "network_mode": "bridge",
       "env": {},
       "no_new_privileges": true,

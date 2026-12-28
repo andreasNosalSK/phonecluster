@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/maziggy/bambuddy:1.4.0",
+      "image": "ghcr.io/maziggy/bambuddy:1.4.1",
       "network_mode": "bridge",
       "mounts": [
         {

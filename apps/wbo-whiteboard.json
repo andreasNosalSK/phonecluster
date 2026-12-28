@@ -48,7 +48,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lovasoa/wbo:v2.18.64",
+      "image": "lovasoa/wbo:v2.18.67",
       "network_mode": "bridge",
       "mounts": [
         {

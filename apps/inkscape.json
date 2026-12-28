@@ -55,7 +55,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/inkscape:1.4.2-r8-ls115",
+      "image": "lscr.io/linuxserver/inkscape:1.4.2-r8-ls116",
       "network_mode": "bridge",
       "mounts": [
         {

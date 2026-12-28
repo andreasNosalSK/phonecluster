@@ -44,7 +44,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ollama/ollama:0.40.21",
+      "image": "ollama/ollama:0.40.26",
       "network_mode": "bridge",
       "mounts": [
         {

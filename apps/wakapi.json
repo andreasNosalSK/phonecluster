@@ -46,7 +46,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/muety/wakapi:2.19.1",
+      "image": "ghcr.io/muety/wakapi:2.20.1",
       "network_mode": "bridge",
       "mounts": [
         {

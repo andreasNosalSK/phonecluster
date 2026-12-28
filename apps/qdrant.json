@@ -43,7 +43,7 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "qdrant/qdrant:v1.20.3",
+      "image": "qdrant/qdrant:v1.21.0",
       "network_mode": "bridge",
       "mounts": [
         {
