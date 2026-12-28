@@ -28,8 +28,11 @@
       "start_cmd": "/srv/phonecluster/engineering-jupyter-lab/venv/bin/jupyter lab --ip=0.0.0.0 --port=8889 --no-browser --allow-root"
     },
     "tier3_docker": {
-      "image": "quay.io/jupyter/scipy-notebook:latest",
+      "image": "quay.io/jupyter/scipy-notebook:2026-12-22",
       "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 1024,
       "mounts": [{ "subpath": "notebooks", "container": "/notebooks" }],
       "env": {
         "HOME": "/notebooks"

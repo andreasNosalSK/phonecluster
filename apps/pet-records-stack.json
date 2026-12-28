@@ -8,7 +8,7 @@
     "ezbookkeeping",
     "stack"
   ],
-  "hardware_notes": "Papra keeps vaccination papers, Grocy the food stock and repeating jobs, ezBookkeeping the vet bills. First change Grocy's admin / admin login.",
+  "hardware_notes": "Papra keeps vaccination papers, Grocy the food stock and repeating jobs, ezBookkeeping the vet bills. Grocy's login: pc apps credentials grocy.",
   "description": "Pet papers, food stock, worming dates and what the vet costs",
   "spread": true,
   "services": [

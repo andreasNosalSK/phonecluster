@@ -83,6 +83,7 @@ class TestLoadAvgAndTelemetry(unittest.TestCase):
             with (
                 mock.patch("phonecluster.telemetry.os.getloadavg", side_effect=AttributeError("missing")),
                 mock.patch("phonecluster.telemetry.Path", side_effect=lambda a: missing_proc if str(a) == "/proc/loadavg" else real_path(a)),
+                mock.patch("phonecluster.telemetry._kernel_load_average", return_value=None),
             ):
                 self.assertEqual(read_load_average(), (0.0, 0.0, 0.0))
 
@@ -849,6 +850,7 @@ class TestDoctorAndContainerAuditFixes(unittest.TestCase):
                 mock.patch("phonecluster.doctor._local_tls_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("Worker TLS Certificate", "ok", "ok")),
                 mock.patch("phonecluster.doctor._master_storage_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("Master Storage & MicroSD Wear Guard", "ok", "ok")),
                 mock.patch("phonecluster.doctor._master_worker_boot_check", return_value=None),  # looks at this computer's services
+                mock.patch("phonecluster.doctor._master_copy_checks", return_value=[]),  # this cluster stores no copies
                 mock.patch("phonecluster.doctor._release_check", return_value=__import__("phonecluster.doctor", fromlist=["CheckResult"]).CheckResult("PhoneCluster Release", "ok", "ok")),
                 mock.patch("phonecluster.doctor.detect_capabilities", return_value={"tools": {"python3": True}, "services": {}, "docker_runtime": {"installed": False}}),
             ):

@@ -391,6 +391,49 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(self.workers["new"], replacement)
         self.assertNotIn("pending_move", self.record())
 
+    def test_a_running_dashboard_switches_the_route_and_the_old_copy_goes(self):
+        from phonecluster.dashboard import DashboardHTTPServer
+
+        port, listen = free_port(), free_port()
+        self.ctrl.config.dashboard_port = port
+        self.ctrl.config.ingress_routes = [self.route(listen)]
+        save_config(self.ctrl.config, self.path)
+        dash = DashboardHTTPServer(("127.0.0.1", port), MasterController(load_config(self.path)), config_path=self.path,
+                                   enable_usb_watchdog=False, enable_ingress=True)
+        self.addCleanup(dash.server_close)
+        self.addCleanup(dash.shutdown)
+        threading.Thread(target=dash.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        res = self.move()
+        self.assertEqual((res["ok"], res["phase"]), (True, "complete"), res)
+        self.assertIsNone(self.workers["old"])
+        proxy = dash.ingress_manager._proxies[("tcp", listen)]
+        self.assertEqual((proxy.route.target_node, proxy.is_running), ("new", True))
+
+    def test_another_program_on_the_dashboard_port_never_sees_the_token(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"routes": []}')
+
+            def log_message(self, *_):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Other)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.ctrl.config.dashboard_port = srv.server_address[1]
+        self.ctrl.config.ingress_routes = [self.route(29702)]
+        self.assertEqual(self.move()["phase"], "awaiting_ingress")
+        self.assertEqual(seen, [("/api/auth/status", None)])
+        self.assertIsNotNone(self.workers["old"])
+
     def test_unowned_route_and_replaced_old_source_require_scoped_cleanup(self):
         route = replace(self.route(29701), app_name="")
         self.ctrl.config.ingress_routes = [route]

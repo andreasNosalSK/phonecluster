@@ -22,7 +22,7 @@ from free_ports import free_port as _free_port  # noqa: E402
 
 from phonecluster import autostart  # noqa: E402
 from phonecluster.adb_setup import AdbSetupError  # noqa: E402
-from phonecluster.config import load_config  # noqa: E402
+from phonecluster.config import load_config, save_config  # noqa: E402
 from phonecluster.ssh_setup import (  # noqa: E402
     PROBE_SCRIPT,
     SshClient,
@@ -149,6 +149,29 @@ class TestEndToEnd(unittest.TestCase):
 
         res2 = setup_linux_phone(w.options(worker_port=node.worker_port), say=lambda _m: None, sleep=_fast_sleep)
         self.assertEqual(res2["status"], "skipped")
+
+    def test_phone_that_gets_docker_becomes_a_docker_phone(self) -> None:
+        """It joins before it has Docker, so the tier noted at that moment must not stay."""
+        for answers in (True, False):
+            w = FakeLinuxPhone()
+
+            def docker_answers(*_a: object) -> bool:
+                cfg = load_config(w.config)  # the dashboard saved something while Docker was installed
+                cfg.app_secret_key = "k" * 43
+                save_config(cfg, w.config)
+                return answers
+
+            with self.subTest(docker_answers=answers), mock.patch("phonecluster.ssh_setup._docker_answers", docker_answers):
+                self.addCleanup(w.close)
+                w.write(env={"PHONECLUSTER_TIER": "2"})
+                lines: list[str] = []
+                res = setup_linux_phone(w.options(docker=True, docker_timeout=0.0), say=lines.append, sleep=_fast_sleep)
+                saved = load_config(w.config)
+                self.assertEqual(saved.app_secret_key, "k" * 43)
+                node = next(n for n in saved.nodes if n.id == res["node_id"])
+                self.assertEqual((node.tier, node.pool), (3, "docker") if answers else (2, "services"), lines)
+                self.assertEqual([t for t in node.tags if t.startswith("tier")], ["tier3" if answers else "tier2"])
+                self.assertEqual(any("WARNING: Docker does not answer" in line for line in lines), not answers)
 
     def test_missing_packages_are_installed_with_the_right_tool(self) -> None:
         w = FakeLinuxPhone(os_id="mobian", os_like="debian", init="systemd", has_doas="", has_sudo="1",

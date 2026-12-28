@@ -30,8 +30,10 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "nodered/node-red:latest",
+      "image": "nodered/node-red:5.0.12",
       "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "install_script": "scripts/apps/nodered_settings.js",
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "command": ["--settings", "/data/nodered_settings.js"],

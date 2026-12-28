@@ -8,7 +8,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "Factorio has no password, so keep it to your home network or VPN. Sketch the layout live on WBO and share out jobs in Kanboard. Change the Kanboard login admin / admin first.",
+  "hardware_notes": "Factorio has no password, so keep it to your home network or VPN. Sketch the layout live on WBO and share out jobs in Kanboard. Kanboard's login: pc apps credentials.",
   "description": "Build a Factorio factory together, with plans and a job list",
   "spread": true,
   "services": [

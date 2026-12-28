@@ -213,6 +213,34 @@ def _master_storage_check(config_path: Path | None = None) -> CheckResult:
     )
 
 
+def _master_copy_checks(cfg: ClusterConfig) -> list[CheckResult]:
+    """Could this Master be rebuilt on new hardware? Reads local files only."""
+    from .app_backups import describe_age
+    from .attention import settings_copy_problem
+
+    name = "Copy of This Master"
+    ctrl = MasterController(cfg)
+    if ctrl.mastership.superseded():
+        return [CheckResult("This Master", "fail", "Another Master has taken over these phones. This one no longer controls them, "
+                            "and its schedules, alerts and offsite copies are paused",
+                            "Turn it off. Only if it should be in charge again, run: pc master takeover")]
+    try:
+        st = ctrl.offsite.status()
+    except (OSError, ValueError, RuntimeError) as exc:
+        return [CheckResult(name, "warn", f"Cannot be checked: {exc}")]
+    if st["policy_error"]:
+        return [CheckResult(name, "warn", st["policy_error"], "Then run: pc backup offsite test")]
+    if (st.get("settings") or {}).get("phones") and (problem := settings_copy_problem(st)):
+        out = [CheckResult(name, "warn", f"{problem[0]}. {problem[1]}", f"Run: {problem[2]}")]
+    else:
+        out = [CheckResult(name, "ok", f"Encrypted in {st['target']['label']}, made "
+                                       f"{describe_age(st['settings']['last_copy_at'], time.time())} (pc master restore)")]
+    if st["configured"] and not st["key_saved"]:
+        out.append(CheckResult("Backup Key", "warn", "The only copy of the backup key is on this Master. "
+                               "Without it nobody can open the offsite copies.", "Run: pc backup offsite key"))
+    return out
+
+
 def _master_mtls_check(cfg: ClusterConfig) -> CheckResult | None:
     """Surface mutual TLS (mTLS) readiness & posture when `network.require_mtls` is enabled."""
     if not getattr(cfg.network, "require_mtls", False):
@@ -361,6 +389,20 @@ def _host_tuning_checks(snaps: list[Any]) -> list[CheckResult]:
             if topic == "Power Supply" or runs_containers:
                 out.append(CheckResult(f"{topic}: {s.node.id}", status, detail, fix))
     return out
+
+
+def _ssh_host_key_check(snaps: list[Any]) -> CheckResult | None:
+    """Phones that cannot be told apart over SSH, and those that did not finish changing their keys."""
+    from .ssh_host_keys import RENEW_COMMAND, SHARED_KEY_TEXT, UNFINISHED_TEXT, key_problems, snapshot_entries
+
+    groups, unfinished = key_problems(snapshot_entries(snaps))
+    if groups:
+        return CheckResult("SSH Host Keys", "warn", f"{'; '.join(' = '.join(g) for g in groups)}. {SHARED_KEY_TEXT}",
+                           f"Run `{RENEW_COMMAND}`: it gives each of them its own key. You can go on using them meanwhile.")
+    if unfinished:
+        return CheckResult("SSH Host Keys", "warn", f"The change of the SSH keys on {', '.join(unfinished)} is not finished. "
+                           f"{UNFINISHED_TEXT}", f"Run `{RENEW_COMMAND}`.")
+    return None
 
 
 def _master_worker_boot_check(cfg: ClusterConfig) -> CheckResult | None:
@@ -713,6 +755,8 @@ def run_doctor(
             if boot_check is not None:
                 checks.append(boot_check)
             worker_nodes = [n for n in cfg.nodes if n.role != "master"]
+            if worker_nodes and has_master:
+                checks += _master_copy_checks(cfg)
             if worker_nodes:
                 if not has_master:
                     checks.append(
@@ -1228,6 +1272,9 @@ def run_doctor(
         checks.extend(_live_tls_checks(snaps))
         checks.extend(_worker_setup_checks(cfg, snaps))
         checks.extend(_host_tuning_checks(snaps))
+        key_check = _ssh_host_key_check(snaps)
+        if key_check is not None:
+            checks.append(key_check)
         if adb_check is not None:
             checks.append(adb_check)
 
@@ -1268,6 +1315,7 @@ def run_doctor(
         low_ram_nodes: list[str] = []
         hazard_bat_nodes: list[str] = []
         hot_nodes: list[str] = []
+        blind_nodes: list[str] = []
         skew_nodes: list[str] = []
         tier_mismatch_nodes: list[str] = []
         now_ts = time.time()
@@ -1301,6 +1349,9 @@ def run_doctor(
                     high_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
                 if pct_val is not None and pct_val <= cfg.safety.battery_low_pct and st in {"DISCHARGING", "NOT_CHARGING"}:
                     low_bat_nodes.append(f"{s.node.id} ({int(pct_val)}% {st})")
+                if str(h.get("os_env") or "") == "termux" and pct_val is None and temp_val is None \
+                        and not h.get("telemetry_stale"):
+                    blind_nodes.append(s.node.id)
             if h.get("low_ram"):
                 avail_mb = h.get("mem_available_mb")
                 low_ram_nodes.append(f"{s.node.id} ({avail_mb}MB free)")
@@ -1394,6 +1445,19 @@ def run_doctor(
                 )
             )
 
+        if blind_nodes:
+            checks.append(
+                CheckResult(
+                    "Battery and Temperature Readings",
+                    "warn",
+                    f"These phones report neither: {', '.join(blind_nodes)}. PhoneCluster cannot protect them from heat "
+                    "or from charging too long",
+                    "Install the Termux:API app on the phone from the same place as Termux (F-Droid or GitHub), open it "
+                    "once, and run `pkg install termux-api` in Termux. A phone without a battery: "
+                    f"`pc node no-battery {blind_nodes[0]} on`.",
+                )
+            )
+
         if high_bat_nodes:
             checks.append(
                 CheckResult(
@@ -1403,7 +1467,7 @@ def run_doctor(
                     "Avoid pinning Li-Po batteries at 100% 24/7. Set `safety.battery_webhook_url` for a smart plug or use rooted `vr-25/acc`.",
                 )
             )
-        elif online:
+        elif len(online) > len(blind_nodes):
             checks.append(
                 CheckResult(
                     "24/7 Battery Safety",

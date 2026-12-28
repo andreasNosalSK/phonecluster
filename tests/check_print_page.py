@@ -1,12 +1,10 @@
 """Optional browser checks of the print lab page. Run with PYTHONPATH=. python3 tests/check_print_page.py.
 
-PC_PLAYWRIGHT_BUNDLED=1 uses Playwright's own pinned Chromium instead of a `chromium` on PATH.
+PC_BROWSER=firefox or PC_BROWSER=webkit runs them there instead of in Chromium (see tests/browser_choice.py).
 """
 
 from __future__ import annotations
 
-import os
-import shutil
 import sys
 import threading
 import unittest
@@ -15,6 +13,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from browser_choice import launch  # noqa: E402
 from print_page_fake import TOKEN, FakeHub, make_server  # noqa: E402
 
 VIEWS = ("printers", "queue", "history", "cameras", "settings")
@@ -47,8 +46,7 @@ class PrintPage(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.driver = sync_playwright().start()
         cls.addClassCleanup(cls.driver.stop)
-        bundled = bool(os.environ.get("PC_PLAYWRIGHT_BUNDLED"))
-        cls.browser = cls.driver.chromium.launch(executable_path=None if bundled else shutil.which("chromium"))
+        cls.browser = launch(cls.driver)
         cls.addClassCleanup(cls.browser.close)
 
     def open(self, printers: int = 7, *, new: bool = True, token: str = TOKEN, view: str = "printers", width: int = 1280, **more: object) -> None:
@@ -66,7 +64,7 @@ class PrintPage(unittest.TestCase):
         if token:
             context.add_init_script(f"sessionStorage.setItem('pc_hub_token', '{token}')")
         self.page = context.new_page()
-        self.page.set_default_timeout(5000)
+        self.page.set_default_timeout(10000)
         self.errors: list[str] = []
         self.page.on("pageerror", lambda exc: self.errors.append(str(exc)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "warning" or "Content Security" in m.text else None)
@@ -134,6 +132,18 @@ class PrintPage(unittest.TestCase):
         self.card("Prusa CORE One").get_by_role("button", name="Yes, start").click()
         expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3 starts on Prusa CORE One")
         self.assertEqual([c[1] for c in self.calls()], ["/api/queue/job-a/start"])
+
+    def test_a_file_for_another_printer_starts_only_after_a_question(self) -> None:
+        self.open(prepare=lambda hub: hub.queue[1].update(made_for="Snapmaker U1"))
+        card = self.card("Prusa CORE One")
+        card.locator(".bigkey").click()
+        expect(card).to_contain_text("hinge_set_v3 was sliced for another printer: Snapmaker U1")
+        card.get_by_role("button", name="Do not start").click()
+        self.assertEqual(self.calls(), [])
+        card.locator(".bigkey").click()
+        card.get_by_role("button", name="Yes, the bed is clear, start").click()
+        expect(self.page.locator("#toast")).to_contain_text("hinge_set_v3")
+        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/prusa-core-one/bed-clear"])
 
     def test_the_hub_says_why_nothing_started(self) -> None:
         self.open()
@@ -305,7 +315,7 @@ class PrintPage(unittest.TestCase):
         self.page.locator("#up-clear").check()
         self.page.locator("#up-go").click()
         expect(self.page.locator("#up-prog")).to_be_hidden()
-        self.assertEqual(self.calls()[0][1], "/api/printers/snapmaker-u1/upload?print=1")
+        self.assertEqual(self.calls()[0][1], "/api/printers/snapmaker-u1/upload?print=1&bed_clear=1")
 
     def test_an_older_hub_shows_no_keys_it_does_not_understand(self) -> None:
         self.open(new=False)
@@ -359,6 +369,29 @@ class PrintPage(unittest.TestCase):
         count = sum("/snapshot" in x for x in self.hub.asked)
         self.update()
         self.assertEqual(sum("/snapshot" in x for x in self.hub.asked), count)
+
+    def test_an_emergency_stop_does_not_wait_for_cameras_that_hang(self) -> None:
+        """A browser opens only 6 connections to one hub."""
+        self.open(16, view="cameras", prepare=lambda hub: hub.hang_pictures.set())
+        self.addCleanup(self.hub.hang_pictures.clear)
+        self.page.wait_for_timeout(1500)
+        self.assertGreater(sum("/snapshot" in x for x in self.hub.asked), 1)
+        self.page.evaluate("location.hash = 'printers'")
+        stop = self.card("Snapmaker U1").get_by_role("button", name="Emergency stop")
+        stop.click()
+        self.page.wait_for_timeout(400)
+        self.card("Snapmaker U1").get_by_role("button", name="Press again").click()
+        expect(self.page.locator("#toast")).to_contain_text("emergency stop sent", timeout=4000)
+        self.assertEqual([c[1] for c in self.calls()], ["/api/printers/snapmaker-u1/command"])
+
+    def test_every_camera_gets_its_turn(self) -> None:
+        self.open(view="cameras")
+        with_camera = self.page.locator("#cams .shot").count()
+        for _ in range(100):
+            if len({x.split("/")[3] for x in self.hub.asked if "/snapshot" in x}) == with_camera:
+                break
+            self.page.wait_for_timeout(50)
+        self.assertEqual(len({x.split("/")[3] for x in self.hub.asked if "/snapshot" in x}), with_camera)
 
     def test_a_hidden_page_asks_for_nothing(self) -> None:
         self.open(view="cameras")

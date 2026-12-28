@@ -1489,6 +1489,8 @@ class ClusterConfig:
     cron_enabled: bool = False
     backups: dict[str, Any] = field(default_factory=dict)  # Scheduled app backups (see app_backups.py)
     failover: dict[str, Any] = field(default_factory=dict)  # Automatic app failover (see failover.py)
+    # Goes up when a Master is restored from a copy. Phones refuse a Master with a lower term (see master_recovery.py).
+    master_term: int = 0
     _source: tuple[Path, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1586,6 +1588,7 @@ class ClusterConfig:
             cron_enabled=bool(data.get("cron_enabled", False)),
             backups=dict(data.get("backups")) if isinstance(data.get("backups"), dict) else {},
             failover=dict(data.get("failover")) if isinstance(data.get("failover"), dict) else {},
+            master_term=max(0, _parse_int_field(data.get("master_term"), 0, "master_term")),
         )
 
     def to_dict(self) -> dict[str, Any]:

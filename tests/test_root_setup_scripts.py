@@ -68,6 +68,7 @@ class RootSetupScriptTests(unittest.TestCase):
         self._tool("curl", 'while [ "$1" != -o ]; do shift; done; echo rootfs > "$2"; echo x >> "$T/downloads"')
         self._tool("xz", ":")  # the download itself is fine
         self._tool("tar", 'for d; do :; done; mkdir -p "$d/etc"; touch "$d/etc/group"\n'
+                          'mkdir -p "$d/etc/ssh"; touch "$d/etc/ssh/ssh_host_rsa_key" "$d/etc/ssh/sshd_config"; echo same > "$d/etc/machine-id"\n'
                           'echo x >> "$T/unpacked"\n'
                           '[ -e "$T/full" ] && { echo "No space left on device" >&2; exit 2; }; mkdir -p "$d/usr"')
         chroot = self.dir / "chroot"
@@ -81,7 +82,12 @@ class RootSetupScriptTests(unittest.TestCase):
         (self.dir / "full").unlink()
         self.assertEqual(setup(), 0)
         self.assertTrue((chroot / "usr").is_dir(), "reported as installed, but only half of it is there")
+        # Other phones use the same image, so nothing in it may identify this one.
+        self.assertEqual([p.name for p in (chroot / "etc" / "ssh").iterdir()], ["sshd_config"])
+        own_id = (chroot / "etc" / "machine-id").read_text()
+        self.assertRegex(own_id, r"\A[0-9a-f]{32}\n\Z")
         self.assertEqual(setup(), 0)
+        self.assertEqual((chroot / "etc" / "machine-id").read_text(), own_id)
         self.assertEqual((self.dir / "unpacked").read_text(), "x\n" * 2, "a complete Debian is not unpacked again")
         self.assertEqual((self.dir / "downloads").read_text(), "x\n", "a full disk does not cost the download")
         self.assertEqual(list((self.dir / "linux").glob("debian13-rootfs*")), [])

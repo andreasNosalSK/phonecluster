@@ -13,7 +13,7 @@
     "game",
     "server"
   ],
-  "hardware_notes": "Project Zomboid dedicated server via SteamCMD (16261-16262/udp). amd64 only, ~4 GB download & 4 GB RAM; private/LAN by default. Log in as admin: pc apps credentials steam-project-zomboid. Server password: data/home/Zomboid/Server/.",
+  "hardware_notes": "Project Zomboid dedicated server via SteamCMD (16261-16262/udp). amd64 only, ~7 GB download & 4 GB RAM; private/LAN by default. Log in as admin: pc apps credentials steam-project-zomboid. Server password: data/home/Zomboid/Server/.",
   "description": "Project Zomboid Dedicated Server via SteamCMD (amd64, 16261-16262/udp)",
   "arch": "amd64",
   "arches": [

@@ -10,7 +10,7 @@
     "game",
     "server"
   ],
-  "hardware_notes": "Satisfactory dedicated server via SteamCMD (7780 tcp+udp, 8890 tcp). amd64 only, 12 GB+ RAM, ~3 GB download. The first player to connect claims it and sets the admin password.",
+  "hardware_notes": "Satisfactory dedicated server via SteamCMD (7780 tcp+udp, 8890 tcp). amd64 only, 12 GB+ RAM, ~3 GB download. Log in as admin in the game's Server Manager with the generated password (pc apps credentials steam-satisfactory).",
   "description": "Satisfactory Dedicated Server via SteamCMD (amd64 nodes, 7780 tcp+udp, claimed in game)",
   "arch": "amd64",
   "arches": [
@@ -50,6 +50,7 @@
     "STEAM_GAME_ID": "526870",
     "STEAM_SERVER_BIN": "FactoryServer.sh",
     "STEAM_SERVER_ARGS": "-Port=7780 -ReliablePort=8890 -log -unattended",
+    "SATISFACTORY_ADMIN_PASSWORD": "{{secret:steam-satisfactory-admin}}",
     "STEAM_UPDATE": "1",
     "STEAMCMD_SHA256": "cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c",
     "TZ": "UTC"

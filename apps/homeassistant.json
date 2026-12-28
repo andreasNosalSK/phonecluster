@@ -23,8 +23,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/home-assistant/home-assistant:stable",
+      "image": "ghcr.io/home-assistant/home-assistant:2026.12.3",
       "network_mode": "host",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "KILL", "MKNOD", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 512,
       "mounts": [{ "subpath": "config", "container": "/config" }],
       "env": {}
     },

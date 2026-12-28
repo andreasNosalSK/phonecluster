@@ -522,7 +522,7 @@ class CliTest(unittest.TestCase):
 
         with mock.patch.object(pairing, "detect_local_ip", return_value="192.168.1.20"), mock.patch.object(
             pairing.PairingManager, "admin_status", status_once
-        ), contextlib.redirect_stdout(out):
+        ), mock.patch.object(pairing, "ensure_master_ssh_key_for_pairing"), contextlib.redirect_stdout(out):
             with tempfile.TemporaryDirectory() as tmp:
                 rc = pairing.run_cli_pairing_host(cfg, Path(tmp) / "c.json", port=0, ttl_sec=30)
         self.assertEqual(rc, 1)

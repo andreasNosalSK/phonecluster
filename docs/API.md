@@ -148,6 +148,11 @@ Live policy push from the Master (`pc push-config`). Every field is optional:
 ```
 The response confirms `node_id`, `updated`, and `persisted`, plus the effective `require_worker_tls`. A worker that serves no TLS certificate keeps accepting plain HTTP, reports `"require_worker_tls": false`, and adds a `tls_warning`.
 
+### `POST /master/claim` *(Auth required)*
+Tells the phone which Master is in charge: `{"node_id", "term", "recovery_hash", "seal"}`, and from a Master at a new
+address also `proof` and `ssh_pubkey`. The phone keeps the highest `term`. A signed request with a lower
+`X-PhoneCluster-Term` gets `409` with `superseded_by_term` and `seal`. The dashboard does this by itself.
+
 ### `POST /config/thermal` *(Auth required)*
 Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_running_at_c`) with enforced hysteresis (`resume_temp_c <= block_temp_c - 1.0`, `block_temp_c <= pause_running_at_c <= 95.0`), persists across restarts in `~/.phonecluster/thermal.json`, and immediately applies to the active thermal auto-pause monitor.
 
@@ -218,7 +223,7 @@ Updates live worker thermal thresholds (`block_temp_c`, `resume_temp_c`, `pause_
 | `GET /api/backup/snapshots?app=<name>` | Bearer | The backups kept for one app, newest first: `snapshot_id`, `created_at`, `size_bytes`, `node_id`, `encrypted`, `current_installation`, `offsite_synced_at` and `state`: `ready` (passed its restore test and may be restored), `unchecked`, `failed` (with `check_error` for the last check), `earlier` (another installation of the app), `unusable` (completeness not proven) or `missing` (file gone or changed size). No file paths or hashes. An unknown app returns 404, an unreadable index 503 instead of an empty list |
 | `POST /api/backup/run`, `POST /api/backup/verify` | Bearer | Back up one app (`{"app"}`), or test-restore its newest backup, in the background. Returns 202, or 409 while a job of that app runs |
 | `GET /api/apps/logs` | Bearer | Fetch bounded rolling logs for a deployed service (`?name=<app>&node_id=<id>&tail=200`) |
-| `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced |
+| `POST /api/apps/deploy` | Bearer | Deploy an app or ordered stack with RAM/thermal/tier-aware placement and optional Master Ingress exposure; optional `allow_from` (list of IPs/CIDRs) restricts every published port and is refused where it cannot be enforced. An app that is deployed again keeps its earlier settings unless `reset_settings` is `true`. `409` with `code: "data_elsewhere"`: the app's data is on another phone than `node_id`; `start_empty: true` starts it there without that data. `notes` in the answer says what was kept or removed |
 | `POST /api/apps/credentials` | Bearer | Show the generated logins (`{"name": "<app or stack>"}`) derived from the Master-only `app_secret_key`, e.g. the MQTT password; never included in the unauthenticated `GET` endpoints |
 | `POST /api/apps/action` | Bearer | `start`, `stop`, `restart`, or `remove` a deployed supervised service (cleans up Ingress routes on `remove`) |
 | `GET /api/apps/upgrades` | Bearer | Deployed apps compared with the catalog: `apps` (`app`, `node_id`, `running_image`, `target_image`, `stateful`, `up_to_date` (`null` = cannot tell), `update_available`, `downgrade`, `major`, `reason`, `last`, `rollback`) and `jobs`, the upgrades started from the dashboard with their `state`, `phase` and `message`. A phone is asked only when the Master's record does not name the image |

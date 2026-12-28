@@ -111,11 +111,11 @@ class DockerSocketTests(TempDirCase):
                 self.assertEqual(run.call_count, 1)
                 self.assertEqual(sup._services["two"].restarts, 1)
 
-    def test_a_missing_container_is_reported_as_before(self) -> None:
+    def test_a_missing_container_is_reported(self) -> None:
         sup, run = self.refresh("gone")
         self.assertEqual(run.call_count, 1)
         self.assertEqual(sup._last_inspect_ok, {"gone": False})
-        self.assertEqual(sup._services["gone"].status, "running")
+        self.assertEqual(sup._services["gone"].status, "failed")
 
     def test_unreachable_socket_raises_oserror(self) -> None:
         with self.assertRaises(OSError):
@@ -244,7 +244,8 @@ class HttpTests(TempDirCase):
 
     def test_host_facts_are_not_read_for_every_request(self) -> None:
         self.addCleanup(self.srv.shutdown)
-        with mock.patch("phonecluster.host_tuning.read_host_facts", return_value={"page_kb": 4}) as read:
+        with mock.patch("phonecluster.host_tuning.read_host_facts", return_value={"page_kb": 4}) as read, \
+                mock.patch("phonecluster.ssh_host_keys.ssh_key_facts", return_value={}):  # this computer may run sshd
             self.get("/health")
             self.get("/health")
             self.assertEqual(read.call_count, 1)

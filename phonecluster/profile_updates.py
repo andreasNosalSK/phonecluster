@@ -12,7 +12,7 @@ not written. Installer pins are never changed, because their checksums have to m
 
 A bump is only half the job: it still needs the real-container check (``tests/container_apps.py``),
 which the profile-updates workflow runs before it opens a pull request. Running apps keep their
-current image until they are deployed again. Standard library only (Python 3.9+).
+current image until `pc apps upgrade`. Standard library only (Python 3.9+).
 """
 
 from __future__ import annotations
@@ -219,7 +219,7 @@ def render_text(result: Mapping[str, Any]) -> str:
                   "real-container checks (source checkout):",
                   "  PHONECLUSTER_CONTAINER_TESTS=1 PHONECLUSTER_CONTAINER_APPS=" + ",".join(result["applied"])
                   + " python3 -m unittest discover -s tests -p test_container_apps.py",
-                  "Running apps keep their current image until you deploy them again."]
+                  "Running apps keep their current version. `pc apps upgrade` shows and installs what is new."]
     elif not result.get("apply") and result.get("planned"):
         lines += ["", "Nothing was changed. Add --apply to update these profiles."]
     waiting = {str(m["app"]) for m in result.get("majors_available") or []} | set(result.get("held_back") or [])

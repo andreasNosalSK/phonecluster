@@ -7,7 +7,7 @@
     "babybuddy",
     "stack"
   ],
-  "hardware_notes": "Add a network camera, or an old phone with a camera app, to go2rtc and watch it at home. Baby Buddy keeps sleep, feeds and nappies. Change its public login admin / admin first.",
+  "hardware_notes": "Add a network camera, or an old phone with a camera app, to go2rtc and watch it at home. Baby Buddy keeps sleep, feeds and nappies. Its login: pc apps credentials babybuddy.",
   "description": "Baby camera in the browser, with a log of sleep and feeds",
   "spread": true,
   "services": [

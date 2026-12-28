@@ -9,7 +9,7 @@
     "yamtrack",
     "stack"
   ],
-  "hardware_notes": "Calibre-Web lends the books, Etherpad collects questions, Yamtrack lists what each member has read (Valkey is its helper; book search needs internet). First change Calibre-Web's public login admin / admin123.",
+  "hardware_notes": "Calibre-Web lends the books, Etherpad collects questions, Yamtrack lists what each member has read (Valkey is its helper; book search needs internet). Calibre-Web's login: pc apps credentials.",
   "description": "Book club: shared e-books, discussion notes and a reading list",
   "spread": true,
   "services": [

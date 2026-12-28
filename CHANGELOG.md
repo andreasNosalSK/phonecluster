@@ -13,7 +13,7 @@ and the `pc` command. Nothing before it was published as a release.
 - **Easy setup:** one command for the Master, then `pc add` for each phone: Android, Ubuntu Touch, postmarketOS and other Linux phones.
 - **A web dashboard** made for old phones, and `pc btop` for the whole cluster in the terminal.
 - **Runs unattended:** scheduled and checked backups, automatic failover, battery, heat and power-cut protection, alerts on your phone.
-- **Backups that outlive the Master:** if you turn it on, every app backup is also stored encrypted on a drive, an SFTP server or S3 storage, with step-by-step recovery on a new Master.
+- **Backups that outlive the Master:** if you turn it on, every app backup is also stored encrypted on a drive, an SFTP server or S3 storage, and `pc master restore` turns a new Pi into the Master of your existing phones.
 - **Upgrades you can take back:** `pc apps upgrade` backs up an app, replaces it, and restores the old version when the new one does not work.
 - **Big apps on small phones:** `pc apps split` spreads a compose file or an AI model over several phones, and the cluster map shows how the parts connect.
 - **Secure by default:** pinned TLS between Master and phones, generated logins, and signed releases you can verify.
@@ -22,6 +22,10 @@ and the `pc` command. Nothing before it was published as a release.
 from then on, trust the release key once: see [release keys](docs/release-keys/README.md).
 
 ### Added
+- **`pc master restore`:** a new Pi becomes the Master of your existing phones after the old one died, from an offsite copy and the backup key. No phone has to be set up again. `pc doctor` warns while there is no usable copy.
+- **`pc report`** writes one file for when something fails, with passwords and tokens removed, and **`pc fieldtest`** guides you through the test with real phones.
+- **`pc backup delete`**, and `--start-empty`, `--reset-settings` and `--no-wait` for `pc apps deploy`.
+- **A test of a whole cluster:** one Master and three phones as containers, from installing to failover, updating and removal (`tests/e2e_cluster.py`), and one with Termux's real software. The dashboard and the print page are checked in Chromium, Firefox and WebKit, also before a release.
 - **A new print lab page** in PrintFarm Hub: every printer is drawn as a small machine on which the print grows, gold keys show what waits for you, and there are views for the queue, the history, all cameras and the settings. Made for phones from 320 px, dark and light.
 - **The print hub follows each print to its end** and knows if it finished, failed or was cancelled. It keeps the last 1,000 prints with time, filament and cost (CSV export), counts the hours to the next service, and books filament when a print ends instead of when it starts.
 - **A print queue for any printer:** jobs wait for a printer with the right material, and the next one starts after you have said that the bed is clear. Nothing starts without that.
@@ -342,6 +346,10 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **A real-container check for every app:** the last 76 apps without one (62 container apps such as Home Assistant, Grafana, Mealie and Audiobookshelf, and 14 Debian-only toolchains) are now started and used like a person would: signing in, saving something, compiling, simulating or slicing. A unit test keeps new apps from being added without a check.
 
 ### Changed
+- **Offsite copies include the Master's settings, secrets and certificates**, always encrypted, also if you set up offsite copies earlier. A copy together with the backup key gives full control of the cluster. Turn it off with `pc backup offsite config --include-settings off`.
+- **`pc sync` says when the dashboard must be restarted.** It also runs failover and backups, and kept the old code without a word.
+- **Forgejo 15, and maintained images for Artemis, ArangoDB, Matter server, Jellyseerr (now Seerr) and BentoPDF.** `pc apps upgrade` treats these as big steps: it asks for `--allow-major` and backs up first.
+- **The dashboard follows your browser's text size** and fits at 200 % and on 320 px. `pc selftest` keeps its last result, and deploy errors say what to do next.
 - **Setup continues where it stopped.** Downloads for rooted phones and the Termux apps resume after lost Wi-Fi or power and are checked before use, long steps say what they do, and errors say what to do next. A second run is quick: on a PC, the Pi setup's second run took 0.3 seconds instead of 2.5. It no longer updates packages that are already installed; your normal system update does that.
 - **`pc sync` writes only what changed** to a phone: usually one file instead of about 1,270.
 - **Phones and SD cards no longer fill up slowly.** A phone keeps an app's current version and the one before it, not every version it ever had. Logs of a removed app go with its data, or after 30 days. Half-written files left by a power cut go within about a day, and the log of a Master on a phone stays below 10 MB.
@@ -424,7 +432,19 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 - **Clusters with more than 32 phones:** `pc run --target all` reaches up to 128 phones at once, and phones that are silent delay new settings for the others less.
 - **Quieter databases:** while nobody uses them, QuestDB and Kafka need about half the processor time and write far less (QuestDB nothing instead of 2.4 MB a minute, Kafka 1 MB instead of 8.5). SurrealDB writes about a fifth less, and Kavita needs 294 MB of memory instead of 423. Your data is saved as before. Applies to each app at its next deploy.
 ### Fixed
-- **Game servers save when they are stopped.** Many Steam servers never got the stop signal and were killed after 10 seconds, which lost everything since the last autosave. They now get the signal or console command they save on, and all game servers have 30 seconds. Tried with the real Necesse server; the others follow LinuxGSM's settings and are untried. Redeploy them to get this.
+- **An app deployed again no longer leaves a second copy, loses your settings or changes its version.** It stays on its phone with the values you gave before. A deploy that fails, or a full phone, leaves the running app as it was.
+- **`pc apps move` and `pc node drain` finish by themselves while the dashboard runs.** They stopped halfway and left both copies running.
+- **The old copy of an app you removed stops** when its phone comes back. Interrupted restores are cleaned up, and offsite cleaning keeps one good copy of every earlier installation.
+- **Palworld, Satisfactory, Terraria, OpenTTD and Mindustry save when they are stopped.** Tried with the real servers, as were Valheim, Project Zomboid, Minecraft and Factorio, which already did. OpenTTD and Mindustry go on with the last game instead of beginning a new one. A Satisfactory server that a player claimed needs `SATISFACTORY_ADMIN_PASSWORD` for this.
+- **Pairing a phone works while the dashboard saves something.** `pc pair` ended with "changed on disk" then, most often right after the Master was installed.
+- **Docker apps without a health check keep running** when a phone's worker restarts, for example at every sync.
+- **`pc ssh-setup --docker` makes the phone a Docker phone.** Before, it never got Docker apps. Linux phones without Docker or a Debian folder run apps that have a Termux variant.
+- **An app deployed as `latest` never goes back to an older version.**
+- **New Termux phones can join although installing takes minutes:** the installer asks for a new code. Interrupted package installations are repaired, and `pc`, the scripts and sshd work after a join and a restart. Load and uptime are shown on Androids that hide them, and `llama-server` runs on Termux.
+- **Print hub:** no print starts after a stop, when the printer's state is in doubt, or from the slicer onto a bed nobody has confirmed. An emergency stop no longer waits for cameras. File names work in every language, large files need little memory, and it asks before a file for another printer model starts.
+- **Dashboard in Safari and Firefox:** the phone shelf could stay blank in Safari, Firefox showed "Paused" while the page refreshed, and Safari lost the focus when a dialog closed. A lost connection is read out once.
+- `pc ssh --write-ssh-config` no longer ends with an error.
+- **Game servers save when they are stopped.** Many Steam servers never got the stop signal and were killed after 10 seconds, which lost everything since the last autosave. They now get the signal or console command they save on, and all game servers have 30 seconds. Tried with the real servers of Necesse, Valheim, Palworld, Satisfactory and Project Zomboid; the other Steam games follow LinuxGSM's settings and are untried. Redeploy them to get this.
 - **V Rising, The Forest, Sons of the Forest and Enshrouded start.** Their display program waited forever for a signal, so the game itself never ran.
 - **Project Zomboid** gets a generated admin password on its first start (`pc apps credentials steam-project-zomboid`). It asked for one where nobody could answer.
 - **Apps get time to save.** A native app that runs without a shell was killed after 3 seconds, and removing an app while keeping its data, or starting one that already ran, killed its container at once.
@@ -533,6 +553,15 @@ from then on, trust the release key once: see [release keys](docs/release-keys/R
 
 ### Security
 Nine reviews of the whole project, each looking for real weak spots in one area. Every problem was shown before it was fixed, and nearly every fix has a test.
+
+**Phones, print lab and app profiles**
+- **Phones set up from the same Debian image no longer share their SSH host key**, so one phone cannot pose as another. New phones create their own. `pc doctor` and "Needs attention" name phones that still share one; `pc ssh --new-host-keys` gives them new ones.
+- **`pc ssh`, `pc sync` and `pc copy` only accept the key** that the phone's verified connection to the Master named, not whatever answers on the SSH port.
+- **Phones refuse a Master that was replaced.** `pc master takeover` puts one back in charge.
+- **Foreign web pages can no longer read the print hub, the air hub and the AI programs** through your browser, and devices that hang no longer block them. Set `ALLOWED_HOSTS` if you use an internet name of your own.
+- **The lock for ozone and UV-C devices** also holds with broken plugs and with several or silent sensors. Never rely on it alone.
+- **Every container app has fewer rights, a process limit and a fixed version** (only ROS follows a moving tag). About 30 older profiles had no such limits.
+- **Kanboard, Grocy, Baby Buddy and Calibre-Web start with a generated password** instead of a public one. An existing install keeps its login: change it in the app if it is still the default.
 
 **Failover, upgrades and power cuts**
 - An app whose data is restored or moved to another phone keeps the version that wrote its data. Before, it came back in the catalog's version, which often cannot read the files.

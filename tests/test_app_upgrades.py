@@ -48,6 +48,7 @@ class Engine:
         self.containers: dict[str, dict] = {}
         self.behaviour: dict[str, dict] = {}
         self.pull_error = ""
+        self.info: dict[str, dict] = {}  # what `image inspect` says about an image
         self.gate = threading.Event()
         self.gate.set()
 
@@ -64,6 +65,8 @@ class Engine:
             self.here.discard(last)
         elif verb == "image":
             out.returncode = 0 if last in self.here else 1
+            if "--format" not in argv:
+                out.stdout = json.dumps([self.info.get(i, {}) for i in argv[3:]])
         elif verb == "pull":
             self.calls.append(f"pull {last}")
             self.gate.wait(5)
@@ -139,6 +142,66 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn("previous", reply["service"])
         self.assertEqual(self.sup.service_action("web", {**ask, "if_deployment_id": "c" * 32})[0], 409)  # used up
         self.assertNotIn("previous", json.loads(self.sup.services_file.read_text()))
+
+    def told(self, image: str, version: str = "", built: str = "2026-12-01T10:00:00Z") -> None:
+        labels = {"org.opencontainers.image.version": version} if version else None
+        self.eng.info[image] = {"Created": built, "Config": {"Labels": labels}}
+
+    def replace_latest(self, image: str, **kw) -> tuple[int, dict, str]:
+        """Deploy web:latest with data, then `image` over it: (code, answer, the image that runs afterwards)."""
+        docker, first = {"mounts": [{"subpath": "data", "container": "/data"}]}, kw.pop("first", "web:latest")
+        code, reply = self.sup.deploy_service(payload(first, adapters={"tier3_docker": {"image": first, **docker}}))
+        self.assertEqual(code, 200, reply)
+        if kw.pop("upgrade", False):
+            kw["upgrade"] = {"from_deployment_id": reply["service"]["deployment_id"], "deployment_id": "b" * 32, "keep_env": []}
+        code, reply = self.sup.deploy_service(payload(image, adapters={"tier3_docker": {"image": image, **docker, **kw.pop("docker", {})}}, **kw))
+        return code, reply, self.eng.containers["pc-app-web"]["image"]
+
+    def test_an_app_on_latest_never_goes_back_to_an_older_version(self) -> None:
+        self.told("web:latest", "2.6.0")
+        self.told("web:2.5.1", "2.5.1", built="2026-12-20T10:00:00Z")  # rebuilt later, and still the older version
+        code, reply, runs = self.replace_latest("web:2.5.1", env={"TZ": "CET"}, docker={"pids_limit": 64})
+        self.assertEqual((code, runs, reply["service"]["image"]), (200, "web:latest", "web:latest"), reply)
+        self.assertIn("newer version (2.6.0) than 2.5.1", reply["service"]["image_kept"])
+        self.assertEqual(self.sup._services["web"].env["TZ"], "CET")  # the new settings still count
+        self.assertIn("64", self.eng.containers["pc-app-web"]["argv"])
+        code, reply, runs = self.replace_latest("web:2.5.1", upgrade=True)
+        self.assertEqual((code, runs), (409, "web:latest"))
+        self.assertIn("newer version (2.6.0)", reply["error"])
+
+    def test_an_app_on_latest_moves_to_a_version_that_is_not_older(self) -> None:
+        self.told("web:latest", "2.5.1", built="2026-12-20T10:00:00Z")
+        for version in ("2.5.1", "2.10.0"):
+            self.told(f"web:{version}", version)
+            code, reply, runs = self.replace_latest(f"web:{version}")
+            self.assertEqual((code, runs), (200, f"web:{version}"), reply)
+            self.assertNotIn("image_kept", reply["service"])
+
+    def test_a_tag_for_a_whole_line_moves_too(self) -> None:
+        for tag, version, runs in (("web:2", "2.6.0", "web:2"), ("web:2.5", "2.5.0", "web:2.5.1"), ("web:3", "3.0.0", "web:2.5.1"),
+                                   ("web:2.6.0", "2.6.0", "web:2.5.1")):  # a fixed version is the Master's to judge
+            with self.subTest(tag=tag):
+                self.sup.service_action("web", {"action": "remove"})
+                self.told(tag, version)
+                self.told("web:2.5.1", "2.5.1")
+                self.assertEqual(self.replace_latest("web:2.5.1", first=tag)[2], runs)
+
+    def test_without_a_version_on_the_image_the_newer_build_counts_as_newer(self) -> None:
+        for latest, label, built, kept in (
+            ("", "", "2026-12-02T10:00:00Z", True), ("", "", "2026-11-30T10:00:00Z", False), ("main", "2.5.1", "2026-12-02T10:00:00Z", True),
+            ("24.4", "24.4", "2026-12-02T10:00:00Z", True),  # the label of the system below the app, on both
+            ("", "", "1980-01-01T00:00:00Z", False), ("", "", "", False),  # nothing to go by
+        ):
+            with self.subTest(latest=latest, built=built):
+                self.told("web:latest", latest, built)
+                self.told("web:2.5.1", label)
+                _code, reply, runs = self.replace_latest("web:2.5.1")
+                self.assertEqual((runs, "image_kept" in reply["service"]), ("web:latest" if kept else "web:2.5.1", kept), reply)
+        self.told("web:latest", "", "2026-12-02T10:00:00Z")
+        code, reply, runs = self.replace_latest("web:2.5.1", docker={"mounts": []})
+        self.assertEqual(runs, "web:latest")  # the running one has data
+        self.eng.info.clear()
+        self.assertEqual(self.replace_latest("web:2.5.1")[2], "web:2.5.1")
 
     def test_an_upgrade_of_another_deployment_or_without_its_password_changes_nothing(self) -> None:
         old = self.first()
@@ -260,6 +323,7 @@ class CompareTests(unittest.TestCase):
     def test_moving_tags_are_not_compared_and_older_is_called_older(self) -> None:
         for old, new in (("app:latest", "app:latest"), ("app", "app:1.2"), ("app:1.2", "app:stable")):
             self.assertIn("no fixed version", self.check(old, new, "unknown", True))
+        self.assertIn("keeps the running one if that is newer than 1.2", self.check("app:latest", "app:1.2", "unknown", True))
         self.assertIn("older version", self.check("app:2.1", "app:2.0", "downgrade", True))
         self.check("app:2.1", "app:2.0", "downgrade", False, stateful=False)
         self.check("not an image", "app:1", "unknown", False)
@@ -431,6 +495,20 @@ class DriftTests(MasterFixture):
         self.assertEqual((self.row("web")["downgrade"], self.row("web")["update_available"]), (True, False))
         self.pin("web", "web:latest")
         self.assertEqual((self.row("web")["up_to_date"], self.row("web")["update_available"]), (None, False))
+
+    def test_a_newer_latest_is_kept_and_the_record_says_so(self) -> None:
+        self.profiles["db"]["move_requires_restore"] = False  # else the Master already asks for the version that runs
+        self.pin("db", "db:latest")
+        self.deploy("db")
+        self.pin("db", "db:16.1")
+        for image, version in (("db:latest", "17.0"), ("db:16.1", "16.1")):
+            self.eng.info[image] = {"Created": "2026-12-01T10:00:00Z", "Config": {"Labels": {"org.opencontainers.image.version": version}}}
+        res = self.ctrl.apps.deploy("db", target_node="w1", config_path=self.cfg_path)
+        self.assertIn("runs a newer version (17.0) than 16.1", " ".join(res["warnings"]))
+        self.assertEqual((self.row("db")["running_image"], self.container()["image"]), ("db:latest", "db:latest"))
+        with self.assertRaisesRegex(UpgradeRefused, "runs a newer version"):
+            self.up.upgrade_app("db", allow_major=True, skip_backup=True)
+        self.assertEqual(self.container()["image"], "db:latest")
 
     def test_a_record_without_an_image_asks_the_phone_once(self) -> None:
         self.deploy("web")
@@ -639,7 +717,7 @@ class UpgradeTests(MasterFixture):
         for key in ("pending_move", "previous_copy"):
             with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
                 records["web"][key] = {"node_id": "w2"}
-            expect("unfinished move")
+            expect("unfinished move" if key == "pending_move" else "pc apps remove web --node w2")
             with self.ctrl.apps._edit_apps_state(self.cfg_path) as records:
                 del records["web"][key]
         self.sup.service_action("web", {"action": "stop"})
@@ -877,6 +955,7 @@ class OlderWorkerTests(MasterFixture):
     def setUp(self) -> None:
         super().setUp()
         self.features = ["port_allow_from", "power_hold"]
+        self.sup._undo_failed_deploy = lambda *_: ""  # an older worker left the failed version in place
 
     def test_upgrade_and_way_back(self) -> None:
         self.deploy("web")

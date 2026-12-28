@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "gaming",
   "tags": ["terraria", "tshock", "gaming", "multiplayer"],
-  "hardware_notes": "Runs smoothly on 4 GB+ Tier 3/2 phones.",
+  "hardware_notes": "Runs smoothly on 4 GB+ Tier 3/2 phones. The first start builds the world, which can take 10 minutes or more. Anyone who reaches the port can join: limit it with --allow-from.",
   "description": "Terraria / TShock Dedicated Multiplayer Server (ARM64 compatible)",
   "arch": "arm64",
   "min_ram_mb": 1024,
@@ -23,12 +23,15 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ryshe/terraria:latest",
+      "image": "ryshe/terraria:tshock-1.4.5.8-6.2.1",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "mounts": [{ "subpath": "worlds", "container": "/root/.local/share/Terraria/Worlds" }],
       "env": {},
       "entrypoint": "/bin/sh",
-      "command": ["-c", "exec /bin/sh bootstrap.sh -autocreate \"${AUTOCREATE:-2}\""]
+      "command": ["-c", "# TShock saves its world on Ctrl-C only, and this shell gets the stop signal. \"env\" lets a background program hear Ctrl-C\ntrap 'kill -INT $(pidof TShock.Server)' TERM\nenv --default-signal=INT /bin/sh bootstrap.sh -autocreate \"${AUTOCREATE:-2}\" &\nrc=0\nwhile kill -0 $! 2>/dev/null; do wait $!; rc=$?; done\nexit $rc"]
     },
     "tier2_debian": {
       "apt": ["curl", "unzip", "libicu-dev"],

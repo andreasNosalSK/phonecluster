@@ -9,7 +9,7 @@ server or S3-compatible storage (`offsite_targets.py`), so that they survive the
     "enabled": true,
     "type": "s3",                      // "local_dir" | "sftp" | "s3"
     "retention": 7,                    // copies kept per app
-    "include_settings": false,         // also copy cluster.json, apps_state.json and custom profiles
+    "include_settings": true,          // also copy this Master itself, for `pc master restore`
     "endpoint": "https://s3.eu-central-003.backblazeb2.com", "region": "eu-central-003",
     "bucket": "my-backups", "prefix": "phonecluster", "path_style": true,
     "access_key_id": "...", "secret_access_key": "secret://backup-offsite-s3"
@@ -29,6 +29,9 @@ Design notes:
   Only names recorded there are ever deleted. A lost or unreadable index therefore deletes nothing.
 - An upload can take an hour. It holds no lock that a backup, deploy or failover needs. The index is read again
   before the copy is recorded, because the archive may have been replaced or failed its check meanwhile.
+- The Master's own settings go along: configuration, app list, secrets, certificate authority, schedules. They are
+  what `pc master restore` (`master_recovery.py`) builds a new Master from. Changes are copied within minutes, and of
+  each day the last copy is kept.
 - One archive at a time is in memory (at most 16 MiB each, see `MAX_REMOTE_ARCHIVE_BYTES`).
 
 Python 3.9+ standard library only.
@@ -66,7 +69,14 @@ from .app_backups import (
     _usable_id,
     verify_archive_by_restore,
 )
-from .config import ClusterConfig, exclusive_file_lock, load_config, save_config, validate_app_name
+from .config import (
+    ClusterConfig,
+    exclusive_file_lock,
+    is_loopback_or_unspecified_host,
+    normalize_host,
+    save_config,
+    validate_app_name,
+)
 from .offsite_targets import (
     MAX_OBJECT_BYTES,
     OBJECT_PREFIX,
@@ -75,6 +85,7 @@ from .offsite_targets import (
     SftpTarget,
     TargetError,
     mount_problem,
+    same_disk,
     validate_access_key_id,
     validate_bucket,
     validate_region,
@@ -95,6 +106,7 @@ from .state_vault import (
     encrypt_vault_bytes,
     ensure_secure_dir,
     generate_snapshot_id,
+    private_master_files,
     restore_master_state_snapshot,
     scan_snapshot_bytes,
     sha256_bytes,
@@ -107,6 +119,7 @@ STATE_FILENAME = "backup_offsite.json"
 S3_SECRET_NAME = "backup-offsite-s3"
 NEW_KEY_COMMAND = "pc auto-update backups init-key ~/.phonecluster/backup.key --enable-encryption"
 STALE_AFTER_SEC = 24 * 3600
+SETTINGS_EVERY_SEC = 600.0  # changed settings are copied at most this often
 _EVAL_SEC = 60.0
 _RETRY_FIRST_SEC = 300.0
 _RETRY_MAX_SEC = 4 * 3600.0
@@ -158,7 +171,7 @@ class OffsitePolicy:
     enabled: bool = False
     type: str = ""
     retention: int = 7
-    include_settings: bool = False
+    include_settings: bool = True
     path: str = ""
     host: str = ""
     port: int = 22
@@ -189,7 +202,7 @@ class OffsitePolicy:
         fields: dict[str, Any] = {
             "configured": True, "enabled": _flag(raw, "enabled", True), "type": kind,
             "retention": _parse_retention(raw.get("retention", 7), "backups.offsite.retention"),
-            "include_settings": _flag(raw, "include_settings", False),
+            "include_settings": _flag(raw, "include_settings", True),
         }
         if kind == "local_dir":
             path = str(raw.get("path") or "").strip()
@@ -292,7 +305,10 @@ def _id_time(snapshot_id: str) -> int | None:
 
 
 def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = float("inf")) -> set[str]:
-    """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test."""
+    """The snapshots worth keeping: the newest ones, and always the newest that passed its restore test.
+
+    Earlier installations of the app keep one copy each, like on the Master: it may be all that is left of that data.
+    """
     def made(row: dict[str, Any]) -> int:
         at = int(row.get("created_at") or 0)
         return at if at <= now + WRONG_CLOCK_SEC else 0  # else it would stay the newest for years
@@ -302,8 +318,15 @@ def _wanted_ids(rows: Iterable[dict[str, Any]], retention: int, now: float = flo
         by_id.setdefault(str(row.get("snapshot_id")), row)
     good = sorted((r for r in by_id.values() if r.get("verified_ok") is not False),
                   key=lambda r: (made(r), str(r["snapshot_id"])))
+    current = good[-1].get("installation_id") if good else None
+    earlier: dict[Any, dict[str, Any]] = {}
+    for r in good:
+        identity = r.get("installation_id")
+        if identity != current and (r.get("verified_ok") is True or earlier.get(identity, {}).get("verified_ok") is not True):
+            earlier[identity] = r
+    good = [r for r in good if r.get("installation_id") == current]
     tested = [r for r in good if r.get("verified_ok") is True]
-    return {str(r["snapshot_id"]) for r in good[-retention:] + tested[-1:]}
+    return {str(r["snapshot_id"]) for r in [*earlier.values(), *good[-retention:], *tested[-1:]]}
 
 
 def _boot_id() -> str:
@@ -312,6 +335,18 @@ def _boot_id() -> str:
         return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
     except OSError:
         return ""
+
+
+def _without_run_times(cron: bytes) -> bytes:
+    """The jobs themselves. When each last ran changes all the time."""
+    try:
+        data = json.loads(cron)
+        for job in data["jobs"]:
+            for key in [k for k in job if k.startswith("last_")]:
+                del job[key]
+        return json.dumps(data, sort_keys=True).encode("utf-8")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return cron
 
 
 class _SameAs:
@@ -408,9 +443,12 @@ class OffsiteManager:
             change(state)
             _atomic_write_bytes(path, (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
 
-    def _open_target(self, pol: OffsitePolicy) -> Any:
+    def open_target(self, pol: OffsitePolicy, *, s3_secret: str = "", reading: bool = False) -> Any:
+        """`reading` is for getting copies back: any folder will do then, also one on the Master's own card."""
         if self._target_factory is not None:
             return self._target_factory(pol)
+        if reading and pol.type == "local_dir":
+            return LocalDirTarget(Path(pol.path), own_dir=self.config_path().parent, mount_check=lambda *_a: "")
         if pol.type == "local_dir":
             vault = self.backups._vault()
             path = validate_backup_path(pol.path, role="master", repo_root=vault.repo_root, home_dir=vault.home_dir,
@@ -421,7 +459,7 @@ class OffsiteManager:
                               runner=self._sftp_runner)
         name = str(parse_secret_ref(pol.secret_access_key))
         try:
-            secret = self._secret_store().get_secret(name)
+            secret = s3_secret or self._secret_store().get_secret(name)
         except (KeyError, ValueError, OSError):
             raise OffsiteError(f"The secret access key (secret://{name}) is not stored on this Master. "
                                "Enter it again with: pc backup offsite config --type s3") from None
@@ -446,7 +484,7 @@ class OffsiteManager:
                 merged["secret_access_key"] = f"secret://{S3_SECRET_NAME}"
             pol = OffsitePolicy.from_dict(merged)
             if pol.type == "local_dir":
-                self._open_target(pol)  # is this folder allowed at all?
+                self.open_target(pol)  # is this folder allowed at all?
             if s3_secret:
                 self._secret_store().set_secret(S3_SECRET_NAME, s3_secret)
             before = cfg.backups
@@ -463,7 +501,7 @@ class OffsiteManager:
         pol = self.policy()
         if not pol.configured:
             raise OffsiteError(NOT_SET_UP)
-        return pol, self._key(), self._open_target(pol)
+        return pol, self._key(), self.open_target(pol)
 
     @contextlib.contextmanager
     def _only_run(self) -> Iterator[bool]:
@@ -533,9 +571,13 @@ class OffsiteManager:
 
     def status(self) -> dict[str, Any]:
         """What the dashboard and the attention list show. Reads local files only, and holds no secrets."""
+        with self.controller.config_lock:
+            roles = [n.role for n in self.controller.config.nodes]
+        phones = roles.count("worker") if "master" in roles else 0  # a phone's own config names no Master
         out: dict[str, Any] = {
             "configured": False, "enabled": False, "target": {"type": "", "label": ""}, "key_saved": False,
             "policy_error": "", "last_push_at": None, "last_error": "", "running": False, "apps": {},
+            "settings": {"phones": phones, "included": False, "copies": 0, "last_copy_at": None, "stale": False, "same_disk": False},
         }
         raw = self._raw()
         if not raw:
@@ -558,6 +600,7 @@ class OffsiteManager:
             out["key_saved"] = (state.get("key_saved") or {}).get("key_id") == kid
         except _EXPECTED as exc:
             out["policy_error"] = out["policy_error"] or _text(exc)
+        out["settings"].update(self._settings_status(pol, kid, state, now))
         deployed = self.backups.deployed_apps()
         for app, entry in sorted(index["apps"].items()):
             copies = self._copies(entry, pol.target_id)
@@ -572,6 +615,24 @@ class OffsiteManager:
                 "stale": bool(pol.enabled and app in deployed and waiting and now - since > STALE_AFTER_SEC),
             }
         return out
+
+    def _settings_status(self, pol: OffsitePolicy, kid: str, state: dict[str, Any], now: float) -> dict[str, Any]:
+        copies = [c for c in state.get("settings_copies") or [] if c.get("target") == pol.target_id and c.get("key_id") == kid]
+        last = max((int(c.get("synced_at") or 0) for c in copies), default=0)
+        stale = False
+        if pol.include_settings and kid:
+            changed = 0.0
+            for path in self._settings_files().values():
+                with contextlib.suppress(OSError):
+                    changed = max(changed, path.stat().st_mtime)
+            if last < changed < now - STALE_AFTER_SEC:  # else there is no need to read all files
+                with contextlib.suppress(OSError):
+                    stale = bool(self._settings_missing(pol, kid, state))
+        same = False
+        if pol.type == "local_dir":
+            same = same_disk(Path(pol.path), self.config_path().parent)
+        return {"included": pol.include_settings, "copies": len(copies), "last_copy_at": last or None, "stale": stale,
+                "same_disk": same}
 
     # -- the key ----------------------------------------------------------
 
@@ -840,7 +901,7 @@ class OffsiteManager:
         name = f"{OBJECT_PREFIX}.{app}.{arc['snapshot_id']}.{_tag(key, app, arc['snapshot_id'], arc['installation_id'])}.pcenc"
         self._store(target, name, data)
         copy = {"name": name, "target": pol.target_id, "key_id": key_id(key), "snapshot_id": arc["snapshot_id"],
-                "created_at": arc.get("created_at"), "size_bytes": len(data), "synced_at": int(self._now()),
+                "installation_id": arc["installation_id"], "created_at": arc.get("created_at"), "size_bytes": len(data), "synced_at": int(self._now()),
                 "verified_ok": arc.get("verified_ok")}
         failed_meanwhile = False
 
@@ -861,15 +922,19 @@ class OffsiteManager:
         """Delete copies beyond the retention. Works from what is recorded, so a newer copy is always safe first."""
         entry = recorded(app)
         checked = {a.get("snapshot_id"): a.get("verified_ok") for a in entry.get("archives") or []}
+        origin = {a.get("snapshot_id"): a.get("installation_id") for a in entry.get("archives") or []}
 
         def outdated(c: dict[str, Any]) -> bool:
             result = checked.get(c.get("snapshot_id"))
-            return result is not None and c.get("verified_ok") is not result
+            return (result is not None and c.get("verified_ok") is not result) or bool(
+                not c.get("installation_id") and origin.get(c.get("snapshot_id")))  # recorded by an older version
 
         def refresh(entry: dict[str, Any]) -> None:
             for c in entry.get("offsite_copies") or []:
                 if outdated(c):
-                    c["verified_ok"] = checked[c["snapshot_id"]]
+                    c["installation_id"] = c.get("installation_id") or origin.get(c["snapshot_id"])
+                    if checked.get(c["snapshot_id"]) is not None:
+                        c["verified_ok"] = checked[c["snapshot_id"]]
 
         if any(outdated(c) for c in entry.get("offsite_copies") or []):
             entry = self.backups.store().update_app(app, refresh)
@@ -893,16 +958,25 @@ class OffsiteManager:
         if deleted:
             self.backups.store().update_app(app, lambda e: self._drop_copies(e, pol.target_id, deleted))
 
-    # -- the Master's own settings (optional) -------------------------------
+    # -- the Master's own settings ------------------------------------------
+
+    def _settings_files(self) -> dict[str, Path]:
+        """What makes a new copy worthwhile. The state of failover and upgrades changes by itself and only goes along."""
+        folder, vault = self.config_path().parent, self.backups._vault()
+        files = {"cluster.json": self.config_path(), "apps_state.json": folder / "apps_state.json",
+                 "ingress.json": folder / "ingress.json"}
+        files.update(private_master_files(self.config_path(), vault.state_dir, vault.home_dir))
+        return {name: path for name, path in files.items()
+                if name not in ("config/failover_state.json", "config/app_upgrades.json")}
 
     def _settings_digest(self) -> str:
         """Changes when the settings do. Custom profiles count by size and time."""
         sha = hashlib.sha256()
-        for name in ("cluster.json", "apps_state.json", "ingress.json"):
-            path = self.config_path() if name == "cluster.json" else self.config_path().parent / name
+        for name, path in self._settings_files().items():
             sha.update(name.encode("ascii") + b"\0")
             if path.is_file() and not path.is_symlink():
-                sha.update(hashlib.sha256(path.read_bytes()).digest())
+                data = path.read_bytes()
+                sha.update(hashlib.sha256(_without_run_times(data) if name == "config/cron.json" else data).digest())
         custom = self.backups._vault().repo_root / "apps" / "custom"
         for path in sorted(custom.rglob("*")) if custom.is_dir() else []:
             if path.is_file() and not path.is_symlink():
@@ -928,7 +1002,8 @@ class OffsiteManager:
             with tempfile.TemporaryDirectory(prefix="pc-offsite-") as td:
                 meta = create_master_state_snapshot(
                     snapshot_id=snap_id, backup_dir=Path(td), config_path=self.config_path(), repo_root=vault.repo_root,
-                    state_dir=vault.state_dir, min_free_disk_mb=1, key_bytes=key, skip_prune=True)
+                    state_dir=vault.state_dir, min_free_disk_mb=1, key_bytes=key, skip_prune=True,
+                    private_home=vault.home_dir)
                 data = Path(meta["archive_path"]).read_bytes()
             if len(data) > MAX_OBJECT_BYTES:
                 raise OffsiteError("The settings and custom profiles together are too large to copy")
@@ -938,9 +1013,13 @@ class OffsiteManager:
                     "snapshot_id": snap_id, "size_bytes": len(data), "synced_at": int(self._now())}
             self._edit_state(lambda s: s.setdefault("settings_copies", []).append(copy))
         mine = [c for c in self._load_state(strict=True).get("settings_copies") or [] if c.get("target") == pol.target_id]
-        for old in mine[:-pol.retention]:
+        mine.sort(key=lambda c: int(c.get("synced_at") or 0))
+        last_of_day = {int(c.get("synced_at") or 0) // 86400: c.get("name") for c in mine}
+        # The last one of each day, and always two: a drive can damage one.
+        keep = {last_of_day[day] for day in sorted(last_of_day)[-pol.retention:]} | {c.get("name") for c in mine[-2:]}
+        for old in mine:
             name = str(old.get("name"))
-            if not _SETTINGS_RE.fullmatch(name):
+            if name in keep or not _SETTINGS_RE.fullmatch(name):
                 continue
             try:
                 target.delete(name)
@@ -986,9 +1065,8 @@ class OffsiteManager:
             except OSError:
                 return None
 
-        folder = self.config_path().parent
         return (pol, int(now // 3600), stamp(self.backups.store().path),
-                (stamp(self.config_path()), stamp(folder / "apps_state.json")) if pol.include_settings else None)
+                [stamp(path) for path in self._settings_files().values()] if pol.include_settings else None)
 
     def _push_if_needed(self, pol: OffsitePolicy, looks: Any) -> None:
         try:
@@ -1002,7 +1080,7 @@ class OffsiteManager:
         if not due and pol.include_settings and self._settings_missing(pol, kid, state):
             last = max((int(c.get("synced_at") or 0) for c in state.get("settings_copies") or []
                         if c.get("target") == pol.target_id), default=0)
-            due = not 0 <= float(self._now()) - last < 86400  # changed settings alone are worth one copy a day
+            due = not 0 <= float(self._now()) - last < SETTINGS_EVERY_SEC
             if not due:
                 return
         if due:
@@ -1020,7 +1098,7 @@ class OffsiteManager:
             if not pol.configured:
                 raise OffsiteError(NOT_SET_UP)
             copies, settings = [], []
-            for name, size in self._open_target(pol).list().items():
+            for name, size in self.open_target(pol).list().items():
                 m = _NAME_RE.fullmatch(name)
                 s = _SETTINGS_RE.fullmatch(name)
                 row = {"snapshot_id": (m or s)["id"], "created_at": _id_time((m or s)["id"]), "size_bytes": size} \
@@ -1155,62 +1233,153 @@ class OffsiteManager:
             mgr.store().update_app(app, add)
         return dest
 
-    def fetch_settings(self, snapshot_id: str = "") -> dict[str, Any]:
-        """Fetch and check the newest (or named) copy of a Master's settings without changing anything here."""
-        out: dict[str, Any] = {"ok": False, "snapshot_id": "", "created_at": None, "phones": 0, "apps": 0, "error": ""}
+    def fetch_settings(self, snapshot_id: str = "", *, source: tuple[bytes, Any] | None = None) -> dict[str, Any]:
+        """Fetch and check the newest (or named) copy of a Master's settings without changing anything here.
+
+        `source` is a key and an open target, for a Master that has neither in its own settings. A damaged copy is
+        passed over for the next older one, which `skipped` counts.
+        """
+        out: dict[str, Any] = {"ok": False, "snapshot_id": "", "created_at": None, "phones": 0, "apps": 0, "error": "",
+                               "skipped": 0}
         try:
-            _pol, key, target = self._ready()
+            key, target = source or self._ready()[1:]
             names = sorted(((_id_time(m["id"]) or 0, m["id"], n) for n in target.list()
                             for m in [_SETTINGS_RE.fullmatch(n)] if m and snapshot_id in ("", m["id"])), reverse=True)
             if not names:
-                raise OffsiteError("There is no copy of the settings here. They are only stored if this was turned on "
-                                   "before: pc backup offsite config --include-settings on")
+                raise OffsiteError("There is no copy of a Master's settings here. They are stored with the app backups "
+                                   "unless that was turned off (pc backup offsite config --include-settings on)")
             # The storage chooses the names. Only the tag proves that a Master stored this as its settings, not as an app.
             names = [n for n in names if hmac.compare_digest(n[2].split(".")[-2], _tag(key, "settings", n[1]))]
             if not names:
                 raise OffsiteError("The copies of the settings here were made with another backup key. Enter the key of the "
-                                   "Master that made them: pc backup offsite key --enter <file>")
-            created, snap_id, name = names[0]
-            sealed, plain = self._fetch_plain(target, name, key)
-            manifest, files = scan_snapshot_bytes(plain, keep=lambda rel: rel.startswith("config/"))
-            if manifest.get("scope") != "master" or manifest.get("snapshot_id") != snap_id or "config/cluster.json" not in files:
-                raise OffsiteError("The stored file is not a copy of a Master's settings")
-            cfg = ClusterConfig.from_dict(json.loads(files["config/cluster.json"].decode("utf-8")))
-            apps = json.loads(files.get("config/apps_state.json", b"{}"))
-            apps = apps.get("apps", apps) if isinstance(apps, dict) else {}
-            out.update(ok=True, snapshot_id=snap_id, created_at=created or None, phones=sum(n.role == "worker" for n in cfg.nodes), apps=len(apps),
-                       _sealed=sealed)
+                                   "Master that made them")
+            for at, (created, snap_id, name) in enumerate(names):
+                try:
+                    out.update(self._read_settings(target, name, snap_id, key))
+                except _EXPECTED as exc:
+                    LOG.info("The settings copy %s cannot be used: %s", snap_id, _text(exc))
+                    if at == len(names) - 1:
+                        raise OffsiteError(f"No copy of the settings here can be used. {_text(exc)}. "
+                                           "If you keep copies in another place too, try that one") from None
+                    continue
+                out.update(ok=True, snapshot_id=snap_id, created_at=created or None, skipped=at, _key=key)
+                break
         except _EXPECTED as exc:
             out["error"] = _text(exc)
         return out
 
-    def apply_settings(self, fetched: dict[str, Any]) -> dict[str, Any]:
-        """Replace this Master's settings by those from `fetch_settings`. Keeps the old files beside them, and the
-        place of the copies and the key file of this Master, without which the next copy could not be fetched."""
+    @staticmethod
+    def _read_settings(target: Any, name: str, snap_id: str, key: bytes) -> dict[str, Any]:
+        sink = io.BytesIO()
+        target.fetch(name, sink)
+        sealed = sink.getvalue()
+        try:
+            plain = decrypt_vault_bytes(sealed, key)
+        except ValueError:
+            raise OffsiteError("The stored file is damaged") from None
+        manifest, files = scan_snapshot_bytes(plain, keep=lambda rel: rel.startswith("config/"))
+        if manifest.get("scope") != "master" or manifest.get("snapshot_id") != snap_id or "config/cluster.json" not in files:
+            raise OffsiteError("The stored file is not a copy of a Master's settings")
+        cfg = ClusterConfig.from_dict(json.loads(files["config/cluster.json"].decode("utf-8")))
+        apps = json.loads(files.get("config/apps_state.json", b"{}"))
+        apps = apps.get("apps", apps) if isinstance(apps, dict) else {}
+        return {"phones": sum(n.role == "worker" for n in cfg.nodes), "apps": len(apps), "complete": bool(manifest.get("private")),
+                "_config": cfg, "_sealed": sealed}
+
+    def apply_settings(self, fetched: dict[str, Any], *, place: dict[str, Any] | None = None, key_file: str = "",
+                       address: str = "", s3_secret: str = "") -> dict[str, Any]:
+        """Replace this Master's settings by those from `fetch_settings`, and keep the old files beside them.
+
+        cluster.json comes last and in one step, so an interrupted restore can simply be repeated. `place` is where
+        copies are from now on (default: as on this Master, or else as in the copy), `address` the new Master's own.
+        """
         config_path = self.config_path()
         vault = self.backups._vault()
         with self.controller.config_lock:
-            offsite = self._raw()
-            key_file = self.controller.config.auto_update.backup_key_file
+            current = self.controller.config
+            place = place or self._raw()
+            key_file = key_file or current.auto_update.backup_key_file
         aside = config_path.parent / f"before-settings-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(self._now()))}"
         ensure_secure_dir(aside)
-        for name in (config_path.name, "apps_state.json", "ingress.json"):
-            old = config_path.parent / name
+        for name, old in {**self._settings_files(), "failover_state.json": config_path.parent / "failover_state.json"}.items():
             if old.is_file() and not old.is_symlink():
-                _atomic_write_bytes(aside / name, old.read_bytes(), mode=0o600)
+                _atomic_write_bytes(aside / name.replace("/", "-"), old.read_bytes(), mode=0o600)
         with tempfile.TemporaryDirectory(prefix="pc-offsite-") as td:
             archive = Path(td) / "settings.tar.gz.pcenc"
             _atomic_write_bytes(archive, fetched["_sealed"], mode=0o600)
-            done = restore_master_state_snapshot(archive, config_path=config_path, repo_root=vault.repo_root,
-                                                 state_dir=vault.state_dir, key_bytes=self._key())
-        cfg = load_config(config_path)
+            done = restore_master_state_snapshot(
+                archive, config_path=config_path, repo_root=vault.repo_root, state_dir=vault.state_dir,
+                key_bytes=fetched["_key"], private_home=vault.home_dir, skip_config=True)
+        if s3_secret:
+            self._secret_store().set_secret(S3_SECRET_NAME, s3_secret)
+        cfg: ClusterConfig = fetched["_config"]
         before = cfg.backups.get("offsite")
-        habits = {k: before[k] for k in ("enabled", "retention", "include_settings") if k in before} \
-            if isinstance(before, dict) else {}
-        cfg.backups = {**cfg.backups, "offsite": {**(offsite or {}), **habits}}
+        before = before if isinstance(before, dict) else {}
+        if place:
+            habits = {k: before[k] for k in ("enabled", "retention", "include_settings") if k in before}
+            merged = {**(before if before.get("type") == place.get("type") else {}), **place, **habits}
+            cfg.backups = {**cfg.backups, "offsite": merged}
         cfg.auto_update.backup_key_file = key_file
+        if cfg.auto_update.allowed_signers_file and "signers/allowed_signers" in done["files_restored"]:
+            cfg.auto_update.allowed_signers_file = str(vault.home_dir / ".config" / "phonecluster" / "allowed_signers")
+        old_address = _move_master(cfg, address) if address else ""
+        cfg.master_term = max(int(self._now()), cfg.master_term + 1, current.master_term + 1)
+        cfg._source = current._source
         save_config(cfg, config_path)
-        return {"files": done["files_restored"], "previous": str(aside)}
+        return {"files": [*done["files_restored"], "config/cluster.json"], "previous": str(aside), "old_address": old_address,
+                "config": cfg}
+
+    def adopt_copies(self) -> int:
+        """Record the copies that the old Master stored, so that they count and are cleared away in time like new ones."""
+        pol, key, target = self._ready()
+        present, kid, now = target.list(), key_id(key), int(self._now())
+        found = 0
+        for app, record in self.backups.deployed_apps().items():
+            installation = str(record.get("installation_id") or "")
+            rows = [{"name": n, "target": pol.target_id, "key_id": kid, "snapshot_id": m["id"],
+                     "installation_id": installation, "created_at": _id_time(m["id"]),
+                     "size_bytes": size, "synced_at": _id_time(m["id"]) or now, "verified_ok": None}
+                    for n, size in present.items() for m in [_NAME_RE.fullmatch(n)]
+                    if m and m["app"] == app and installation and m["tag"] == _tag(key, app, m["id"], installation)]
+
+            def add(entry: dict[str, Any], rows: list[dict[str, Any]] = rows) -> None:
+                known = {c.get("name") for c in entry.get("offsite_copies") or []}
+                entry["offsite_copies"] = [*(entry.get("offsite_copies") or []), *(r for r in rows if r["name"] not in known)]
+
+            if rows:
+                self.backups.store().update_app(app, add)
+                found += len(rows)
+        settings = [{"name": n, "target": pol.target_id, "key_id": kid, "digest": "", "snapshot_id": m["id"], "size_bytes": size,
+                     "synced_at": _id_time(m["id"]) or 0} for n, size in present.items() for m in [_SETTINGS_RE.fullmatch(n)]
+                    if m and m["tag"] == _tag(key, "settings", m["id"])]
+        settings.sort(key=lambda c: c["synced_at"])
+
+        def add_settings(state: dict[str, Any]) -> None:
+            known = {c.get("name") for c in state.get("settings_copies") or []}
+            state["settings_copies"] = [*(c for c in settings if c["name"] not in known), *(state.get("settings_copies") or [])]
+
+        self._edit_state(add_settings)
+        return found
+
+
+def _move_master(cfg: ClusterConfig, address: str) -> str:
+    """Put the Master's new address wherever the old one is. Returns the old one, or '' if nothing changed."""
+    node = next((n for n in cfg.nodes if n.role == "master"), None)
+    if node is None or is_loopback_or_unspecified_host(node.host) or normalize_host(node.host) == normalize_host(address):
+        return ""
+    old = {h for h in node.all_hosts() if not is_loopback_or_unspecified_host(h)}
+    before = node.host
+    node.host, node.usb_host = address, ""
+    node.wifi_host = address if node.wifi_host else ""
+    cfg.network.allowed_master_ips = list(dict.fromkeys(
+        address if normalize_host(ip) in old else ip for ip in cfg.network.allowed_master_ips))
+    for route in cfg.hostname_routes:
+        if normalize_host(str(route.get("target_host") or "")) in old:
+            route["target_host"] = address
+    cfg.custom_services = {
+        name: re.sub(r"(?<=://)" + re.escape(before) + r"(?=[:/]|$)", lambda _m: f"[{address}]" if ":" in address else address, url)
+        for name, url in cfg.custom_services.items()}
+    return before
 
 
 __all__ = [

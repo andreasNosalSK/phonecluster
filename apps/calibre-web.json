@@ -10,7 +10,7 @@
     "calibre",
     "media"
   ],
-  "hardware_notes": "Web library for e-books, with a reader and OPDS for e-readers. Copy a Calibre library (metadata.db) to docker-data/calibre-web/books. Starts with the public login admin / admin123: change it at once.",
+  "hardware_notes": "Web library for e-books, with a reader and OPDS for e-readers. Copy a Calibre library (metadata.db) to docker-data/calibre-web/books. Log in as admin with the password from pc apps credentials calibre-web.",
   "description": "Calibre-Web: read and share your Calibre e-book library (9204/tcp)",
   "arch": "any",
   "arches": [
@@ -45,6 +45,7 @@
   },
   "env_defaults": {
     "TZ": "UTC",
+    "FIRST_PASSWORD": "{{secret:calibre-web}}",
     "PUID": "0",
     "PGID": "0"
   },
@@ -53,6 +54,10 @@
       "image": "lscr.io/linuxserver/calibre-web:0.6.28-ls415",
       "network_mode": "bridge",
       "mounts": [
+        {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
         {
           "subpath": "config",
           "container": "/config"
@@ -63,6 +68,15 @@
         }
       ],
       "env": {},
+      "install_script": "scripts/apps/first_password_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": [
+        "/opt/phonecluster/first_password_start.sh",
+        "/app/calibre-web/cps/constants.py",
+        "= \"admin123\"",
+        "= os.environ[\"FIRST_PASSWORD\"]",
+        "/init"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
       "cap_drop": [

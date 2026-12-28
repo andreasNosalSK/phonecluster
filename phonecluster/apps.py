@@ -114,7 +114,7 @@ def _read_http_error(exc: urllib.error.HTTPError) -> str:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and parsed.get("error"):
-                return str(parsed["error"])[:240]
+                return str(parsed["error"])[:900]  # the worker's errors end with what to do
         except ValueError:
             pass
         return raw[:240]
@@ -799,6 +799,12 @@ class AppCatalog:
 # allow_from: per-port source allowlists
 # ---------------------------------------------------------------------------
 
+class DataElsewhere(ValueError):
+    """The app keeps data, and that data is on another phone than the one it should be deployed to."""
+
+    code = "data_elsewhere"
+
+
 ALLOW_FROM_FEATURE = "port_allow_from"  # advertised by workers in GET /health `service_features`
 MAX_RELAY_SOURCES = 16
 
@@ -927,6 +933,25 @@ def plan_spread(
     return planned
 
 
+_REJECTION_HELP = (  # part of a rejection -> what a person can do about it
+    ("offline", "Switch the phone on and check its Wi-Fi; `pc status` shows whether it answers"),
+    ("overheated", "Let the phone cool down: off the charger, out of its case, out of the sun"),
+    ("insufficient RAM", "Stop an app you do not need there (`pc apps ps`, `pc apps stop <app>`), or add a phone with more memory"),
+    (" incompatible with ", "This app has no version for that processor, so it needs another phone"),
+    ("Docker runtime not detected", "Docker is missing or not running on that phone: `pc doctor` shows what to do"),
+    ("no matching adapter", "This app needs another kind of phone: `pc apps info {name}` shows which"),
+    ("cordoned", "To use a cordoned phone again: `pc node uncordon <phone>`"),
+)
+
+
+def _what_helps(rejections: list[str], name: str) -> str:
+    """At most two next steps for the reasons why no phone can take an app."""
+    if not rejections:
+        return ". Is the phone's name right, and is its worker running? See `pc status`"
+    found = [text.replace("{name}", name) for part, text in _REJECTION_HELP if any(part in r for r in rejections)]
+    return "".join(f". {t}" for t in found[:2])
+
+
 def select_node_for_app(
     profile: dict[str, Any],
     snapshots: list[Any],
@@ -996,6 +1021,11 @@ def select_node_for_app(
         # Determine compatible adapter for this node
         adapter = _TIER_TO_ADAPTER.get(eff_tier, "")
         tools = h.get("tools") if isinstance(h.get("tools"), dict) else {}
+        # postmarketOS, Mobian, a board: Linux without the Debian folder that a rooted Android phone has.
+        # Its programs start directly, as on Termux. (Termux itself may not be allowed to see that folder.)
+        no_debian = h.get("chroot_installed") is False and h.get("os_env") not in (None, "", "termux")
+        if adapter == "tier2_debian" and no_debian and "tier1_termux" in adapters:
+            adapter = "tier1_termux"
         podman_fallback = False
         if adapter not in adapters:
             # Allow Tier 3 nodes with Debian/Linux host to fall back to tier2_debian if declared
@@ -1062,7 +1092,7 @@ def select_node_for_app(
 
     if not scored:
         detail = "; ".join(rejections[:8]) if rejections else "no online nodes"
-        raise ValueError(f"No eligible node found for '{profile['name']}': {detail}")
+        raise ValueError(f"No eligible node found for '{profile['name']}': {detail}{_what_helps(rejections, profile['name'])}")
 
     scored.sort(key=lambda item: item[0])
     _, best_snap, best_adapter, best_reason = scored[0]
@@ -1235,6 +1265,8 @@ class AppManager:
         limits: dict[str, Any] | None = None,
         image: str | None = None,
         private_env: list[str] | None = None,
+        previous_copy: dict[str, Any] | None = None,
+        new_installation: bool = False,
         config_path: Path | str | None = None,
     ) -> None:
         from .stack_sync import sanitize_env_for_export
@@ -1245,7 +1277,8 @@ class AppManager:
                 "app": app_name, "node_id": node_id, "adapter": adapter, "tier": tier,
                 # Installation survives a move. A revision distinguishes even identical
                 # settings written twice in a second. Neither ID is a worker instance ID.
-                "installation_id": cur.get(app_name, {}).get("installation_id") or uuid.uuid4().hex,
+                # An empty copy is another installation: its backups must not push out those of the real data.
+                "installation_id": (not new_installation and cur.get(app_name, {}).get("installation_id")) or uuid.uuid4().hex,
                 "revision": uuid.uuid4().hex,
                 "env": {**sanitize_env_for_export(env_overrides), **_generated_refs(env_overrides)},
                 "expose": bool(expose),
@@ -1261,6 +1294,8 @@ class AppManager:
                 entry["image"] = image  # tells a template that shares this app whether it is up to date
             # Names only. An upgrade asks the phone to keep these values, because they are nowhere else.
             entry["private_env"] = sorted({*private_env_names(env_overrides), *(private_env or [])})
+            if previous_copy:
+                entry["previous_copy"] = previous_copy
             cur[app_name] = entry
 
     def _ensure_installation_id(self, name: str, config_path: Path, record: dict[str, Any]) -> str:
@@ -1344,7 +1379,7 @@ class AppManager:
                 next_h, next_p, _ = self.controller.transport.control_endpoint(node)
                 if (next_h, next_p) in tried:
                     break
-        return 503, {"error": last_err or "worker unreachable"}
+        return 503, {"error": last_err or "worker unreachable", "no_reply": True}
 
     def list_deployed(
         self,
@@ -1613,7 +1648,7 @@ class AppManager:
             if not snap.online:
                 raise ValueError(
                     f"'{step['app']}' belongs to {snap.node.id}, which is not reachable now. Nothing was started. Switch "
-                    f"{snap.node.id} on, or give the app a new phone first: pc apps deploy {step['app']} --node <phone>"
+                    f"{snap.node.id} on. " + self._other_phone_hint(self.catalog.get_profile(step["app"]), snap.node.id, "<phone>", offline=True)
                 )
             health = snap.health if isinstance(snap.health, dict) else {}
             services = health.get("managed_services") if isinstance(health.get("managed_services"), list) else []
@@ -1626,7 +1661,8 @@ class AppManager:
                 "node_id": snap.node.id, "record": record,
                 "untouched": (
                     running and set(known) == set(wanted) and all(saved.get(k) == v for k, v in known.items())
-                    and record.get("image") == image and step.get("ports") is None
+                    and (record.get("image") == image or self.catalog.get_profile(step["app"])["move_requires_restore"])
+                    and step.get("ports") is None
                 ),
             }
         return out
@@ -1845,7 +1881,9 @@ class AppManager:
         limits: dict[str, Any] | None = None,
         placement: dict[str, str] | None = None,
         exclude_nodes: set[str] | None = None,
-        expose: bool = True,
+        expose: bool | None = None,
+        start_empty: bool = False,
+        keep_settings: bool = True,
         ingress_manager: Any | None = None,
         save_config_fn: Any | None = None,
         start_ingress_listener: bool = True,
@@ -1866,6 +1904,10 @@ class AppManager:
         `allow_from` (IPs / CIDRs) replaces the source allowlist of every published port (for a stack:
         of every service that publishes one). Placements that cannot enforce it are refused.
         `placement` puts apps of a stack on exactly these phones (`{app: node_id}`), this time only.
+
+        An app that is deployed again keeps the settings it was given before, unless they are given anew or
+        `keep_settings` is off. `expose=None` means: as before, and yes for a new app. An app whose data is on
+        another phone is refused (`DataElsewhere`) unless `start_empty` says that it may start without that data.
         """
         profile = self.catalog.get_profile(profile_name)
         if _failover_check is not None and (profile["type"] != "app" or profile["name"] != profile_name):
@@ -1911,6 +1953,12 @@ class AppManager:
                 check_allow_from_supported(eff_prof, target_tier=step.get("tier") or target_tier)
             if clean_allow and not step_allow:
                 raise ValueError(f"allow_from was given, but no service in stack '{profile['name']}' publishes a port")
+            if not create_only and config_path is not None and not start_empty:  # before the first app starts
+                records = self.load_apps_state(config_path=config_path, strict=True)
+                for step in ordered_services:
+                    member = self.catalog.get_profile(step["app"])
+                    if member["type"] == "app":
+                        self._refuse_data_elsewhere(member, records.get(step["app"]) or {}, step.get("node") or target_node)
             one_node = bool(profile.get("same_node")) and not target_node
             snapshots = self._poll_reachable(_off or [])
             # Every app below polls again, because the free memory changes. A phone that is off now would make
@@ -1992,7 +2040,9 @@ class AppManager:
                         allow_from=step_allow.get(idx),
                         limits=limits_now,
                         exclude_nodes=exclude_nodes,
-                        expose=expose and (member is None or member["record"].get("expose") is not False),
+                        expose=False if member is not None and member["record"].get("expose") is False else expose,
+                        start_empty=start_empty,
+                        keep_settings=keep_settings,
                         ingress_manager=ingress_manager,
                         save_config_fn=save_config_fn,
                         start_ingress_listener=start_ingress_listener,
@@ -2045,12 +2095,13 @@ class AppManager:
                 start_ingress_listener=start_ingress_listener, config_path=config_path, stack_services=_stack_services,
                 create_only=create_only, move_id=_move_id, relay_ingress=_relay_ingress,
                 failover_check=_failover_check, limits=clean_limits, room_checked=_room_checked, off=_off,
-                spread_used=_spread_used, upgrade=_upgrade,
+                spread_used=_spread_used, upgrade=_upgrade, start_empty=start_empty, keep_settings=keep_settings,
+                own_ports=ports_override is not None, own_allow_from=bool(clean_allow),
             )
 
     def _deploy_one(
         self, profile: dict[str, Any], clean_env_ov: dict[str, str], *,
-        target_node: str | None, target_tier: int | None, exclude_nodes: set[str] | None, expose: bool,
+        target_node: str | None, target_tier: int | None, exclude_nodes: set[str] | None, expose: bool | None,
         ingress_manager: Any | None, save_config_fn: Any | None, start_ingress_listener: bool,
         config_path: Path | str | None, stack_services: dict[str, str] | None, create_only: bool, move_id: str | None,
         relay_ingress: bool | None = None,
@@ -2060,21 +2111,52 @@ class AppManager:
         off: list[Any] | None = None,
         spread_used: list[str] | None = None,
         upgrade: dict[str, Any] | None = None,
+        start_empty: bool = False,
+        keep_settings: bool = True,
+        own_ports: bool = False,
+        own_allow_from: bool = False,
     ) -> dict[str, Any]:
-        guarded = ports_need_guard(profile.get("ports"))
+        name = profile["name"]
         home = ""  # the phone with the data of an app that is deployed again, and no phone was named
+        record: dict[str, Any] = {}
+        old_copy: dict[str, Any] | None = None
+        fresh = False  # it starts without the data of the installation on record
+        notes: list[str] = []
+        by_hand = failover_check is None and upgrade is None and not create_only  # the others bring the settings themselves
         if config_path is not None:
             state = self.load_apps_state(config_path=config_path, strict=True)
-            record = state.get(profile["name"], {})
+            record = state.get(name, {})
             if record.get("pending_move"):
                 raise ValueError(f"Finish or cancel the prepared move of '{profile['name']}' before redeploying")
             if record.get("previous_copy"):
-                raise ValueError(f"Complete source cleanup for '{profile['name']}' on {record['previous_copy']['node_id']} before redeploying")
+                left = record["previous_copy"]["node_id"]
+                raise ValueError(f"An old copy of '{name}' is still registered on {left}. Remove it first (its data stays there): "
+                                 f"pc apps remove {name} --node {left}")
             if not target_node and failover_check is None and not create_only:
                 with self.controller.config_lock:
                     home = next((n.id for n in self.controller.config.nodes if n.id == record.get("node_id")), "")
                 if home:  # another phone would start an empty copy next to the one that runs
                     target_node, room_checked = home, True
+            if by_hand and record.get("node_id") and not home and record["node_id"] != target_node:
+                if not start_empty:
+                    self._refuse_data_elsewhere(profile, record, target_node)
+                fresh = bool(profile["move_requires_restore"])
+                old_copy = self._find_old_copy(name, record)
+                if fresh and old_copy is None:
+                    with self.controller.config_lock:
+                        gone = all(n.id != record["node_id"] for n in self.controller.config.nodes)
+                    notes.append(f"It starts empty. Its data is on {record['node_id']}"
+                                 + (", which is no longer part of this cluster. `pc backup status` shows whether there is a backup." if gone else "."))
+        kept_env: dict[str, Any] | None = None  # which values only the phone knows and should keep
+        if by_hand and record and keep_settings:
+            profile, clean_env_ov, limits, kept_env = self._keep_settings(
+                profile, record, clean_env_ov, limits or {}, own_ports=own_ports, own_allow_from=own_allow_from, notes=notes)
+            if expose is None:
+                expose = record.get("expose") is not False
+        expose = expose is not False
+        guarded = ports_need_guard(profile.get("ports"))
+        if guarded:
+            check_allow_from_supported(profile, target_tier=target_tier)
         eff_exclude = set(exclude_nodes or set())
         apps_state_snapshot = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
         if not target_node and (profile.get("anti_affinity") or apps_state_snapshot):
@@ -2105,14 +2187,28 @@ class AppManager:
             snapshots, off = self.controller.poll_health(node_ids=[target_node]), None
         else:
             snapshots = self._poll_reachable(off or [])
+        here = str(record.get("node_id") or "")  # the phone that runs it now
+        if by_hand and config_path is not None and not record and not target_node:
+            # Its record is lost, or the Master stopped before it wrote one. Elsewhere it would be a second copy.
+            holders = [s.node.id for s in snapshots if s.online and isinstance(s.health, dict) and any(
+                isinstance(svc, dict) and svc.get("name") == name for svc in s.health.get("managed_services") or [])]
+            if len(holders) > 1:
+                raise ValueError(f"'{name}' is on {' and '.join(holders)}, but this Master has no record of it, so nothing was changed. "
+                                 f"Remove the copy you do not need (its data stays there): pc apps remove {name} --node <phone>. "
+                                 "Then deploy it again")
+            if holders:
+                target_node = here = holders[0]
+                room_checked = True
+                if keep_settings:
+                    kept_env = {"keep_env": None, "known_env": sorted(clean_env_ov)}
+                notes.append(f"{here} had it already, but this Master had no record of it. It was deployed there again")
         try:
             snap, adapter, reason = place(snapshots)
         except ValueError as exc:
             if home:
                 raise ValueError(
-                    f"{exc}. '{profile['name']}' stays on {home}, where its data is. Nothing was changed. To move it: "
-                    f"pc apps move {profile['name']} --to <phone>. To start it without its data elsewhere: "
-                    f"pc apps deploy {profile['name']} --node <phone>"
+                    f"{exc}. '{name}' stays on {home}{', where its data is' if profile['move_requires_restore'] else ''}. "
+                    f"Nothing was changed. " + self._other_phone_hint(profile, home, "<phone>", offline=not snapshots or not snapshots[0].online)
                 ) from None
             if not off:
                 raise
@@ -2132,6 +2228,16 @@ class AppManager:
 
         services_env = self._build_services_env(stack_services)
         ad_cfg = profile["adapters"].get(adapter) or {}
+        if (by_hand and here == node.id and profile["move_requires_restore"]
+                and adapter == record.get("adapter", "tier3_docker") == "tier3_docker"):
+            # A newer version may not read the old files, and there would be no backup. `pc apps upgrade` sees to both.
+            from .app_upgrades import version_label
+
+            running = self._running_image(node, name, record)
+            if running and running != ad_cfg.get("image"):
+                ad_cfg = {**ad_cfg, "image": running}
+                profile = {**profile, "adapters": {**profile["adapters"], adapter: ad_cfg}}
+                notes.append(f"It keeps its version ({version_label(running)}). For the one in the catalog: pc apps upgrade {name}")
         adapter_env = ad_cfg.get("env") if isinstance(ad_cfg.get("env"), dict) else {}
         # Strict env precedence: services_env < env_defaults < adapter_cfg.env < user env_overrides < Network Guard proxy_env
         combined_env = {**services_env, **profile.get("env_defaults", {}), **adapter_env, **clean_env_ov}
@@ -2174,6 +2280,8 @@ class AppManager:
         }
         if upgrade is not None and upgrade.get("request"):
             deploy_payload["upgrade"] = upgrade["request"]
+        if kept_env is not None and here == node.id:
+            deploy_payload["keep"] = {k: kept_env[k] for k in ("keep_env", "known_env")}
         keep_routes = upgrade is not None and bool(upgrade.get("keep_routes"))
         if transient_secret_env:
             deploy_payload["secret_env"] = transient_secret_env
@@ -2230,6 +2338,9 @@ class AppManager:
         if code != 200 or not resp.get("deployed"):
             if released:
                 ingress_manager.sync_with_config()
+            if resp.get("no_reply"):
+                resp["error"] = (f"{node.id} stopped answering during the deploy ({resp['error']}). Check that the phone is on and in "
+                                 f"the network (`pc status`), then run the same command again. `pc apps ps` shows what runs now")
             return {
                 "ok": False,
                 "type": "app",
@@ -2295,12 +2406,26 @@ class AppManager:
             "service": resp.get("service"),
             "ingress_routes": exposed_routes,
             "warnings": expose_warnings,
+            "notes": notes,
         }
+        still_there = [str(k) for k in (resp.get("service") or {}).get("kept_env") or []]
+        if kept_env is not None:
+            generated_secret_keys = [k for k in generated_secret_keys if k not in still_there]
+            kept_names = sorted({*kept_env.get("kept", ()), *still_there})
+            if kept_names:
+                notes.insert(0, f"Kept from before: {', '.join(kept_names)}")
+            lost = sorted(set(kept_env["keep_env"] or []) - set(still_there))
+            if lost:
+                expose_warnings.append(f"It runs without the values you gave before for {', '.join(lost)}: {node.id} does not have them. "
+                                       f"Give them again: pc apps deploy {name} " + " ".join(f"--env {k}=..." for k in lost))
         if guarded:
             svc_rec = resp.get("service") or {}
             result["port_guards"] = list(svc_rec.get("port_guards") or [])
             # Docker setups in which LAN hosts can bypass the guard (old Docker, iptables disabled).
             result["warnings"].extend(str(w) for w in svc_rec.get("guard_warnings") or [])
+        image_kept = str((resp.get("service") or {}).get("image_kept") or "")
+        if image_kept:  # the phone runs a newer `latest` than the version in the catalog
+            result["warnings"].append(image_kept)
         # Only publish the new destination after the Master can find it on disk.
         if config_path is not None:
             try:
@@ -2309,8 +2434,9 @@ class AppManager:
                     env_overrides=clean_env_ov, expose=expose, ports=profile.get("ports"),
                     secret_refs=secret_ref_map or None, config_path=config_path, limits=limits,
                     deployment_id=(resp.get("service") or {}).get("deployment_id"),
-                    image=str(ad_cfg.get("image") or ""),
-                    private_env=[*((upgrade or {}).get("private_env") or []), *((resp.get("service") or {}).get("kept_env") or [])],
+                    image=str(((resp.get("service") or {}).get("image") if image_kept else "") or ad_cfg.get("image") or ""),
+                    private_env=[*((upgrade or {}).get("private_env") or []), *still_there],
+                    previous_copy=old_copy and {k: old_copy[k] for k in ("node_id", "deployment_id")}, new_installation=fresh,
                 )
             except (OSError, ValueError) as exc:
                 return {**result, "ok": False, "record_failed": True,
@@ -2352,6 +2478,11 @@ class AppManager:
                 self._secure_guarded_routes(profile["name"], node.id, guarded_targets, ingress_manager, save_config_fn)
             )
 
+        if fresh:
+            notes.extend(self._supersede_old_copies(name))
+        if old_copy is not None:
+            self._retire_old_copy(name, old_copy, result, ingress_manager=ingress_manager, save_config_fn=save_config_fn,
+                                  config_path=config_path, keeps_data=fresh)
         if generated_secret_keys:
             result["generated_secrets"] = generated_secret_keys
             result["credentials_hint"] = (
@@ -2360,6 +2491,157 @@ class AppManager:
                 "or the Login button in Apps & Stacks."
             )
         return result
+
+    def first_look(self, result: dict[str, Any], *, wait_sec: float = 15.0) -> tuple[list[str], list[str]]:
+        """Whether the containers that `deploy` just started stay up and answer: `(good news, warnings)`.
+
+        A container that started says little: it may stop again at once, or never open its port.
+        """
+        steps = [s for s in result.get("services") or [result] if isinstance(s, dict)]
+        waiting = {str(s["name"]): str(s["node_id"]) for s in steps
+                   if s.get("ok") and s.get("adapter") == "tier3_docker" and s.get("node_id") and not s.get("shared")}
+        good: list[str] = []
+        warnings: list[str] = []
+        start = time.monotonic()
+        while waiting:
+            passed = time.monotonic() - start
+            for name, node_id in list(waiting.items()):
+                with self.controller.config_lock:
+                    node = self.controller.config.get_node(node_id)
+                code, resp = self._worker_request(node, "POST", f"/services/{name}/action", payload={"action": "check"},
+                                                  timeout_sec=10.0, max_attempts=1)
+                seen = resp.get("check")
+                if code in (400, 404, 405) or (code == 200 and not isinstance(seen, dict)):
+                    del waiting[name]  # an older worker cannot tell
+                    continue
+                if code != 200 or seen.get("paused"):
+                    hot = code == 200 and seen["paused"] == "too hot"
+                    if hot or passed >= wait_sec:
+                        warnings.append(f"'{name}' waits, because {node_id} is too hot. It starts by itself when the phone has cooled down"
+                                        if hot else f"'{name}' was started, but {node_id} could not say yet how it is doing. Look with `pc apps ps`")
+                        del waiting[name]
+                    continue
+                port, restarts = seen.get("port") or {}, int(seen.get("restarts") or 0)
+                up = seen.get("state") == "running"
+                # "created" after a start: Podman gave up starting it again
+                if restarts >= 2 or seen.get("state") in ("exited", "dead") or (seen.get("state") == "created" and passed >= 4.0):
+                    warnings.append(f"'{name}' was started, but it keeps stopping. Its log says why: pc apps logs {name}. Often a "
+                                    f"setting is missing: pc apps info {name} lists them, --env NAME=VALUE sets one")
+                elif seen.get("health") == "unhealthy":
+                    warnings.append(f"'{name}' runs, but its own health check fails. Its log may say why: pc apps logs {name}")
+                elif up and seen.get("health") != "starting" and (port.get("answers") if port else passed >= min(4.0, wait_sec)):
+                    good.append(f"'{name}' runs" + (f" and answers on port {port['port']}" if port else ""))
+                elif passed >= wait_sec:
+                    if seen.get("health") == "starting":
+                        what = "its own health check has not passed yet"
+                    else:
+                        what = f"it does not answer on port {port['port']} yet" if up and port else f"it is {seen.get('state')} now"
+                    warnings.append(f"'{name}' was started, but {what}. The first start of a big app can take minutes. Look again with "
+                                    f"`pc apps ps`; its log: pc apps logs {name}")
+                else:
+                    continue
+                del waiting[name]
+            if waiting:
+                time.sleep(1.0)
+        return good, warnings
+
+    # -- an app that is deployed again ----------------------------------------------
+
+    @staticmethod
+    def _other_phone_hint(profile: dict[str, Any], old: str, new: str, *, offline: bool = False) -> str:
+        """Which command puts an app on another phone, and what that does to its data."""
+        name = profile["name"]
+        if not profile["move_requires_restore"]:
+            return f"To run it on another phone: pc apps deploy {name} --node {new}"
+        if offline:
+            return (f"{old} does not answer. Switch it on, or bring the last backup to {new}: pc failover restore {name} --to {new}. "
+                    f"To start without the data: pc apps deploy {name} --node {new} --start-empty")
+        return (f"To move it with its data: pc apps move {name} --to {new} --prepare, copy the data (docs/SETUP_GUIDE.md shows how), then pc apps move {name} --finish. "
+                f"To start without the data: pc apps deploy {name} --node {new} --start-empty. The old data then stays on {old}")
+
+    def _refuse_data_elsewhere(self, profile: dict[str, Any], record: dict[str, Any], target_node: str | None,
+                               snapshots: list[Any] | None = None) -> None:
+        """Raise when the app would start empty on `target_node` while the phone with its data is part of the cluster."""
+        old = str(record.get("node_id") or "")
+        if not target_node or not old or old == target_node or not profile["move_requires_restore"]:
+            return
+        with self.controller.config_lock:
+            nodes = {n.id for n in self.controller.config.nodes}
+        if old not in nodes or target_node not in nodes:
+            return
+        found = self.controller.poll_health(node_ids=[old]) if snapshots is None else snapshots
+        snap = next((s for s in found if s.node.id == old), None)
+        raise DataElsewhere(
+            f"'{profile['name']}' keeps data, and that data is on {old}. On {target_node} it would start empty, so nothing was changed. "
+            + self._other_phone_hint(profile, old, target_node, offline=snap is None or not snap.online))
+
+    def _find_old_copy(self, name: str, record: dict[str, Any]) -> dict[str, Any] | None:
+        """The copy that a deploy to another phone replaces: `{"node_id", "deployment_id"}`, or None when there is none."""
+        with self.controller.config_lock:
+            node = next((n for n in self.controller.config.nodes if n.id == record["node_id"]), None)
+        if node is None:
+            return None
+        code, data = self._worker_request(node, "GET", "/services", timeout_sec=5.0)
+        rows = data.get("services") if code == 200 else None
+        if not isinstance(rows, list):
+            return {"node_id": node.id, "deployment_id": record.get("deployment_id"), "offline": True}
+        live = next((r for r in rows if isinstance(r, dict) and r.get("name") == name), None)
+        return None if live is None else {"node_id": node.id, "deployment_id": live.get("deployment_id")}
+
+    def _retire_old_copy(self, name: str, old: dict[str, Any], result: dict[str, Any], *, ingress_manager: Any | None,
+                         save_config_fn: Any | None, config_path: Path | str | None, keeps_data: bool) -> None:
+        """Unregister the copy that the new one replaces. An unreachable phone is told as soon as it is back."""
+        node_id = old["node_id"]
+        data = " Its data stays there." if keeps_data else ""
+        try:
+            if old.get("offline"):
+                if ingress_manager is not None:
+                    ingress_manager.unexpose_for_app(name, target_node=node_id, save_fn=save_config_fn)
+                rec = self.load_apps_state(config_path=config_path, strict=True).get(name) or {}
+                self.controller.failover._record_stale_copy(name, node_id, "deployed on another phone",
+                                                            {**rec, "deployment_id": old.get("deployment_id")})
+                self._remove_app_state(name, node_id=node_id, config_path=config_path)  # only `previous_copy`
+                result["notes"].append(f"{node_id} does not answer. Its old copy is removed when it is back and the dashboard runs.{data}")
+                return
+            done = self._service_action_locked(name, "remove", node_id=node_id, ingress_manager=ingress_manager,
+                                               save_config_fn=save_config_fn, config_path=config_path)
+            if done.get("ok"):
+                result["notes"].append(f"The old copy on {node_id} was removed.{data}")
+                return
+            problem = str(done.get("error"))
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            problem = str(exc)
+        result["warnings"].append(f"The old copy on {node_id} could not be removed: {problem.rstrip('.')}. Two copies may run now. "
+                                  f"Remove the old one: pc apps remove {name} --node {node_id}")
+
+    def _keep_settings(
+        self, profile: dict[str, Any], record: dict[str, Any], env: dict[str, str], limits: dict[str, Any], *,
+        own_ports: bool, own_allow_from: bool, notes: list[str],
+    ) -> tuple[dict[str, Any], dict[str, str], dict[str, Any], dict[str, Any]]:
+        """`(profile, env, limits, what the phone should keep)` with the settings of the earlier deploy filled in."""
+        saved = {str(k): str(v) for k, v in (record.get("env") or {}).items()}
+        if not own_ports and not own_allow_from:
+            ports = _keep_allow_from(profile.get("ports"), record.get("ports"))
+            if ports != (profile.get("ports") or []):
+                profile = {**profile, "ports": ports}
+                who = merge_allow_from(*(p.get("allow_from") for p in ports))
+                notes.append(f"Still only open to {format_allow_from(who)}, as before")
+        if not limits and record.get("limits"):
+            limits = validate_limits(record["limits"])
+            profile = apply_limits(profile, limits)
+        names = record.get("private_env")
+        phone = {"keep_env": None if names is None else [n for n in names if n not in env],
+                 "known_env": sorted({**saved, **(record.get("secret_refs") or {}), **env}),
+                 "kept": sorted(k for k, v in saved.items() if k not in env and (profile.get("env_defaults") or {}).get(k) != v)}
+        return profile, {**saved, **env}, limits, phone
+
+    def _running_image(self, node: NodeConfig, name: str, record: dict[str, Any]) -> str:
+        if record.get("image"):
+            return str(record["image"])
+        try:
+            return str(self._service_on_worker(node, name).get("image") or "")  # deployed before the Master wrote it down
+        except ValueError:
+            return ""
 
     def ensure_app_secret_key(self, save_config_fn: Any | None = None) -> str:
         """Return the Master-only app credential key, generating and persisting it atomically under config_lock."""
@@ -2389,6 +2671,7 @@ class AppManager:
         *,
         target_node: str | None = None,
         target_tier: int | None = None,
+        start_empty: bool = False,
         config_path: Path | str | None = None,
     ) -> list[dict[str, Any]]:
         """Where `deploy` would put the app (or each stack service) right now. Changes nothing.
@@ -2399,6 +2682,7 @@ class AppManager:
         profile = self.catalog.get_profile(name)
         snapshots = self.controller.poll_health()
         shared: dict[str, dict[str, Any]] = {}
+        records = self.load_apps_state(config_path=config_path, strict=False) if config_path is not None else {}
         if profile["type"] == "stack":
             from .scheduling_rules import topological_deploy_order
 
@@ -2434,16 +2718,28 @@ class AppManager:
                     out.append({"app": app_name, "error": "nested stack: its services are placed when it deploys"})
                     continue
                 member = apply_limits(member, caps)
+                record = records.get(app_name) or {}
+                old = str(record.get("node_id") or "")
+                note = ""
+                if not start_empty:
+                    self._refuse_data_elsewhere(member, record, node_pin, snapshots)
+                if old in {s.node.id for s in snapshots}:
+                    if not node_pin and profile["type"] == "app":  # deployed again: it stays, and gives its memory back
+                        node_pin, member = old, {**member, "min_ram_mb": 0}
+                    elif node_pin and node_pin != old:
+                        note = f"The copy on {old} is removed." + (" Its data stays there, and the new copy starts empty."
+                                                                  if member["move_requires_restore"] else "")
                 with self.controller.config_lock:
                     snap, adapter, reason = select_spread_node(
                         member, snapshots, self.controller.config, spread_used if profile.get("spread") else [],
                         target_node=node_pin or planned.get(app_name), target_tier=tier_pin
                     )
             except (KeyError, ValueError) as exc:
-                out.append({"app": app_name, "error": str(exc).strip("'\"")})
+                out.append({"app": app_name, "error": str(exc.args[0]) if exc.args else "unknown error"})
                 continue
             spread_used.append(snap.node.id)
-            out.append({"app": app_name, "node_id": snap.node.id, "adapter": adapter, "reason": reason})
+            out.append({"app": app_name, "node_id": snap.node.id, "adapter": adapter,
+                        "reason": f"{reason}. {note}" if note else reason})
         return out
 
     def get_credentials(self, name: str) -> dict[str, Any]:
@@ -2579,7 +2875,33 @@ class AppManager:
             except (OSError, ValueError, RuntimeError) as exc:
                 return {"ok": False, "node_id": node.id, "name": clean_name,
                         "error": f"Worker removed the service. Check the master routes and placement record: {exc}"}
+            if config_path is not None and not tracked_copy:
+                notes = self._left_behind(clean_name, node.id, purged=bool(purge_data))
+                if record.get("node_id") in (None, node.id):
+                    notes += self._supersede_old_copies(clean_name)
+                resp = {**resp, "notes": notes}
         return {"ok": True, "node_id": node.id, "name": clean_name, **resp}
+
+    def _supersede_old_copies(self, name: str) -> list[str]:
+        try:
+            return [f"{n} still has an old copy. It is stopped when that phone is back and the dashboard runs; its data stays there"
+                    for n in self.controller.failover.supersede_old_copies(name)]
+        except (OSError, ValueError) as exc:
+            return [f"Old copies on phones that are off could not be noted ({exc}). See `pc failover status`"]
+
+    def _left_behind(self, name: str, node_id: str, *, purged: bool) -> list[str]:
+        """What is still there after an app was removed, and what to do about it."""
+        notes: list[str] = []
+        try:
+            if not purged and self.catalog.get_profile(name)["move_requires_restore"]:
+                notes.append(f"Its data stays on {node_id}. To use it again: pc apps deploy {name} --node {node_id}")
+            backups = self.controller.app_backups.old_archives(name)
+            if backups:
+                notes.append(f"{len(backups)} backup{'s' if len(backups) != 1 else ''} stay{'s' if len(backups) == 1 else ''} on the Master. "
+                             f"To delete {'it' if len(backups) == 1 else 'them'} too: pc backup delete {name}")
+        except (KeyError, OSError, ValueError) as exc:
+            LOG.debug("Nothing to say about what '%s' left behind: %s", name, exc)
+        return notes
 
     def _service_on_worker(self, node: NodeConfig, name: str, timeout: float = 3.0) -> dict[str, Any]:
         code, data = self._worker_request(node, "GET", "/services", timeout_sec=timeout)
@@ -2758,6 +3080,8 @@ class AppManager:
             remove_cmd = f"pc apps remove {name} --node {src}"
             if purge_source:
                 remove_cmd += " --purge-data"
+            if offline_ports:  # not served by this process: usually by the dashboard service
+                offline_ports = self._not_switched_yet(name, dest, offline_ports)
             if offline_ports:
                 return {"ok": False, "phase": "awaiting_ingress", "ports_to_verify": offline_ports,
                         "error": f"Inspect the listed ingress ports. Reload Config from Disk in the dashboard or restart "
@@ -2772,6 +3096,35 @@ class AppManager:
             return {"ok": True, "phase": "complete", "source_cleanup": cleanup}
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             return {"ok": False, "phase": phase, "error": str(exc)}
+
+    def _not_switched_yet(self, name: str, dest: str, ports: list[int]) -> list[int]:
+        """Those of `ports` that the running dashboard on this computer does not send to `dest` yet.
+
+        It reads the saved config again before it answers. Without a dashboard, or with a route that is not this
+        app's own, nothing is certain, so the ports stay in the list.
+        """
+        import urllib.request
+
+        with self.controller.config_lock:
+            port, token = int(self.controller.config.dashboard_port or 0), self.controller.config.auth_token
+        if not port or not token:
+            return ports
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def ask(path: str, **headers: str) -> dict[str, Any]:
+            with opener.open(urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers), timeout=10.0) as resp:
+                data = json.loads(resp.read(4 * 1024 * 1024))
+            return data if isinstance(data, dict) else {}
+
+        try:
+            if "login_required" not in ask("/api/auth/status"):
+                return ports  # another program: it must not see the token
+            routes = [r for r in ask("/api/ingress", Authorization=f"Bearer {token}").get("routes") or [] if isinstance(r, dict)]
+        except (OSError, ValueError, RecursionError):
+            return ports
+        switched = {p for p in ports if (found := [r for r in routes if r.get("listen_port") == p and r.get("enabled")]) and all(
+            r.get("app_name") == name and r.get("target_node") == dest and r.get("running") is True for r in found)}
+        return [p for p in ports if p not in switched]
 
     def move_app(
         self,

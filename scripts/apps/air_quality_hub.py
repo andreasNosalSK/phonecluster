@@ -82,6 +82,9 @@ SANITIZER_OFF_RETRY_SEC = 10.0
 COMMAND_RETRY_SEC = 10.0  # a device that does not answer gets the same command again this often, in a purge with every check
 FAN_REPEAT_SEC = 300.0  # a fan controller that lost its power comes back switched off, and tells nobody
 MQTT_PING_SEC = 45.0
+SLOW_ANSWER_FACTOR = 3  # a device may take three times its timeout for a whole answer
+MAX_CONNECTIONS = 64
+MQTT_LOST_STOP_SEC = 60.0  # nobody can report over MQTT that somebody went in: an ozone or UV-C cycle ends
 MQTT_RETRY_SEC = 5.0  # not longer: somebody may report over MQTT that the room is occupied
 MAX_MQTT_PACKET = 256 * 1024
 MQTT_AVAILABILITY_TOPIC = "phonecluster/aq/availability"
@@ -254,7 +257,62 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.URLError(f"HTTP redirect blocked by SSRF guard ({code})")
 
 
-_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+class _LimitedReader(io.RawIOBase):
+    """What a device answers. A timeout of a socket starts anew with every byte: a printer or camera that sends one byte
+    now and then would keep a thread for ever. So the whole answer gets a limit as well."""
+
+    def __init__(self, sock: Any) -> None:
+        super().__init__()
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._pause = sock.gettimeout()
+        self._until = time.monotonic() + self._pause * SLOW_ANSWER_FACTOR if self._pause else None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> Any:
+        if self._until is not None:
+            left = self._until - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("the device answers too slowly")
+            self._sock.settimeout(min(self._pause, left))
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _LimitedResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self.fp.close()
+        self.fp = io.BufferedReader(_LimitedReader(sock))
+
+
+class _LimitedAnswers:
+    def do_open(self, http_class: Any, req: Any, **kwargs: Any) -> Any:
+        def connection(*args: Any, **options: Any) -> Any:
+            conn = http_class(*args, **options)
+            conn.response_class = _LimitedResponse
+            return conn
+
+        return super().do_open(connection, req, **kwargs)  # type: ignore[misc]
+
+
+class _DeviceHTTPHandler(_LimitedAnswers, urllib.request.HTTPHandler):
+    pass
+
+
+class _DeviceHTTPSHandler(_LimitedAnswers, urllib.request.HTTPSHandler):
+    pass
+
+
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirectHandler(), _DeviceHTTPHandler(), _DeviceHTTPSHandler()
+)
 
 _DISALLOWED_V4_NETS = (
     ipaddress.IPv4Network("169.254.0.0/16"),  # Link-local / Cloud IMDS
@@ -391,6 +449,11 @@ def steady_clock() -> Callable[[], float]:
     source = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)  # BOOTTIME also counts while a phone sleeps
     offset = time.time() - time.clock_gettime(source)
     return lambda: offset + time.clock_gettime(source)
+
+
+def _zone_name(raw: Any) -> str:
+    name = str(raw).strip()[:48]
+    return name if _ZONE_ID_RE.fullmatch(name) else re.sub(r"[^A-Za-z0-9._-]", "_", name)[:48] or "default"
 
 
 def _validate_mqtt_topic(topic: str, *, allow_internal: bool = False) -> str:
@@ -1120,6 +1183,7 @@ class AirQualityHub:
         self._stop = threading.Event()
         self._mqtt_link: MqttLink | None = None
         self._dispatch_queue: collections.deque[tuple[dict[str, Any], dict[str, Any], str]] = collections.deque()
+        self._dispatching: str | None = None  # the device that is being told something
         self._command_retry: dict[str, tuple[str, float]] = {}  # device: command that failed, not again before
         self._purging = False
         self._sent_at: dict[str, float] = {}
@@ -1173,6 +1237,9 @@ class AirQualityHub:
         # Fleet & occupancy state
         self.occupancy: str = "unknown"
         self._occupancy_over_mqtt = False
+        self._occupied_by: set[str] = set()  # sensors that saw somebody and have not said "empty" since
+        self._empty_from = ""  # the sensor that said "empty"; "" if it was a person or a command
+        self._mqtt_lost_at: float | None = None
         self._empty_in_doubt = False  # "empty" came over MQTT, and that connection broke since: somebody may have come in
         self.fleet_state: dict[str, Any] = {
             "online_count": 0,
@@ -1616,16 +1683,34 @@ class AirQualityHub:
         return snap
 
     def _known_occupancy_locked(self) -> str:
-        """What arming and starting may rely on. A cycle that runs is stopped only by a message that the room is not empty."""
-        return "unknown" if self._empty_in_doubt else self.occupancy
+        """What arming and starting may rely on."""
+        return "unknown" if self._doubt_note_locked() else self.occupancy
 
     def _doubt_note_locked(self) -> str:
-        return "; the MQTT connection broke after the room was reported empty, so report it again" if self._empty_in_doubt else ""
+        """Why "empty" no longer counts, or ""."""
+        if self.occupancy != "empty":
+            return ""
+        if self._empty_in_doubt:
+            return "; the MQTT connection broke after the room was reported empty, so report it again"
+        zone = self._zones.get(self._empty_from) if self._empty_from else None
+        if zone is not None and zone["metrics"] and self._clock() - float(zone["received_at"]) > self._stale_after(zone):
+            return f"; sensor {self._empty_from} reported the room empty and has been silent since, so report it again"
+        return ""
 
-    def _apply_occupancy_locked(self, clean: str, now: float, over_mqtt: bool = False) -> None:
+    def _apply_occupancy_locked(self, clean: str, now: float, over_mqtt: bool = False, sensor: str = "") -> None:
+        if clean != "empty":
+            if sensor:
+                self._occupied_by.add(sensor if len(self._occupied_by) < MAX_ZONES else "(others)")
+        elif sensor:
+            self._occupied_by.discard(sensor)
+            if self._occupied_by:
+                return  # one sensor that sees nobody does not outweigh another one that does
+        else:
+            self._occupied_by.clear()
         self.occupancy = clean
         self._occupancy_over_mqtt = over_mqtt
         self._empty_in_doubt = False
+        self._empty_from = sensor
         # Safety interlock: immediately shut off and disarm any open-hazard sanitizer if room is NOT empty!
         if clean != "empty":
             changed = False
@@ -1652,13 +1737,13 @@ class AirQualityHub:
             if changed:
                 self._save_sanitizer_state_locked()
 
-    def set_occupancy(self, state: str, *, over_mqtt: bool = False) -> dict[str, Any]:
+    def set_occupancy(self, state: str, *, over_mqtt: bool = False, sensor: str = "") -> dict[str, Any]:
         clean = str(state or "").strip().lower()
         if clean not in VALID_OCCUPANCY:
             raise ValueError(f"occupancy must be one of {sorted(VALID_OCCUPANCY)}")
         now = self._clock()
         with self._lock:
-            self._apply_occupancy_locked(clean, now, over_mqtt)
+            self._apply_occupancy_locked(clean, now, over_mqtt, sensor)
             snap = self._evaluate_locked(now, dispatch=True)
         self._publish_ha_if_enabled(snap)
         self._notify_subscribers(snap)
@@ -1769,6 +1854,13 @@ class AirQualityHub:
                     raise PermissionError(
                         f"Safety interlock blocked modifying sanitizer '{dev_id}' while state is '{st.get('state')}'"
                     )
+                if st and st.get("off_failed") and existing.get("sanitizer_type") in OPEN_HAZARD_SANITIZER_TYPES and stype not in OPEN_HAZARD_SANITIZER_TYPES:
+                    raise PermissionError(
+                        f"Safety interlock blocked modifying sanitizer '{dev_id}': it did not take the off command and may still run. "
+                        "Its address may be changed, its type may not."
+                    )
+                if st:
+                    st["armed"] = False
             merged = _merge_preserved_secrets(dict(raw), existing) if existing else dict(raw)
             merged["id"] = dev_id
             merged["name"] = str(merged.get("name") or dev_id)[:64]
@@ -1922,6 +2014,7 @@ class AirQualityHub:
         any_purge = False
         safe_to_enter = True
         changed = False
+        deaf = self._empty_in_doubt and self._mqtt_lost_at is not None and now - self._mqtt_lost_at >= MQTT_LOST_STOP_SEC
         for dev_id, dev in self.devices.items():
             if dev.get("type") != "air_sanitizer":
                 continue
@@ -1932,13 +2025,16 @@ class AirQualityHub:
             if st["active"]:
                 if is_open_hazard:
                     safe_to_enter = False
-                if now >= st["max_stop_at"]:
+                ends = "max_runtime_reached" if now >= st["max_stop_at"] else "mqtt_lost" if deaf and is_open_hazard else ""
+                if ends:
                     if dispatch:
+                        if ends == "mqtt_lost":
+                            st["last_abort_reason"] = "The MQTT connection is lost, so nobody can report that the room is occupied"
                         st["active"] = False
                         st["armed"] = False
                         self._dispatch_device_locked(
                             dev,
-                            {"on": False, "state": "off", "reason": "max_runtime_reached"},
+                            {"on": False, "state": "off", "reason": ends},
                             force=True,
                         )
                         if is_open_hazard:
@@ -1982,34 +2078,43 @@ class AirQualityHub:
                     break
                 if self._dispatch_queue:
                     item = self._dispatch_queue.popleft()
+                    self._dispatching = str(item[0]["id"])
             if item is not None:
-                try:
-                    self._execute_device_dispatch(item[0], item[1], item[2])
-                except Exception as exc:
-                    with self._lock:
-                        if item[0].get("type") == "air_sanitizer" and item[1].get("on") is False:
-                            self._note_sanitizer_off_locked(str(item[0].get("id")), False)
-                        self.dispatch_log.appendleft(
-                            {
-                                "ts": round(self._wall_clock(), 2),
-                                "device_id": item[0].get("id", "?"),
-                                "type": item[0].get("type"),
-                                "transport": item[0].get("transport"),
-                                "command": item[1],
-                                "ok": False,
-                                "detail": f"dispatch error: {redact_url(str(exc))[:140]}",
-                            }
-                        )
+                self._dispatch_one(item)
+                with self._dispatch_cond:
+                    self._dispatching = None
+
+    def _dispatch_one(self, item: tuple[dict[str, Any], dict[str, Any], str]) -> None:
+        try:
+            self._execute_device_dispatch(item[0], item[1], item[2])
+        except Exception as exc:
+            with self._lock:
+                if item[0].get("type") == "air_sanitizer" and item[1].get("on") is False:
+                    self._note_sanitizer_off_locked(str(item[0].get("id")), False)
+                self.dispatch_log.appendleft(
+                    {
+                        "ts": round(self._wall_clock(), 2),
+                        "device_id": item[0].get("id", "?"),
+                        "type": item[0].get("type"),
+                        "transport": item[0].get("transport"),
+                        "command": item[1],
+                        "ok": False,
+                        "detail": f"dispatch error: {redact_url(str(exc))[:140]}",
+                    }
+                )
 
     def _enqueue_async_dispatch(self, dev: dict[str, Any], cmd_payload: dict[str, Any], sig: str) -> None:
         item = (dict(dev), dict(cmd_payload), sig)
         with self._dispatch_cond:
             # Only the newest command for a device matters. One that is off holds up the others for seconds, so switching
-            # a sanitizer off goes to the front, and nothing takes such a command out of the queue again.
+            # a sanitizer off waits for no other device, and nothing takes such a command out of the queue again.
             urgent = dev.get("type") == "air_sanitizer" and cmd_payload.get("on") is False
             for old in [q for q in self._dispatch_queue if q[0]["id"] == dev["id"]]:
                 if urgent or dev.get("type") != "air_sanitizer":
                     self._dispatch_queue.remove(old)
+            if urgent and self._dispatching not in (None, dev["id"]):
+                threading.Thread(target=self._dispatch_one, args=(item,), name="airq-off", daemon=True).start()
+                return
             if urgent:
                 self._dispatch_queue.appendleft(item)
             else:
@@ -2295,11 +2400,12 @@ class AirQualityHub:
             raise ValueError("Payload must be a JSON object")
 
         now_clock = self._clock()
+        source = _zone_name(payload.get("zone") or payload.get("source") or "default")
         occ_raw = payload.get("occupancy")
         occ_clean = str(occ_raw).strip().lower() if occ_raw is not None else ""
         if occ_clean in VALID_OCCUPANCY and occ_clean != "empty":
             with self._lock:  # at once: a wrong number further on refuses the message, but somebody is in the room
-                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt)
+                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt, source)
 
         def _opt_float(raw_v: Any, key: str) -> float | None:
             if raw_v is None:
@@ -2317,9 +2423,6 @@ class AirQualityHub:
 
         ts_opt = _opt_float(payload.get("ts"), "ts")
         ts = ts_opt if ts_opt is not None else self._wall_clock()
-        raw_src = str(payload.get("zone") or payload.get("source") or "default").strip()[:48]
-        source = raw_src if _ZONE_ID_RE.fullmatch(raw_src) else re.sub(r"[^A-Za-z0-9._-]", "_", raw_src)[:48] or "default"
-
         warming_all = bool(payload.get("warming_up", False))
         warming_set = {
             _METRIC_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
@@ -2359,7 +2462,7 @@ class AirQualityHub:
 
         with self._lock:
             if occ_clean == "empty":
-                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt)
+                self._apply_occupancy_locked(occ_clean, now_clock, over_mqtt, source)
 
             # Cap distinct zones to prevent unbounded RAM growth from arbitrary zone names
             if source not in self._zones and len(self._zones) >= MAX_ZONES:
@@ -3033,12 +3136,14 @@ class AirQualityHub:
     def _heed_retained_occupancy(self, topic: str, text: str) -> None:
         try:
             state: Any = text
+            sensor = ""
             if topic != "phonecluster/aq/cmd/occupancy":
                 obj = json.loads(text)
                 state = obj.get("occupancy") if isinstance(obj, dict) else None
+                sensor = _zone_name((obj.get("zone") or obj.get("source") if isinstance(obj, dict) else "") or topic.rsplit("/", 1)[-1])
             clean = str(state or "").strip().lower()
             if clean in VALID_OCCUPANCY and clean != "empty":
-                self.set_occupancy(clean, over_mqtt=True)
+                self.set_occupancy(clean, over_mqtt=True, sensor=sensor)
         except (ValueError, RecursionError):
             pass
 
@@ -3046,10 +3151,13 @@ class AirQualityHub:
         with self._lock:
             if self.occupancy == "empty" and self._occupancy_over_mqtt:
                 self._empty_in_doubt = True
+            if self._mqtt_lost_at is None:
+                self._mqtt_lost_at = self._clock()
 
     def _mqtt_connected(self) -> None:
         self._mqtt_publish(MQTT_AVAILABILITY_TOPIC, "online", retain=True)
         with self._lock:
+            self._mqtt_lost_at = None
             self._last_fan_duty = -1  # a broker that restarted lost it
         with self._ha_state_lock:
             self._ha_known.clear()
@@ -3205,6 +3313,50 @@ class _HardenedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._places = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._places.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:  # no thread for it
+            self._places.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._places.release()
+
+
+_HOME_NAMES = (
+    ".local", ".lan", ".home", ".home.arpa", ".internal", ".intranet", ".localdomain", ".localhost", ".cluster", ".ts.net", ".fritz.box",
+)
+
+
+def is_home_address(host_header: str | None, more: tuple[str, ...] = ()) -> bool:
+    """Whether a page asked under an address that only this network has.
+
+    A web page elsewhere can let its own name point to this hub for a moment (DNS rebinding). The browser then takes the
+    hub for a part of that page and hands over what it answers. An IP address or a name of the home network cannot be
+    used like that.
+    """
+    raw = str(host_header or "").strip().lower()
+    name = raw[1:].partition("]")[0] if raw.startswith("[") else raw.partition(":")[0]
+    name = name.rstrip(".")
+    if not name or "." not in name or name.endswith(_HOME_NAMES) or name in more:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
 
 def resolve_api_token(explicit: str | None = None) -> str:
     """Token guarding this service's write API: `explicit`, else `$APP_API_TOKEN` ("" disables writes)."""
@@ -3228,6 +3380,7 @@ def bearer_matches(header_value: str | None, expected: str) -> bool:
 def make_handler(hub: AirQualityHub, api_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     sse_sem = threading.BoundedSemaphore(MAX_SSE_CLIENTS)
     write_token = resolve_api_token(api_token)
+    allowed_hosts = tuple(name.strip().lower() for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip())
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -3296,6 +3449,13 @@ def make_handler(hub: AirQualityHub, api_token: str | None = None) -> type[BaseH
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            host = self.headers.get("Host")
+            if not is_home_address(host, allowed_hosts) and not bearer_matches(self.headers.get("Authorization"), write_token):
+                name = re.sub(r"[^A-Za-z0-9.:-]", "", str(host))[:100]
+                self._send(HTTPStatus.FORBIDDEN, "application/json", json.dumps({"error": (
+                    f"The hub does not know the address {name} and shows nothing there without the access token, because foreign web pages could "
+                    f"read along. Open the hub by its IP address, or set ALLOWED_HOSTS={name.partition(':')[0]} for it.")}).encode("utf-8"))
+                return
             if path == "/":
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", hub.render_html().encode("utf-8"), csp=_PAGE_CSP)
             elif path == "/api/view":

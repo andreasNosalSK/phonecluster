@@ -31,7 +31,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "shlink": ("INITIAL_API_KEY",),
     "minecraft-bedrock": (),
     "steam-barotrauma": (),
-    "steam-palworld": (),
+    "steam-palworld": ("PALWORLD_ADMIN_PASSWORD",),
     "wikijs": (),
     "whoami": (),
     "go-httpbin": (),
@@ -44,7 +44,7 @@ NEW_APPS: dict[str, tuple[str, ...]] = {
     "flowise": (),
     "technitium-dns": ("DNS_SERVER_ADMIN_PASSWORD",),
     "nats": (),
-    "steam-satisfactory": (),
+    "steam-satisfactory": ("SATISFACTORY_ADMIN_PASSWORD",),
     "steam-gmod": (),
 }
 NEW_STACKS = {

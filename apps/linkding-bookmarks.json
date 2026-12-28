@@ -4,10 +4,10 @@
   "mode": "service",
   "category": "notes",
   "tags": ["linkding", "bookmarks", "archive", "knowledge"],
-  "hardware_notes": "Minimal Python/SQLite bookmark manager & web archiver (9092/tcp, ~120 MB RAM). Log in as the generated superuser (`pc apps credentials linkding-bookmarks`).",
+  "hardware_notes": "Minimal Python/SQLite bookmark manager & web archiver (9092/tcp, ~250 MB RAM). Log in as the generated superuser (`pc apps credentials linkding-bookmarks`).",
   "description": "Linkding Self-Hosted Bookmark Manager & Offline Snapshot Archiver (9092/tcp, ARM64)",
   "arch": "arm64",
-  "min_ram_mb": 160,
+  "min_ram_mb": 256,
   "max_ram_mb": 512,
   "max_cpus": 1.5,
   "thermal_pausable": false,
@@ -24,8 +24,9 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "sissbruecker/linkding:latest",
+      "image": "sissbruecker/linkding:1.47.0",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FOWNER", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
       "no_new_privileges": true,
       "pids_limit": 256,
       "mounts": [{ "subpath": "data", "container": "/etc/linkding/data" }],

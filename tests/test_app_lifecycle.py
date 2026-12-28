@@ -61,6 +61,12 @@ class Engine:
         elif args[0] == "inspect" and "--type" in args:
             if self.inspect_fails:
                 raise subprocess.TimeoutExpired(argv, 20)
+            template = args[args.index("--format") + 1]
+            if "{{.Id}}" in template and "{{if .State.Health}}" in template:
+                # The Docker command knows the field as .ID. With .Id it falls back to the plain JSON, where asking
+                # for a field that is not there is an error, and most containers have no Health.
+                out.returncode, out.stderr = 1, 'template: :1:168: executing "" at <.State.Health>: map has no entry for key "Health"'
+                return out
             for name in args[args.index("--format") + 2:]:
                 c = self.box.get(name)
                 if c is None:
@@ -74,9 +80,7 @@ class Engine:
         return out
 
 
-class WorkerRestartTests(unittest.TestCase):
-    """The worker restarts (an update, say) while its containers run on."""
-
+class WorkerFixture(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -105,6 +109,10 @@ class WorkerRestartTests(unittest.TestCase):
         self.sup.start()
         self.addCleanup(self.sup.stop)
         return [c[c.index("--name") + 1] for c in self.eng.calls if c[0] == "run"]
+
+
+class WorkerRestartTests(WorkerFixture):
+    """The worker restarts (an update, say) while its containers run on."""
 
     def test_running_apps_are_kept_with_two_questions_to_the_engine(self) -> None:
         for name in ("web", "db", "mail"):
@@ -219,6 +227,51 @@ class WorkerRestartTests(unittest.TestCase):
         self.assertAlmostEqual(_engine_time('"2026-12-23T11:00:00.123456789+01:00"'), want + 0.123, places=2)
         for bad in ("", '""', "null", '"2026-13-40T10:00:00Z"', "2026-12-23 10:00:00 +0100 CET"):
             self.assertIsNone(_engine_time(bad), bad)
+
+
+class FailedDeployTests(WorkerFixture):
+    """A deploy that fails must not leave anything the Master does not know."""
+
+    def failing(self, name: str, stderr: str = "no space left on device", **extra) -> str:
+        real = self.eng.__call__
+
+        def run(argv, **kw):
+            if argv[1] == "run" and argv[-1] == f"{name}:2":
+                real(argv, **kw)
+                self.eng.box[f"pc-app-{name}"]["status"] = "created"  # what an engine leaves behind
+                return SimpleNamespace(returncode=125, stdout="", stderr=stderr)
+            return real(argv, **kw)
+
+        self.sup._cmd_runner = run
+        code, reply = self.sup.deploy_service({"name": name, "adapter": "tier3_docker", "ports": [],
+                                               "adapters": {"tier3_docker": {"image": f"{name}:2"}}, **extra})
+        self.sup._cmd_runner = self.eng
+        self.assertEqual(code, 500)
+        return reply["error"]
+
+    def test_a_new_app_that_does_not_start_is_not_registered(self) -> None:
+        self.assertIn("'web' was not installed", self.failing("web"))
+        self.assertEqual((self.sup._services, self.eng.box), ({}, {}))
+        self.assertEqual(self.restart(), [])
+
+    def test_the_version_before_runs_again(self) -> None:
+        self.deploy("web")
+        before = self.sup._services["web"]
+        self.assertIn("'web' runs again as it was before", self.failing("web"))
+        self.assertIs(self.sup._services["web"], before)
+        self.assertEqual((before.status, self.eng.box["pc-app-web"]["status"]), ("running", "running"))
+        self.assertEqual(self.restart(), [])
+        self.sup.service_action("web", {"action": "stop"})
+        self.assertIn("is stopped, as it was", self.failing("web"))
+        self.assertEqual(self.restart(), [])
+
+    def test_the_values_only_this_phone_has_are_kept_on_request(self) -> None:
+        self.deploy("web")
+        self.deploy("web", env={}, keep={"keep_env": ["PW", "GONE"], "known_env": []})
+        self.assertEqual(self.sup._services["web"].env["PW"], "secret-ü")
+        self.assertNotIn("keep", self.sup._services["web"].manifest)
+        code, _ = self.sup.deploy_service({"name": "web", "adapters": {"tier3_docker": {"image": "web:1"}}, "keep": {"keep_env": "PW"}})
+        self.assertEqual(code, 400)
 
 
 class AuditTests(unittest.TestCase):

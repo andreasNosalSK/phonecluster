@@ -566,8 +566,10 @@ fi
 mkdir -p "$DEST/config" "$DEST/logs"
 if [ "$CHANNEL" = termux ] && [ -n "${{PREFIX:-}}" ]; then BIN="$PREFIX/bin"; else BIN="$HOME/.local/bin"; fi
 mkdir -p "$BIN"
+# Android has no /usr/bin/env. Programs that Termux:Boot starts do not get the help of Termux's shell with that.
+if [ "$BIN" = "${{PREFIX:-}}/bin" ]; then SH="$PREFIX/bin/sh"; else SH="/usr/bin/env sh"; fi
 cat > "$BIN/phonecluster" <<EOF
-#!/usr/bin/env sh
+#!$SH
 export PHONECLUSTER_CONFIG="\\${{PHONECLUSTER_CONFIG:-$DEST/config/cluster.json}}"
 exec python3 "$DEST/phonecluster_cli.py" "\\$@"
 EOF

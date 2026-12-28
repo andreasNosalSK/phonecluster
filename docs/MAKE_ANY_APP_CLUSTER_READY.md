@@ -80,7 +80,8 @@ share. Point the apps at each other with the placeholders above, because they wi
 
 Stacks can have apps in common. An app that already runs is not started a second time: it stays on its phone with its data,
 login and allowlist, and does not even restart when the stack changes nothing about it. If its phone is off, the stack
-stops before it starts anything. To place it elsewhere on purpose, use `pc apps move` or name a phone with `--node`.
+stops before it starts anything. To place it elsewhere on purpose, use `pc apps move`, or for an app without data name a phone
+with `--node`.
 
 Compose YAML is read without any extra package. The usual subset works: maps, lists, quoted strings,
 `[a, b]` lists, `- KEY=VALUE` environment lists, `|` / `>` text, anchors (`&`, `*`, `<<:`) and comments. Multiple
@@ -177,5 +178,7 @@ Any dedicated server that Valve lets you download anonymously can reuse the Stea
 - `ports`, `min_ram_mb` and `max_ram_mb` for that game.
 
 The launcher ([`scripts/apps/steamcmd_server.sh`](../scripts/apps/steamcmd_server.sh)) checks Valve's SteamCMD bootstrap against a pinned SHA-256, installs or updates the server on every start (`STEAM_UPDATE=0` skips the update), and keeps everything in the app's data folder. Then test it with `python3 tests/container_apps.py run <name>`.
+
+Also try a stop, because many servers save on nothing but their own command: change something, stop the app, and look whether the world file is newer and the next start loads it. The launcher sends SIGTERM unless `stop_server` in the script names another way for the app id (Ctrl-C, a console command, or the game's own API as for Palworld and Satisfactory).
 
 For **Windows-only** Steam dedicated servers (games that only publish a `.exe` server binary, such as `steam-the-forest`, `steam-sons-of-the-forest`, `steam-v-rising`, and `steam-enshrouded`), copy `apps/steam-the-forest.json` instead: its launcher ([`scripts/apps/steamcmd_wine_server.sh`](../scripts/apps/steamcmd_wine_server.sh)) applies the same SHA-256 and argument safety checks, downloads the Windows build anonymously (`+@sSteamCmdForcePlatformType windows`), and runs the `.exe` non-root under headless **Xvfb + Wine** with `cap_drop: ["ALL"]`.

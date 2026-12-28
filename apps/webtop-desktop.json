@@ -26,8 +26,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "lscr.io/linuxserver/webtop:alpine-xfce",
+      "image": "lscr.io/linuxserver/webtop:alpine-xfce-16a5146e-ls9",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FSETID", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 1024,
       "mounts": [{ "subpath": "config", "container": "/config" }],
       "env": {}
     }

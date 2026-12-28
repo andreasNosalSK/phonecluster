@@ -25,8 +25,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "alexxit/go2rtc:latest",
+      "image": "alexxit/go2rtc:1.11.0",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "install_script": "scripts/apps/go2rtc_start.sh",
       "mounts": [{ "subpath": "config", "container": "/config" }],
       "command": ["sh", "/config/go2rtc_start.sh", "/config"]

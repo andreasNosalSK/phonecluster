@@ -36,6 +36,7 @@ from typing import Any, Callable
 
 from .auth import build_signed_auth_headers, safe_json_dumps
 from .config import ClusterConfig, NodeConfig
+from .ssh_host_keys import known_hosts_path, ssh_options
 from .usbhub import (
     DEFAULT_USB_SUBNET_PREFIX,
     SYS_NET_DIR,
@@ -1077,7 +1078,8 @@ def reconcile_phone_ip_via_wifi(
     raw_body = safe_json_dumps(payload).encode("utf-8")
     with controller.config_lock:
         tok = controller.config.token_for_node(node)
-    headers = build_signed_auth_headers(tok, method="POST", path="/usb/reconcile-ip", body=raw_body)
+        term = controller.config.master_term
+    headers = build_signed_auth_headers(tok, method="POST", path="/usb/reconcile-ip", body=raw_body, term=term)
     headers["Content-Type"] = "application/json"
 
     opener = build_worker_opener(allow_plaintext=False)
@@ -2530,6 +2532,7 @@ def verify_node_reboot(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=8",
+                    *ssh_options(node.id, known_hosts_path(getattr(controller, "config", None))),
                     "-p",
                     str(ssh_port),
                     ssh_target,
@@ -2827,6 +2830,7 @@ def verify_node_reboot(
                     "BatchMode=yes",
                     "-o",
                     "ConnectTimeout=8",
+                    *ssh_options(node.id, known_hosts_path(getattr(controller, "config", None))),
                     "-p",
                     str(ssh_port),
                     ssh_target,

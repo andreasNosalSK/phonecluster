@@ -8,7 +8,7 @@
     "kitchenowl",
     "stack"
   ],
-  "hardware_notes": "Grocy knows what you have, Mealie what to cook and KitchenOwl what to buy. Change Mealie's and Grocy's public default logins first.",
+  "hardware_notes": "Grocy knows what you have, Mealie what to cook and KitchenOwl what to buy. Change Mealie's public default login first.",
   "description": "Kitchen: stock, recipes and shopping",
   "services": [
     {

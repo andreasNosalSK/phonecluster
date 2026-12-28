@@ -2936,7 +2936,7 @@ def _run_smoke_test(
 ) -> dict[str, Any]:
     """Run a strict pinned-TLS `/health` smoke test against the onboarded worker."""
     token = config.token_for_node(node)
-    headers = build_signed_auth_headers(token, method="GET", path="/health", body=b"")
+    headers = build_signed_auth_headers(token, method="GET", path="/health", body=b"", term=config.master_term)
     try:
         req = worker_request(
             node,
@@ -4188,6 +4188,16 @@ def run_onboard(
             save_config(staged_cfg, cfg_path)
             stage7["config_saved"] = True
 
+            # `pc sync` below trusts what the phone sends over SSH, so take its SSH keys over USB where that is possible.
+            # Otherwise ask its worker. If that is new or gone too, the keys of an earlier setup would lock the phone out.
+            from .master import MasterController
+            from .ssh_host_keys import known_hosts_path, learn, learn_over_adb, set_known
+
+            by_usb = bool(effective_has_root and target_serial) and learn_over_adb(
+                target_serial, allocated_id, "/data/data/com.termux/files/usr/etc/ssh", cfg_path, cmd_runner=cmd_runner)
+            if not by_usb and not learn(MasterController(staged_cfg), [staged_node]).get(allocated_id):
+                set_known(known_hosts_path(cfg_path), allocated_id, [])
+
             # Run pc sync (code + scoped config + SSH TLS certificate pinning)
             sync_script = repo / "scripts" / "03_sync_cluster.sh"
             sync_argv = ["bash", str(sync_script), "--config", str(cfg_path), "--node-id", allocated_id]
@@ -4618,6 +4628,9 @@ def remove_cluster_node(
         if clean_id in cfg.gateway.quarantined_nodes:
             cfg.gateway.quarantined_nodes = [x for x in cfg.gateway.quarantined_nodes if x != clean_id]
         save_config(cfg, cfg_path)
+        from .ssh_host_keys import known_hosts_path, set_known
+
+        set_known(known_hosts_path(cfg_path), clean_id, [])  # another phone may get this ID
 
     udev_result: Optional[dict[str, Any]] = None
     if purge_udev:

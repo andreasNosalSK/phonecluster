@@ -807,7 +807,8 @@ class TestSecurePairingAndSecurity(unittest.TestCase):
                     headers=build_auth_headers(master_cfg.auth_token),
                     method="POST",
                 )
-                with urllib.request.urlopen(req_open, timeout=20.0) as resp:
+                with mock.patch("phonecluster.dashboard.ensure_master_ssh_key_for_pairing"), \
+                        urllib.request.urlopen(req_open, timeout=20.0) as resp:
                     pinfo = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(pinfo["active"])
                 pin = pinfo["pin"]

@@ -8,7 +8,7 @@
     "homebox",
     "stack"
   ],
-  "hardware_notes": "Kanboard is the queue of broken things, Homebox the parts box. Kiwix shows guides offline after you copy a .zim file, such as iFixit, to its folder. First change Kanboard's public login admin / admin.",
+  "hardware_notes": "Kanboard is the queue of broken things, Homebox the parts box. Kiwix shows guides offline after you copy a .zim file, such as iFixit, to its folder. Kanboard's login: pc apps credentials.",
   "description": "Repair cafe: who is next, repair guides without internet, spare parts",
   "spread": true,
   "services": [

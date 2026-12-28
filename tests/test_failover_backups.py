@@ -427,6 +427,86 @@ class BackupTests(ClusterFixture):
         self.backups._prune(rows, 1, None)
         self.assertTrue(Path(first["path"]).is_file())
 
+    def reinstall(self, node: str, data: dict[str, bytes]) -> None:
+        """Removed with its record, then installed again without its data."""
+        node_before = self.record("db")["node_id"]
+        self.ctrl.apps._remove_app_state("db", node_id=node_before, config_path=self.cfg_path)
+        self.place("db", node, data)
+
+    def test_new_backups_do_not_push_out_the_last_copy_of_an_earlier_installation(self):
+        self.place("db", "w1", {"docker-data/item": b"years of notes"})
+        self.assertTrue(self.backups.run_backup("db")["ok"])
+        self.clock.advance(60)
+        self.cluster.data["w1"]["db"]["docker-data/item"] = b"and one more"
+        real = self.backups.run_backup("db")
+        self.reinstall("w2", {"docker-data/item": b"empty 0"})
+        for n in range(1, 6):  # more often than the retention of 3
+            self.clock.advance(60)
+            self.cluster.data["w2"]["db"]["docker-data/item"] = b"empty %d" % n
+            self.assertTrue(self.backups.run_backup("db")["ok"])
+        archives = self.backups.store().load()["apps"]["db"]["archives"]
+        self.assertEqual([a["node_id"] for a in archives], ["w1", "w2", "w2", "w2"])
+        self.assertEqual(archives[0]["path"], real["path"])
+        self.assertTrue(Path(real["path"]).is_file())
+        row = self.backups.status()["apps"][0]
+        self.assertEqual((row["old_archives"], row["old_size_bytes"], row["old_newest_at"]),
+                         (1, archives[0]["size_bytes"], archives[0]["created_at"]))
+
+    def test_checking_a_removed_app_does_not_spoil_its_backup(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        self.backups.run_backup("db")
+        self.assertTrue(self.backups.run_verify("db")["ok"])
+        self.ctrl.apps._remove_app_state("db", node_id="w1", config_path=self.cfg_path)
+        before = self.backups.store().load()
+        self.assertIn("not deployed any more", self.backups.run_verify("db")["error"])
+        self.assertEqual((self.backups.store().load(), self.alerts.keys()), (before, []))
+
+    def pc(self, *argv: str, typed: str | None = None) -> tuple[int, str]:
+        from phonecluster import cli
+
+        out = io.StringIO()
+        tty = mock.Mock(isatty=lambda: typed is not None)
+        with mock.patch.object(cli, "_reliability_ctrl", return_value=(self.ctrl, self.cfg_path)), mock.patch.object(cli.sys, "stdin", tty), \
+                mock.patch("builtins.input", return_value=typed), redirect_stdout(out), redirect_stderr(out):
+            self.ctrl.app_backups = self.backups
+            code = cli.main(["backup", *argv])
+        return code, out.getvalue()
+
+    def test_backups_of_a_removed_app_are_shown_and_deleted_only_on_request(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        arc = Path(self.backups.run_backup("db")["path"])
+        code, text = self.pc("delete", "db", "--yes")
+        self.assertEqual((code, arc.is_file()), (1, True), "the app is installed: its backups are not old")
+        self.assertIn("belong to the app that is installed now", text)
+        self.ctrl.app_backups = self.backups
+        res = self.ctrl.apps.service_action("db", "remove", node_id="w1", config_path=self.cfg_path)
+        self.assertRegex(" ".join(res["notes"]), "data stays on w1.*pc apps deploy db --node w1.*1 backup stays on the Master.*pc backup delete db")
+        row, = self.backups.status()["apps"]
+        self.assertEqual((row["deployed"], row["health"], row["old_archives"]), (False, "removed", 1))
+        code, text = self.pc("status")
+        self.assertRegex(text, r"(?s)No deployed apps yet.*removed apps.*db: 1 backup, .*pc backup delete db")
+        for typed in (None, "", "yes"):
+            code, text = self.pc("delete", "db", typed=typed)
+            self.assertEqual((code, arc.is_file()), (1, True))
+            self.assertIn("may be the last copy", text)
+        self.assertEqual(self.pc("delete", "db", typed="db")[0], 0)
+        self.assertFalse(arc.parent.exists())
+        self.assertEqual(self.backups.status()["apps"], [])
+
+    def test_only_what_was_shown_and_lies_in_the_backup_folder_is_deleted(self):
+        self.place("db", "w1", {"docker-data/item": b"one"})
+        sid = self.backups.run_backup("db")["snapshot_id"]
+        with self.assertRaisesRegex(ValueError, "Nothing was deleted"):
+            self.backups.delete_old("db", [sid])
+        self.ctrl.apps._remove_app_state("db", node_id="w1", config_path=self.cfg_path)
+        with self.assertRaisesRegex(ValueError, "changed in the meantime"):
+            self.backups.delete_old("db", ["another"])
+        foreign = self.root / "precious.txt"
+        foreign.write_text("x")
+        self.backups.store().update_app("db", lambda e: e["archives"][0].update(path=str(foreign)))
+        self.assertEqual(self.backups.delete_old("db", [sid])["not_deleted"], [str(foreign)])
+        self.assertTrue(foreign.is_file())
+
     def test_run_records_size_skips_unchanged_and_prunes(self):
         self.place("db", "w1", {"docker-data/app.db": _sqlite_bytes(), "docker-data/conf.yaml": b"a: 1\n"})
         first = self.backups.run_backup("db")

@@ -815,7 +815,7 @@ class StorageGuardAndDriftAuditTests(unittest.TestCase):
         self.assertIn("cron: \"0 4 * * 1\"", text)
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("permissions:\n  contents: read", text)
-        self.assertIn("actions/checkout@v4", text)
+        self.assertIn("actions/checkout@v6", text)
         self.assertIn("persist-credentials: false", text)
         self.assertIn("check_app_image_digests", text)
         self.assertIn("compileall", text)

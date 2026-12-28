@@ -24,8 +24,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/ggml-org/llama.cpp:server",
+      "image": "ghcr.io/ggml-org/llama.cpp:server-b13728",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 256,
       "mounts": [{ "subpath": "models", "container": "/models" }],
       "command": ["--host", "0.0.0.0", "--port", "8081"],
       "env": {
@@ -40,8 +43,8 @@
       "start_cmd": "llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
     },
     "tier1_termux": {
-      "pkg": ["clang", "cmake"],
-      "start_cmd": "~/llama.cpp/build/bin/llama-server --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
+      "pkg": ["llama-cpp"],
+      "start_cmd": "S=~/llama.cpp/build/bin/llama-server; [ -x \"$S\" ] || S=llama-server; exec \"$S\" --host 0.0.0.0 --port 8081 -m \"$MODEL_PATH\" -c \"$LLAMA_CTX_SIZE\" -t \"$LLAMA_THREADS\""
     }
   }
 }

@@ -4,7 +4,7 @@
   "mode": "service",
   "category": "printfarm",
   "tags": ["air-quality", "air-quality-hub", "voc", "pm25", "hcho", "co2", "mqtt", "home-assistant", "tuya", "wled", "ventilation", "3dprinting"],
-  "hardware_notes": "Stdlib sensor fusion, hysteresis fan curve, Tuya/HA/WLED/sanitizer hub (8182 HTTP/SSE/Metrics + 8183 TCP); set HA_MQTT_DISCOVERY=TRUE for HA.",
+  "hardware_notes": "Stdlib sensor fusion, hysteresis fan curve, Tuya/HA/WLED/sanitizer hub (8182 HTTP/SSE/Metrics + 8183 TCP); set HA_MQTT_DISCOVERY=TRUE for HA. Anyone who reaches it can read; writing needs the token from pc apps credentials.",
   "description": "Universal Smart Print-Lab & Air-Quality Hub (Sensor Fusion, Hysteresis Control, Sanitizer Interlock, WLED/Tuya/HA Bridge)",
   "arch": "any",
   "min_ram_mb": 128,
@@ -35,6 +35,9 @@
     "tier3_docker": {
       "image": "python:3.12-slim",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "CHOWN", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 128,
       "install_script": "scripts/apps/air_quality_hub.py",
       "mounts": [{ "subpath": "data", "container": "/data" }],
       "command": ["python3", "/data/air_quality_hub.py"],

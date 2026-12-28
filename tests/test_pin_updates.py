@@ -141,6 +141,20 @@ class VersionParsingTests(unittest.TestCase):
         self.assertEqual((parsed.nums, parsed.revision, parsed.family), ((2024, 6, 2), 3, ""))
         self.assertGreater(parsed.key, parse_version("v2024.6.2").key)  # type: ignore[union-attr]
 
+    def test_a_name_before_the_version_and_plain_build_numbers(self) -> None:
+        cases = {
+            "tshock-1.4.5.8-6.2.1": ("tshock--#.#.#", (1, 4, 5, 8), (6, 2, 1)),
+            "server-b13728": ("server-b#", (0,), (13728,)),
+            "latest-ls92": ("latest-ls#", (0,), (92,)),
+            "alpine-xfce-16a5146e-ls9": ("alpine-xfce-ls#", (0,), (9,)),  # the hexadecimal part has no order
+        }
+        for tag, expected in cases.items():
+            with self.subTest(tag=tag):
+                parsed = parse_version(tag)
+                assert parsed is not None
+                self.assertEqual((parsed.family, parsed.nums, parsed.suffix_nums), expected)
+        self.assertTrue(parse_version("server-1.0.0-rc1").prerelease)  # type: ignore[union-attr]
+
     def test_non_version_tags(self) -> None:
         for tag in ("latest", "stable", "main", "java21", "jazzy-ros-base", "alpine-xfce", "sha256-abc",
                     "", "1.0 bad", "../1.0", "1.0|x", "1.0\n", "x" * 200):
@@ -172,6 +186,14 @@ class NewestVersionTests(unittest.TestCase):
         self.assertEqual(self._newest("2.8.4-alpine", tags)[0], "2.10.1-alpine")
         self.assertEqual(self._newest("16-alpine", ["16-alpine", "17-alpine", "17.2-alpine", "18beta1-alpine"])[0],
                          "17-alpine")
+
+    def test_build_numbers_stay_in_their_own_line(self) -> None:
+        tags = ["server-b9999", "server-b13728", "server-cuda-b13999", "full-b14000", "server-v1.0.0-b12359-b1b770d", "server"]
+        self.assertEqual(self._newest("server-b9999", tags), ("server-b13728", True))
+        tags = ["alpine-xfce-ddee7bf4-ls9", "alpine-xfce-16a5146e-ls10", "ubuntu-xfce-16a5146e-ls300", "alpine-xfce-version-16a5146e"]
+        self.assertEqual(self._newest("alpine-xfce-ddee7bf4-ls9", tags)[0], "alpine-xfce-16a5146e-ls10")
+        self.assertEqual(self._newest("tshock-1.4.4.9-5.2.4", ["tshock-1.4.5.8-6.2.1", "vanilla-1.4.6.2", "tshock-latest"])[0],
+                         "tshock-1.4.5.8-6.2.1")
 
     def test_release_lists_compare_across_precision(self) -> None:
         self.assertEqual(self._newest("v2.0.1", ["v2.1", "v2.0.1"], same_precision=False)[0], "v2.1")

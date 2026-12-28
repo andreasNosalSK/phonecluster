@@ -9,7 +9,7 @@
     "ghost-blog",
     "stack"
   ],
-  "hardware_notes": "Plan articles in Kanboard, write in Etherpad, shrink photos in Mazanoke and publish in Ghost. First open /ghost to create the owner, and change Kanboard's public login admin / admin.",
+  "hardware_notes": "Plan articles in Kanboard, write in Etherpad, shrink photos in Mazanoke and publish in Ghost. First open /ghost to create the owner. Kanboard's login: pc apps credentials.",
   "description": "Plan, write and publish a school newspaper",
   "spread": true,
   "services": [

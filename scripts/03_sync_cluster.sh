@@ -306,6 +306,28 @@ if [[ "${DRY_RUN}" -eq 0 && "${SETUP_KEYS}" -eq 1 && "${HAS_REMOTE_NODES}" -eq 1
   ssh-keygen -t ed25519 -N "" -f "${HOME}/.ssh/id_ed25519"
 fi
 
+# The SSH keys of the phones whose keys are known from their verified connection (see phonecluster/ssh_host_keys.py):
+# the value for ssh, then one node ID per line. The other phones are checked by ssh itself, as with any other host.
+KNOWN_HOST_KEYS=""
+if [[ "${DRY_RUN}" -eq 0 && "${HAS_REMOTE_NODES}" -eq 1 ]]; then
+  REMOTE_IDS=()
+  while IFS='|' read -r NODE_ID _ _ _ _ IS_LOCAL_MASTER; do
+    [[ "${IS_LOCAL_MASTER}" == "1" ]] || REMOTE_IDS+=("${NODE_ID}")
+  done <<< "${NODES_PSV}"
+  # The options go first: before Python 3.13, argparse refuses node IDs that follow an option.
+  KNOWN_HOST_KEYS="$(PYTHONPATH="${MODULE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    python3 -m phonecluster.ssh_host_keys --config "${CONFIG_PATH}" -- sync-list "${REMOTE_IDS[@]}" || true)"
+fi
+
+# Sets SSH_KEY_CHECK to the ssh options that accept only the known keys of the current node.
+set_ssh_key_check() {
+  SSH_KEY_CHECK=()
+  if [[ $'\n'"${KNOWN_HOST_KEYS#*$'\n'}"$'\n' == *$'\n'"${NODE_ID}"$'\n'* ]]; then
+    SSH_KEY_CHECK=(-o "HostKeyAlias=${NODE_ID}.phonecluster" -o "UserKnownHostsFile=${KNOWN_HOST_KEYS%%$'\n'*}"
+      -o StrictHostKeyChecking=yes -o UpdateHostKeys=no)
+  fi
+}
+
 pin_node_tls_from_json() {
   local node_id="$1"
   local raw_json="$2"
@@ -452,6 +474,8 @@ sync_remote_node() {
   # Without a limit, a phone that is off can hold up the sync for two minutes, and one that goes off during the
   # sync holds it up forever. Questions may still take longer.
   SSH_SHARED+=(-o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 ${SSH_ASK[@]+"${SSH_ASK[@]}"})
+  set_ssh_key_check
+  SSH_SHARED+=(${SSH_KEY_CHECK[@]+"${SSH_KEY_CHECK[@]}"})
 
   local SQ_NID="'${NODE_ID}'"  # load_config allows only letters, digits, dot, dash and underscore
 
@@ -789,7 +813,8 @@ while IFS='|' read -r NODE_ID HOST SSH_PORT SSH_USER ROLE IS_LOCAL_MASTER <&3; d
   report_jobs 0
   echo "=== Syncing '${NODE_ID}' (${ROLE}) -> ${TARGET}:${SSH_PORT} ==="
   if [[ "${SETUP_KEYS}" -eq 1 ]]; then
-    ssh-copy-id -o ConnectTimeout=10 -p "${SSH_PORT}" -- "${TARGET}"
+    set_ssh_key_check
+    ssh-copy-id -o ConnectTimeout=10 ${SSH_KEY_CHECK[@]+"${SSH_KEY_CHECK[@]}"} -p "${SSH_PORT}" -- "${TARGET}"
   fi
   sync_node_here
   [[ "${SYNC_RC}" -eq 0 ]] || exit "${SYNC_RC}"
@@ -805,3 +830,13 @@ echo "Sync complete! Verify the whole cluster and its encryption with:"
 echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} status"
 echo "  python3 phonecluster_cli.py --config ${CONFIG_PATH} tls status --probe"
 echo "(A running dashboard picks up new certificate pins after 'Reload Config from Disk'.)"
+
+# A dashboard service keeps the code it was started with, and failover and scheduled backups run in there.
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet phonecluster-dashboard 2>/dev/null; then
+  DASHBOARD_SINCE="$(TZ=UTC systemctl show phonecluster-dashboard -p ActiveEnterTimestamp --value 2>/dev/null || true)"
+  if [[ -n "${DASHBOARD_SINCE}" && -n "$(find "${MODULE_ROOT}/phonecluster" -name '*.py' -newermt "${DASHBOARD_SINCE}" -print -quit 2>/dev/null)" ]]; then
+    echo
+    echo "The dashboard still runs the code from before the update, also for failover and backups. Restart it:"
+    echo "  sudo systemctl restart phonecluster-dashboard"
+  fi
+fi

@@ -24,8 +24,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "eclipse-mosquitto:2",
+      "image": "eclipse-mosquitto:2.1.4-alpine",
       "network_mode": "bridge",
+      "cap_drop": ["AUDIT_WRITE", "FOWNER", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW", "SETFCAP", "SETPCAP", "SYS_CHROOT"],
+      "no_new_privileges": true,
+      "pids_limit": 64,
       "install_script": "scripts/apps/mosquitto_start.sh",
       "mounts": [
         { "subpath": "config", "container": "/mosquitto/config" },

@@ -10,7 +10,7 @@
     "java",
     "gaming"
   ],
-  "hardware_notes": "Official Mindustry server jar (6567 tcp+udp) on a stock Java image; the jar is downloaded once and its SHA-256 checked. Fits 2-4 GB phones. Hosts a random map; config persists in data/config.",
+  "hardware_notes": "Official Mindustry server jar (6567 tcp+udp), downloaded once and checked. Fits 2-4 GB phones. Starts on a random map and goes on with it after a restart; delete data/config/saves for a new game. Anyone can join: limit it with --allow-from.",
   "description": "Mindustry Dedicated Multiplayer Server, official v160.8 jar (6567 tcp+udp)",
   "arch": "any",
   "arches": [

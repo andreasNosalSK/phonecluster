@@ -22,8 +22,10 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "ghcr.io/donkie/spoolman:latest",
+      "image": "ghcr.io/donkie/spoolman:0.27.1",
       "network_mode": "bridge",
+      "no_new_privileges": true,
+      "pids_limit": 128,
       "mounts": [
         { "subpath": "data", "container": "/home/app/.local/share/spoolman" }
       ],

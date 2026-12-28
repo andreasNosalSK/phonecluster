@@ -8,7 +8,7 @@
     "spoolman",
     "stack"
   ],
-  "hardware_notes": "People upload models in PsiTransfer without an account and send you the link. Kanboard is the queue, Spoolman the filament stock. First change Kanboard's public login admin / admin.",
+  "hardware_notes": "People upload models in PsiTransfer without an account and send you the link. Kanboard is the queue, Spoolman the filament stock. Kanboard's login: pc apps credentials.",
   "description": "Print jobs for friends or a school: send a file, join the queue",
   "spread": true,
   "services": [

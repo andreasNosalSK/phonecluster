@@ -9,7 +9,7 @@
     "family",
     "tracker"
   ],
-  "hardware_notes": "Tracks a baby's day so everyone at home knows what happened last. Starts with the public login admin / admin: change it right after deploying.",
+  "hardware_notes": "Tracks a baby's day so everyone at home knows what happened last. Log in as admin with the password from pc apps credentials babybuddy.",
   "description": "Baby Buddy: feedings, sleep and nappies (9227/tcp)",
   "arch": "any",
   "arches": [
@@ -44,6 +44,7 @@
   },
   "env_defaults": {
     "TZ": "UTC",
+    "FIRST_PASSWORD": "{{secret:babybuddy}}",
     "PUID": "0",
     "PGID": "0"
   },
@@ -53,11 +54,24 @@
       "network_mode": "bridge",
       "mounts": [
         {
+          "subpath": "launcher",
+          "container": "/opt/phonecluster"
+        },
+        {
           "subpath": "config",
           "container": "/config"
         }
       ],
       "env": {},
+      "install_script": "scripts/apps/first_password_start.sh",
+      "entrypoint": "/bin/sh",
+      "command": [
+        "/opt/phonecluster/first_password_start.sh",
+        "/app/www/public/babybuddy/management/commands/migrate.py",
+        "password=\"admin\"",
+        "password=__import__(\"os\").environ[\"FIRST_PASSWORD\"]",
+        "/init"
+      ],
       "no_new_privileges": true,
       "pids_limit": 256,
       "cap_drop": [

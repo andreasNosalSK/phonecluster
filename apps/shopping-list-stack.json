@@ -7,7 +7,7 @@
     "grocy",
     "stack"
   ],
-  "hardware_notes": "KitchenOwl for the list in the shop, Grocy for stock and best-before dates. Change Grocy's public default login first.",
+  "hardware_notes": "KitchenOwl for the list in the shop, Grocy for stock and best-before dates. Grocy's login: pc apps credentials grocy.",
   "description": "Shopping lists that know what is still in the cupboard",
   "services": [
     {

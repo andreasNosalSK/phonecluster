@@ -877,7 +877,11 @@ class ReleaseMetadataTests(unittest.TestCase):
         containers = (REPO / ".github" / "workflows" / "container-tests.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_call:", containers)
         self.assertIn("uses: ./.github/workflows/container-tests.yml", release)
-        self.assertIn("needs: [plan, test, containers]", release)
+        browsers = (REPO / ".github" / "workflows" / "dashboard-browser.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_call:", browsers)
+        self.assertIn("browser: [chromium, firefox, webkit]", browsers)
+        self.assertIn("uses: ./.github/workflows/dashboard-browser.yml", release)
+        self.assertIn("needs: [plan, test, containers, browsers]", release)
 
 
 if __name__ == "__main__":

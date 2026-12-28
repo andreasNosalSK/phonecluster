@@ -79,6 +79,8 @@ pc doctor                             # Check SSH, TLS, temps, clock skew & batt
 pc update --sync                      # Update to the latest verified release & push to workers
 pc update status                      # Signed release or unsigned code? (trust the key: pc update trust-key)
 pc selftest                           # End-to-end cluster check: TLS, versions, test app via ingress, jobs, backups
+pc report                             # One file for somebody who helps you, without passwords, keys and addresses
+pc fieldtest                          # Guided test on your real phones (docs/FIELD_TEST.md)
 pc backup status                      # Last backup and last verified restore test for every app
 pc backup offsite status              # Encrypted copies of the backups outside the Master (set up: pc backup offsite config)
 pc failover status                    # Which phones are down and what happens to their apps
@@ -193,7 +195,8 @@ Turn on in `cluster.json` and the Master daemon backs up every app that keeps da
 each backup into a throwaway folder, and alerts when a backup fails or gets old. If a phone stays offline past a grace
 period (5 minutes and 3 missed polls by default, so reboots and Wi-Fi blips are ignored), apps without data move to
 another phone by themselves. Apps with data wait for you, with a one-command restore from the newest verified backup.
-When the phone comes back, its old copies are stopped before both can run.
+When the phone comes back, it may start its old copies. The Master stops them as soon as it reaches the phone, normally
+within half a minute, and keeps their data.
 
 ```json
 "backups":  {"enabled": true, "schedule": "daily", "at": "02:30", "retention": 7},

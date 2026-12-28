@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import leftovers
 from .allowfrom import merge_allow_from, validate_allow_from
 from .config import (
     ENV_KEY_RE,
@@ -47,6 +48,7 @@ from .config import (
     validate_node_id,
     validate_thermal_policy,
 )
+from .engine_errors import explain
 from .telemetry import detect_os_environment, find_executable, is_ubuntu_touch_os
 
 LOG = logging.getLogger("phonecluster.supervisor")
@@ -86,6 +88,7 @@ _SAFE_ENTRYPOINT_RE = re.compile(r"^(?:/[A-Za-z0-9._/-]{1,127}|[A-Za-z0-9][A-Za-
 _SAFE_REL_SUBPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 # Holds the short-lived `docker run --env-file` files; no app volume may live in or mount it.
 DOCKER_ENV_FILE_DIR = ".phonecluster-env"
+RESERVE_BYTES = 256 * 1024
 _SAFE_CONTAINER_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*$")
 _SAFE_CAP_NAME_RE = re.compile(r"^[A-Z0-9_]{1,32}$")
 _SAFE_TMPFS_SPEC_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+(?:/[A-Za-z0-9._/@+-]+)*(?::[A-Za-z0-9=,._-]+)?$")
@@ -818,16 +821,27 @@ def bootstrap_script_requires(
                     continue
                 missing_t.append(p)
             if missing_t:
+                # Termux only moves forward as a whole: a new package can need the newest openssl, asks for "any", and
+                # then cannot start on a phone set up before that. Installing it by name also updates it.
+                also = [p for p in ("openssl",) if p not in missing_t and _dpkg_is_installed(p)]
+                pkg_env = {**env, "DEBIAN_FRONTEND": "noninteractive"}
+                keep = ["--force-confdef", "--force-confold"]
+                # If the phone went off during an installation, apt refuses all work until this has run.
+                run_fn(["dpkg", *keep, "--configure", "-a"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       env=pkg_env, timeout=300.0)
                 res = run_fn(
-                    ["pkg", "install", "-y", *missing_t],
+                    ["pkg", "install", "-y", *(f"-oDpkg::Options::={opt}" for opt in keep), "-oAPT::Get::Fix-Broken=true",
+                     *missing_t, *also],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    env=env,
+                    env=pkg_env,
                     timeout=300.0,
                 )
                 if res.returncode != 0:
-                    raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {(res.stderr or res.stdout)[:300]}")
+                    said = [ln for ln in f"{res.stdout or ''}\n{res.stderr or ''}".splitlines()
+                            if ln.strip() and "stable CLI interface" not in ln]
+                    raise RuntimeError(f"pkg bootstrap failed for {missing_t}: {' '.join(said)[-300:]}")
                 logs.append(f"pkg installed: {', '.join(missing_t)}")
 
     return venv_python, logs
@@ -837,6 +851,7 @@ def bootstrap_script_requires(
 # Rolling Log File (max 5 MB x 3 rotated backups) + Bounded Tail Reader
 # ---------------------------------------------------------------------------
 
+_ENV_FILE_RE = re.compile(r"run-[a-z0-9_]{8}\.env")
 _APP_LOG_RE = re.compile(r"(?P<app>.+)\.log(\.[1-9])?")
 
 
@@ -1208,6 +1223,7 @@ class ServiceSupervisor:
         self._previous: dict[str, ManagedService] = {}
         self._service_generations: dict[str, int] = {}
         self._last_inspect_ok: dict[str, bool] = {}
+        self._engine_restarts: dict[str, tuple[str, int]] = {}  # app -> (container, restarts the engine counted)
         # Per running container: main process, its start time, generation and deployment it belongs to, when seen.
         self._container_procs: dict[str, tuple[int, str, int, str, float]] = {}
         self._snapshot_generation: int = 0
@@ -1247,6 +1263,7 @@ class ServiceSupervisor:
         if name is not None:
             self._service_generations[name] = self._service_generations.get(name, 0) + 1
             self._last_inspect_ok.pop(name, None)
+            self._engine_restarts.pop(name, None)
             self._container_procs.pop(name, None)
             self._log_files.pop(name, None)
         self._snapshot_generation += 1
@@ -1343,16 +1360,50 @@ class ServiceSupervisor:
         if self._previous:  # in this file, because it already holds the same settings and passwords
             payload["previous"] = [self._persisted_row(s) for s in self._previous.values()]
         try:
-            self._atomic_write_json(self.services_file, payload)
+            try:
+                self._atomic_write_json(self.services_file, payload)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, errno.EDQUOT) or not self._reserve_file.is_file():
+                    raise
+                self._reserve_file.unlink()  # room for this one file, so that an app can be removed from a full phone
+                self._atomic_write_json(self.services_file, payload)
         except OSError as exc:
             if strict:
                 raise
             LOG.warning("Failed persisting %s: %s", self.services_file, exc)
             return
+        self._keep_reserve()
         try:
             self._atomic_write_json(self.services_backup_file, payload)
         except OSError as exc:
             LOG.warning("Failed persisting %s: %s", self.services_backup_file, exc)
+
+    @property
+    def _reserve_file(self) -> Path:
+        return self.services_file.with_name(".reserve")
+
+    def _keep_reserve(self) -> None:
+        """Hold a little space for the app list. Without it nothing can be removed any more once the storage is full."""
+        path = self._reserve_file
+        if path.exists():
+            return
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(os.urandom(RESERVE_BYTES))  # not zeros: some file systems would not store those
+            except OSError:
+                path.unlink()
+        except OSError:
+            pass  # full already
+
+    def _storage_problem(self) -> str:
+        """Why nothing can be written, or ''. Asked before a running app is replaced: on a full phone it could not start again."""
+        try:
+            self._write_docker_env_file({"ROOM": "x" * 65536}).unlink()
+        except (OSError, ValueError) as exc:
+            return explain(str(exc))
+        return ""
 
     @property
     def services_backup_file(self) -> Path:
@@ -1496,6 +1547,7 @@ class ServiceSupervisor:
 
         With `wait=False` the services start in the background, so the worker can answer requests meanwhile.
         """
+        self._sweep_cut_restores()
         with self._lock:
             self._monitor_stop.clear()
             for svc in self._services.values():
@@ -1517,6 +1569,32 @@ class ServiceSupervisor:
                 self._start_thread.start()
         if wait:
             self._start_waiting_apps()
+
+    def _sweep_cut_restores(self) -> None:
+        """Remove what a restore or a container start left behind when the last worker was killed. Nobody writes there yet."""
+        try:
+            for folder in (self.docker_data_root, self.state_dir / "services"):
+                leftovers.sweep_folders(folder, leftovers.RESTORE_FOLDER, min_age_sec=None)
+            leftovers.sweep(self.docker_data_root / DOCKER_ENV_FILE_DIR, _ENV_FILE_RE, min_age_sec=None)  # they hold logins
+            marks = [] if self.restored_dir.is_symlink() else [p.name for p in self.restored_dir.iterdir()]
+        except OSError:
+            return
+        for name in marks:
+            self._sweep_app_data(name)
+            svc = self._services.get(name)
+            if svc is None or svc.adapter != "tier3_docker":  # only a container start removes the mark
+                with contextlib.suppress(OSError):
+                    os.unlink(self.restored_dir / name)
+
+    def _sweep_app_data(self, name: str, persistent_dir: str = "") -> None:
+        """Remove half-written files of a restore from an app's data."""
+        svc = self._services.get(name)
+        with contextlib.suppress(OSError, ValueError):
+            validate_app_name(name)
+            data = resolve_snap_safe_data_dir(persistent_dir or (svc.persistent_dir if svc else "") or name,
+                                              base_root=self.docker_data_root, create=False)
+            for folder in (data, self.state_dir / "services" / name):
+                leftovers.sweep_tree(folder, leftovers.HALF_RESTORE)
 
     def _await_start_locked(self, svc: ManagedService) -> None:
         svc.status = "restarting"
@@ -2060,6 +2138,7 @@ class ServiceSupervisor:
                     raise ValueError("secret_env must be a JSON object mapping env keys to strings")
                 runtime_secret_env = validate_env_map(raw_sec_env)
             upgrade = self._validate_upgrade(payload.get("upgrade"), adapter, new_only=create_only or require_absent)
+            keep = self._validate_keep(payload.get("keep"))
         except (ValueError, TypeError, OverflowError) as exc:
             return 400, {"error": str(exc)}
 
@@ -2070,7 +2149,7 @@ class ServiceSupervisor:
             return 400, {"error": "Invalid move ID"}
         raw_sec_refs = payload.get("secret_refs")
         secret_refs: list[str] = [str(x).strip() for x in raw_sec_refs if str(x).strip()] if isinstance(raw_sec_refs, list) else []
-        clean_manifest = {k: v for k, v in payload.items() if k not in ("secret_env", "upgrade")}
+        clean_manifest = {k: v for k, v in payload.items() if k not in ("secret_env", "upgrade", "keep")}
         clean_manifest["_deployment_id"] = move_id or (upgrade["deployment_id"] if upgrade else uuid.uuid4().hex)
         svc = ManagedService(
             name=name,
@@ -2105,12 +2184,26 @@ class ServiceSupervisor:
                     kept_env = self._carry_env(existing, svc, upgrade)
                 except ValueError as exc:
                     return 409, {"error": str(exc)}
+            elif keep and existing is not None:  # deployed again: the Master says which values it misses
+                if keep["keep_env"] is not None:
+                    keep["keep_env"] = [n for n in keep["keep_env"] if n in existing.env]
+                kept_env = self._carry_env(existing, svc, keep)
             if adapter == "tier3_docker" and not create_only:
                 # Download first, so a running version stays up meanwhile, and stays if the download fails.
                 problem = self._fetch_image(str(adapter_cfg["image"]).strip())
                 if problem:
                     kept = f" The installed version of '{name}' was not changed." if existing is not None else ""
                     return 500, {"error": problem + kept}
+                problem = self._storage_problem()
+                if problem:
+                    return 507, {"error": f"{problem}. Nothing was changed"}
+            image_kept = ""
+            if existing is not None and adapter == "tier3_docker":
+                image_kept = self._newer_than(existing, str(adapter_cfg["image"]).strip())
+                if image_kept and upgrade:
+                    return 409, {"error": image_kept}
+                if image_kept:
+                    svc.manifest["adapters"] = {**adapters, adapter: {**adapter_cfg, "image": existing.image}}
             # Stop any prior version of this service before re-deploying
             if existing is not None:
                 self._stop_service_internal(name)
@@ -2126,6 +2219,7 @@ class ServiceSupervisor:
 
             replaced: ManagedService | None = None
             with self._lock:
+                undo = self._previous.get(name)
                 self._services[name] = svc
                 if upgrade and existing is not None:
                     replaced = self._previous.get(name)
@@ -2142,7 +2236,10 @@ class ServiceSupervisor:
                 if create_only:
                     return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": svc.to_status_dict()}
 
-            ok, err = self._start_service_internal(name, bootstrap=True)
+            try:
+                ok, err = self._start_service_internal(name, bootstrap=True)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                ok, err = False, str(exc)[:300]
             with self._lock:
                 cur_svc = self._services.get(name)
                 if cur_svc is None:
@@ -2152,12 +2249,47 @@ class ServiceSupervisor:
                 rec = self._status_with_guards(cur_svc)
             if kept_env:
                 rec["kept_env"] = kept_env  # names only
+            if image_kept:
+                rec["image_kept"] = image_kept
             if not ok:
-                return 500, {"error": err or "service deploy failed", "service": rec}
+                err = err or "service deploy failed"
+                if not upgrade and not require_absent:  # those two decide themselves what runs after a failure
+                    err = f"{err.rstrip('. ')}. {self._undo_failed_deploy(cur_svc, existing, undo)}"
+                return 500, {"error": err, "service": rec}
+            if existing is not None and existing.adapter == "tier3_docker" != adapter:
+                self._docker_action(name, "rm")  # it runs without a container now
             if replaced is not None:
                 with contextlib.suppress(RuntimeError):  # the phone is short of processes
                     threading.Thread(target=self._drop_image, args=(replaced.image,), name="old-image", daemon=True).start()
             return 200, {"deployed": True, "node_id": self.worker_state.node_id, "service": rec}
+
+    def _undo_failed_deploy(self, failed: ManagedService, existing: ManagedService | None, previous: ManagedService | None) -> str:
+        """Put back what ran before a deploy that failed, so that the phone and the Master agree. Returns what to tell.
+
+        Without this, a new app stays registered here as failed, and starts by surprise once the cause is gone.
+        """
+        name = failed.name
+        if failed.adapter == "tier3_docker":
+            self._docker_action(name, "rm")
+            self._stop_port_guards(name)
+        else:
+            self._stop_local_supervisor_thread(name)
+        with self._lock:
+            if existing is None:
+                self._services.pop(name, None)
+            else:
+                self._services[name] = existing
+                if previous is not None:
+                    self._previous[name] = previous
+            self._mark_service_mutated_locked(name)
+            self._save_services_locked()
+        if existing is None:
+            return f"'{name}' was not installed"
+        if existing.desired_state != "running":
+            return f"The settings from before were put back. '{name}' is stopped, as it was"
+        ok, err = self._start_service_internal(name)
+        return (f"'{name}' runs again as it was before" if ok else
+                f"'{name}' could not be started again as it was before either: {err}. Try: pc apps start {name}")
 
     @staticmethod
     def _validate_upgrade(raw: Any, adapter: str, *, new_only: bool) -> dict[str, Any]:
@@ -2168,11 +2300,20 @@ class ServiceSupervisor:
         old, new = raw.get("from_deployment_id"), raw.get("deployment_id")
         if not isinstance(old, str) or not isinstance(new, str) or not re.fullmatch(r"[a-f0-9]{32}", new):
             raise ValueError("upgrade needs from_deployment_id and a new deployment_id")
+        return {"from_deployment_id": old, "deployment_id": new, **ServiceSupervisor._validate_keep(raw)}
+
+    @staticmethod
+    def _validate_keep(raw: Any) -> dict[str, Any]:
+        """Names of the settings whose values are carried over from the running version. See `_carry_env`."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise ValueError("keep must be a JSON object")
         keep, known = raw.get("keep_env"), raw.get("known_env") or []
         for names in (keep if keep is not None else [], known):
             if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
                 raise ValueError("keep_env and known_env must be lists of names")
-        return {"from_deployment_id": old, "deployment_id": new, "keep_env": keep, "known_env": known}
+        return {"keep_env": keep, "known_env": known}
 
     @staticmethod
     def _carry_env(old: ManagedService, new: ManagedService, upgrade: dict[str, Any]) -> list[str]:
@@ -2338,6 +2479,12 @@ class ServiceSupervisor:
                     self._mark_service_mutated_locked(clean_name)
                     # With the guard state, so the Master can confirm allow_from on a moved app.
                     return 200, {"ok": True, "action": action, "service": self._status_with_guards(svc)}
+
+            if action in {"start", "restart", "recreate"} and svc.adapter == "tier3_docker":
+                problem = self._storage_problem()
+                if problem:
+                    with self._lock:
+                        return 507, {"ok": False, "error": problem, "service": self._status_with_guards(svc)}
 
             if action == "start":
                 if svc.adapter == "tier3_docker" and svc.status == "running":
@@ -2928,7 +3075,55 @@ class ServiceSupervisor:
         pull = self._pull(eng, image)
         if not pull.done.wait(IMAGE_WAIT_SEC):
             return f"{image} is still downloading and goes on in the background. Deploy again in a few minutes."
-        return f"Could not download {image}: {pull.error.rstrip('.')}." if pull.error else ""
+        return f"Could not download {image}: {explain(pull.error).rstrip('.')}." if pull.error else ""
+
+    def _newer_than(self, old: ManagedService, image: str) -> str:
+        """Why `old`, deployed from a moving tag (`latest`, `16`), must not be replaced by `image` ('' = it may be).
+
+        `latest` can be newer than the version the catalog names, and an app's older version often cannot read
+        files that the newer one already converted. Both images are on this phone, so ask them: the version they
+        carry counts, and the day they were built when that says nothing.
+        """
+        from .pin_updates import parse_image_reference, parse_version
+
+        cfg = (old.manifest.get("adapters") or {}).get("tier3_docker") if old.adapter == "tier3_docker" else None
+        eng = self._container_engine()
+        if eng is None or not isinstance(cfg, dict) or not (cfg.get("mounts") or cfg.get("volumes")):
+            return ""
+        try:
+            ran, wanted = parse_image_reference(old.image), parse_image_reference(image)
+            known, target = parse_version(ran.tag), parse_version(wanted.tag)
+            # `16` moves too, within its line: it can be newer than 16.4
+            line = known is not None and target is not None and known.precision < target.precision and (
+                target.nums[:known.precision] == known.nums)
+            if ran.digest or target is None or not (known is None or line):
+                return ""
+            res = self._cmd_runner(eng.argv(["image", "inspect", old.image, image]), stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=20.0)
+            infos = json.loads(res.stdout or "[]") if res.returncode == 0 else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return ""
+        if not isinstance(infos, list) or len(infos) != 2 or not all(isinstance(i, dict) for i in infos):
+            return ""
+        versions, built = [], []
+        for info in infos:
+            labels = (info.get("Config") or {}).get("Labels") or {}
+            versions.append(parse_version(str(labels.get("org.opencontainers.image.version") or "")))
+            built.append(_engine_time(json.dumps(info.get("Created"))) or 0.0)
+        have, new = versions
+        shorter = min(new.precision, target.precision) if new else 0
+        # Some images only pass on the label of the system they are built on, so it must fit the image's own tag.
+        if have and new and new.nums[:shorter] == target.nums[:shorter] and not have.prerelease and have.family == new.family:
+            shorter = min(have.precision, new.precision)
+            newer = have.nums[:shorter] > new.nums[:shorter]
+            label = have.tag
+        else:
+            newer = min(built) > 978307200 and built[0] > built[1]  # some images carry a made-up date, such as 1980
+            label = f"'{ran.tag or 'latest'}' of {time.strftime('%Y-%m-%d', time.gmtime(built[0]))}"
+        if not newer:
+            return ""
+        return (f"'{old.name}' runs a newer version ({label}) than {wanted.tag} from this PhoneCluster, and an older version "
+                "often cannot read newer data. It stays on its version until an update of PhoneCluster brings a newer one")
 
     def prefetch_images(self, payload: Any) -> tuple[int, dict[str, Any]]:
         """Download images that a template needs next, one after another, in the background.
@@ -3073,8 +3268,8 @@ class ServiceSupervisor:
         if self._docker_action(svc.name, "stop", deployment_id=staged_id):
             return True
         with self._lock:
-            waiting = self._starting.get(svc.name) is svc
-        # An app that still waits for its start may have no container to stop. Removing also succeeds without one.
+            waiting = self._starting.get(svc.name) is svc or svc.status == "failed"
+        # An app that still waits for its start, or could not start, may have no container to stop. Removing also succeeds without one.
         return waiting and self._docker_action(svc.name, "rm")
 
     # ------------------------------------------------------------------
@@ -3227,6 +3422,12 @@ class ServiceSupervisor:
             except Exception as exc:  # pragma: no cover - stop() only closes sockets
                 LOG.warning("Stopping allow_from guard for '%s' failed: %s", name, exc)
 
+    def _port_user(self, port: int, asking: str) -> str:
+        """The other app of this phone that publishes `port`, or ''."""
+        with self._lock:
+            return next((s.name for s in self._services.values() if s.name != asking and s.desired_state != "stopped"
+                         and any(port == (p.get("expose") or p.get("internal")) for p in s.ports)), "")
+
     def _start_docker_service(self, name: str) -> tuple[bool, str]:
         with self._lock:
             svc = self._services.get(name)
@@ -3279,15 +3480,12 @@ class ServiceSupervisor:
                 _stage_script_atomically(stage_base, raw_script_name, script_content, allowed_root=self.docker_data_root)
             mount_args = self._mount_args(pdir, adapter_cfg, create=True)
         except (OSError, ValueError) as exc:
-            with self._lock:
-                svc.status = "failed"
-                svc.last_error = str(exc)
-            return False, str(exc)
+            return _fail(explain(str(exc)))
 
         if svc.bootstrap_pending:
             # Docker rejects a conflicting name. Only a container from this very move may be retried.
             if not self._docker_action(name, "rm", deployment_id=svc.manifest["_deployment_id"]):
-                return False, f"Could not verify the staged container for {name}"
+                return False, f"The container engine did not say in time whether an older container of '{name}' is gone. Try again in a minute"
         else:
             self._docker_action(name, "rm")
 
@@ -3310,7 +3508,7 @@ class ServiceSupervisor:
                     pairs.append((p, loop_port))
                 guards = self._start_port_guards(name, pairs, relay_from)
             except (OSError, ValueError) as exc:
-                return _fail(f"allow_from guard: {exc}")
+                return _fail(explain(f"allow_from guard: {exc}", port_user=lambda port: self._port_user(port, name)))
 
         def _fail_closing_guards(err: str) -> tuple[bool, str]:
             for _info, proxy in guards:
@@ -3333,7 +3531,7 @@ class ServiceSupervisor:
             try:
                 env_file = self._write_docker_env_file(file_env)
             except (OSError, ValueError) as exc:
-                return _fail_closing_guards(f"could not write the container env file: {exc}")
+                return _fail_closing_guards(explain(f"could not write the container env file: {exc}"))
             cmd.extend(["--env-file", str(env_file)])
         for k, v in sorted(base_merged_env.items()):
             if k not in file_env:
@@ -3368,7 +3566,8 @@ class ServiceSupervisor:
                     env_file.unlink()
 
         if res.returncode != 0:
-            return _fail_closing_guards((res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[:300])
+            return _fail_closing_guards(explain((res.stderr or res.stdout or f"docker run exited {res.returncode}").strip()[-2000:],
+                                                port_user=lambda port: self._port_user(port, name)))
 
         cid = (res.stdout or "").strip().splitlines()[0][:24] if (res.stdout or "").strip() else cname
         caveats = self._docker_guard_caveats(eng) if guards else []
@@ -3487,7 +3686,7 @@ class ServiceSupervisor:
         eng = self._container_engine() if wanted else None
         if eng is None:
             return names
-        fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.Id}}|{{json .Created}}|{{json .State.StartedAt}}|'
+        fmt = ('{{.Name}}|{{.State.Status}}|{{.RestartCount}}|{{.ID}}|{{json .Created}}|{{json .State.StartedAt}}|'
                '{{index .Config.Labels "' + RUN_LABEL + '"}}|{{.Image}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}')
         try:
             res = self._cmd_runner(
@@ -3702,6 +3901,7 @@ class ServiceSupervisor:
                 return False
             captured_gen = self._service_generations.get(name, 0)
             captured_dep_id = str(svc_snap.manifest.get("_deployment_id", ""))
+            was_up, captured_start = svc_snap.status in ("running", "restarting"), svc_snap.started_at
             if sample is not None and sample[1:] != (captured_gen, captured_dep_id):
                 return False  # started, stopped or replaced since that inspect: the next round tells
 
@@ -3733,6 +3933,13 @@ class ServiceSupervisor:
                 )
                 if res.returncode != 0:
                     _mark_inspect_failed()
+                    if was_up and "no such" in (res.stderr or "").lower():
+                        with self._lock:
+                            if (self._services.get(name) is svc_snap and self._starting.get(name) is not svc_snap
+                                    and self._service_generations.get(name, 0) == captured_gen
+                                    and svc_snap.started_at == captured_start and svc_snap.status in ("running", "restarting")):
+                                svc_snap.status = "failed"
+                                svc_snap.last_error = f"Its container was removed outside of PhoneCluster. To start it again: pc apps start {name}"
                     return False
                 line = res.stdout or ""
             parts = line.strip().split("|")
@@ -3754,15 +3961,24 @@ class ServiceSupervisor:
                 if cid:
                     svc.pid_or_id = cid
                 svc.restarts = max(svc.restarts, r_cnt)
+                seen_cid, seen_count = self._engine_restarts.get(name, ("", 0))
+                self._engine_restarts[name] = (cid, r_cnt)
+                if d_st == "running" and cid == seen_cid and r_cnt > seen_count:  # the engine started it again after it stopped by itself
+                    svc.started_at = time.time()
                 self._snapshot_generation += 1
                 if svc.status == "thermal_paused" and d_st in {"exited", "created", "paused"}:
                     return True
                 if d_st == "running":
+                    if svc.status == "failed":
+                        svc.last_error = ""
                     svc.status = "running"
                 elif d_st == "restarting":
                     svc.status = "restarting"
-                elif d_st in {"exited", "dead"}:
+                elif d_st in {"exited", "dead"} or (d_st == "created" and was_up and svc.started_at == captured_start):
+                    # "created" after it ran: Podman gave up starting it again. Before that it is only being started.
                     svc.status = "stopped" if svc.desired_state == "stopped" else "failed"
+                    if svc.status == "failed":
+                        svc.last_error = svc.last_error or f"It stopped by itself. Its log may say why: pc apps logs {name}"
             if pid > 0:  # an engine asked over its socket does not tell the PID, and is cheap to ask again
                 self._note_container_process(name, pid, parts[2], captured_gen, captured_dep_id)
             return True
@@ -4320,6 +4536,7 @@ class ServiceSupervisor:
             with self._lock:
                 check_destination()
             dest.parent.mkdir(parents=True, exist_ok=True)
+            leftovers.sweep_folders(dest.parent, re.compile(rf"\.restore-{re.escape(name)}-[a-z0-9_]{{8}}"), min_age_sec=None)
             # A sibling directory gives us a single same-filesystem publication point.
             with tempfile.TemporaryDirectory(prefix=f".restore-{name}-", dir=dest.parent) as tmp:
                 staged = Path(tmp) / "volume"
@@ -4385,6 +4602,7 @@ class ServiceSupervisor:
                 noted.add(sname)
                 self.restored_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (self.restored_dir / sname).touch(mode=0o600)
+                self._sweep_app_data(sname, pdir_map.get(sname, ""))
             bucket = parts[2]
             rel_sub = "/".join(parts[3:])
             if not rel_sub or ".." in parts[3:] or any(p in {"", "."} for p in parts[3:]):
@@ -4416,7 +4634,8 @@ class ServiceSupervisor:
                 continue
 
             target.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+            # A name of our own, because an app may write `.name.random.tmp` files itself.
+            fd, tmp = tempfile.mkstemp(prefix=f".{target.name[:40]}.", suffix=leftovers.RESTORE_MARK, dir=str(target.parent))
             try:
                 with os.fdopen(fd, "wb") as fh:
                     try:

@@ -8,7 +8,7 @@
     "etherpad",
     "stack"
   ],
-  "hardware_notes": "PlantUML draws a Gantt timeline from short text, Kanboard tracks the tasks, Etherpad holds notes the team writes together. First change Kanboard's public login admin / admin.",
+  "hardware_notes": "PlantUML draws a Gantt timeline from short text, Kanboard tracks the tasks, Etherpad holds notes the team writes together. Kanboard's login: pc apps credentials.",
   "description": "Plan a project: timeline, task board and shared notes",
   "spread": true,
   "services": [

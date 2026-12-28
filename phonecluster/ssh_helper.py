@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import validate_chroot_path, validate_node_id
+from .ssh_host_keys import known_hosts_path, ssh_options, ssh_settings
 from .state_vault import _atomic_write_bytes
 
 DEFAULT_CHROOT_PATH = "/data/local/debian"
@@ -228,6 +229,7 @@ def build_ssh_command(
     if chroot:
         argv.append("-t")
 
+    argv.extend(ssh_options(clean_id, known_hosts_path(getattr(controller, "config", None))))
     target = f"{user}@{host}" if user else host
     argv.append(target)
 
@@ -313,6 +315,9 @@ def render_ssh_config(
             lines.append(f"    User {user}")
         if clean_via and role != "master":
             lines.append(f"    ProxyJump {clean_via}")
+        # With a jump host the config is for another computer, which does not have this file.
+        for name, value in [] if clean_via else ssh_settings(nid, known_hosts_path(getattr(controller, "config", None))):
+            lines.append(f"    {name} {value}")
         lines.append("    ServerAliveInterval 30")
         lines.append("    ServerAliveCountMax 3")
         lines.append("")

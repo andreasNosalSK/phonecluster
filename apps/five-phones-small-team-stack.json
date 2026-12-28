@@ -10,7 +10,7 @@
     "mumble-server",
     "stack"
   ],
-  "hardware_notes": "For 5 phones with 1 to 3 GB; DocuSeal takes most, up to 1024 MB. Kanboard has tasks, Etherpad texts, Radicale dates, Mumble voice. First open DocuSeal and change Kanboard's login admin / admin.",
+  "hardware_notes": "For 5 phones with 1 to 3 GB; DocuSeal takes most, up to 1024 MB. Kanboard has tasks, Etherpad texts, Radicale dates, Mumble voice. First open DocuSeal. Kanboard's login: pc apps credentials.",
   "description": "Five phones for a small team: tasks, shared texts, signatures, dates, calls",
   "spread": true,
   "services": [

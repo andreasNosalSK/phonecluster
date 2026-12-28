@@ -1216,6 +1216,31 @@ def prune_old_snapshots(
     return removed
 
 
+def private_master_files(config_path: Path, state_dir: Path, home_dir: Path) -> dict[str, Path]:
+    """What else a replacement Master needs, by the name in the archive. Most of it is secret: only for encrypted copies.
+
+    Left out on purpose: the owner's private SSH key (the phones accept the new Master's own key instead), what a local
+    worker runs, and state that only describes this machine or this moment.
+    """
+    from .ssh_host_keys import KNOWN_HOSTS_NAME
+    from .tls_ca import CA_CERT_FILENAME, CA_KEY_FILENAME, META_FILENAME, resolve_ca_dir
+    from .workertls import CERT_FILENAME, KEY_FILENAME, MASTER_CLIENT_CERT_FILENAME, MASTER_CLIENT_KEY_FILENAME
+
+    cfg_dir, ca_dir = config_path.parent, resolve_ca_dir()
+    with contextlib.suppress(ValueError):
+        ca_dir = home_dir / ca_dir.relative_to(Path.home())
+    files = {f"config/{n}": cfg_dir / n for n in (
+        "cron.json", "failover_state.json", "app_upgrades.json", KNOWN_HOSTS_NAME)}
+    files.update({f"state/{n}": state_dir / n for n in (
+        "secrets.vault", "secrets.key", "remote_access.json", "serial_bridges.json")})
+    files.update({f"identity/{n}": state_dir / "tls" / n for n in (
+        CERT_FILENAME, KEY_FILENAME, MASTER_CLIENT_CERT_FILENAME, MASTER_CLIENT_KEY_FILENAME)})
+    files.update({f"ca/{n}": ca_dir / n for n in (CA_CERT_FILENAME, CA_KEY_FILENAME, META_FILENAME)})
+    files["ssh/known_hosts"] = home_dir / ".ssh" / "known_hosts"
+    files["signers/allowed_signers"] = home_dir / ".config" / "phonecluster" / "allowed_signers"
+    return files
+
+
 def create_master_state_snapshot(
     *,
     snapshot_id: str,
@@ -1231,8 +1256,14 @@ def create_master_state_snapshot(
     current_version: str = "",
     key_bytes: bytes | None = None,
     skip_prune: bool = False,
+    private_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`."""
+    """Archive Master configs, custom profiles, ingress/app state, and update state into `backup_dir`.
+
+    `private_home` adds `private_master_files`, so that a new machine can become this Master.
+    """
+    if private_home is not None and key_bytes is None:
+        raise ValueError("Secrets and private keys are only copied encrypted")
     clean_id = validate_snapshot_id(snapshot_id)
     leftovers.sweep(backup_dir, leftovers.HALF_BACKUP)  # first: it may be what fills the disk
     ok_space, free_mb, _total_mb = check_disk_space(backup_dir, min_free_mb=min_free_disk_mb)
@@ -1268,6 +1299,11 @@ def create_master_state_snapshot(
             entries[f"tls/{cert_name}"] = tls_cert.read_bytes()
             break
 
+    if private_home is not None:
+        for rel, path in private_master_files(config_path, state_dir, private_home).items():
+            if path.is_file() and not path.is_symlink():
+                entries[rel] = path.read_bytes()
+
     ext = ".tar.gz.pcenc" if key_bytes is not None else ".tar.gz"
     archive_file = backup_dir / f"{clean_id}-master{ext}"
     meta = _write_tar_gz_atomically(
@@ -1280,6 +1316,7 @@ def create_master_state_snapshot(
             "from_ref": from_ref,
             "to_ref": to_ref,
             "running_profiles": sorted(set(running_profiles or [])),
+            "private": private_home is not None,
         },
         key_bytes=key_bytes,
     )
@@ -1304,16 +1341,32 @@ def restore_master_state_snapshot(
     repo_root: Path,
     state_dir: Path,
     key_bytes: bytes | None = None,
+    private_home: Path | None = None,
+    skip_config: bool = False,
 ) -> dict[str, Any]:
-    """Verify SHA-256 manifest (and HMAC when encrypted) and atomically restore Master configs and `apps/custom/`."""
+    """Verify SHA-256 manifest (and HMAC when encrypted) and atomically restore Master configs and `apps/custom/`.
+
+    `private_home` also restores `private_master_files`. `skip_config` leaves cluster.json to the caller.
+    """
     manifest, entries = read_and_verify_snapshot_archive(archive_path, key_bytes=key_bytes)
     restored: list[str] = []
     cfg_dir = config_path.parent
     custom_root = (repo_root / "apps" / "custom").resolve()
+    private = private_master_files(config_path, state_dir, private_home) if private_home is not None else {}
 
     for rel, data in sorted(entries.items()):
         if rel == "config/cluster.json":
-            _atomic_write_bytes(config_path, data, mode=0o600)
+            if not skip_config:
+                _atomic_write_bytes(config_path, data, mode=0o600)
+                restored.append(rel)
+        elif rel in private:
+            path = private[rel]
+            if rel == "ssh/known_hosts" and path.is_file() and not path.is_symlink():
+                have = path.read_bytes()
+                new = [line for line in data.splitlines() if line not in have.splitlines()]
+                data = have + (b"" if have.endswith(b"\n") or not have else b"\n") + b"".join(ln + b"\n" for ln in new)
+            ensure_secure_dir(path.parent)
+            _atomic_write_bytes(path, data, mode=0o600)
             restored.append(rel)
         elif rel in {"config/apps_state.json", "config/ingress.json"}:
             _atomic_write_bytes(cfg_dir / rel.split("/", 1)[1], data, mode=0o600)

@@ -15,6 +15,8 @@ import shlex
 import time
 from typing import Any, Callable
 
+from .ssh_host_keys import RENEW_COMMAND, SHARED_KEY_TEXT, UNFINISHED_TEXT, key_problems
+
 LOG = logging.getLogger("phonecluster.attention")
 
 _RANK = {"bad": 0, "warn": 1, "info": 2}  # "info" is good to know: listed last, and never counted or coloured as a problem
@@ -36,16 +38,49 @@ def _ago(ts: Any, now: float) -> str:
     return f"{sec // 86400} days"
 
 
+def settings_copy_problem(offsite: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Why this Master could not be rebuilt if its SD card died now: a title, what to do, and the command for it."""
+    st = offsite.get("settings") or {}
+    if not st.get("phones") or offsite.get("policy_error"):  # the latter has its own message
+        return None
+    lost = "If its SD card dies, every phone and app has to be set up again. "
+    if not offsite.get("configured"):
+        return ("There is no copy of this Master", lost + "A USB stick is enough for one that keeps itself up to date.",
+                "pc backup offsite config --help")
+    if not st.get("included"):
+        return ("The offsite copies leave out this Master itself", lost + "Turn its settings on, they are always encrypted.",
+                "pc backup offsite config --include-settings on")
+    if st.get("same_disk"):
+        return ("The offsite copies are on this Master's own disk", "They are lost together with it. Use another drive.",
+                "pc backup offsite config --help")
+    if not offsite.get("enabled") and (st.get("stale") or not st.get("copies")):
+        return ("Offsite copies are turned off", "There is no current copy of this Master. " + lost.strip(),
+                "pc backup offsite config --enable")
+    if not st.get("copies"):
+        return "There is no copy of this Master yet", lost + "Make the first one now.", "pc backup offsite push"
+    if st.get("stale"):
+        return ("The copy of this Master is out of date", "Changes of the last day or more are not in it.",
+                "pc backup offsite push")
+    return None
+
+
 def collect(*, login_required: bool, backups: dict[str, Any] | None = None, failover: dict[str, Any] | None = None,
             radios: dict[str, Any] | None = None, remote: dict[str, Any] | None = None,
             nodes: list[dict[str, Any]] | None = None, power: dict[str, Any] | None = None,
             offsite: dict[str, Any] | None = None, upgrades: list[dict[str, Any]] | None = None,
-            volume_report: dict[str, Any] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+            volume_report: dict[str, Any] | None = None, ssh_keys: tuple[list[list[str]], list[str]] | None = None,
+            now: float | None = None, replaced: bool = False) -> list[dict[str, Any]]:
     """Problems worth the owner's time, worst first. Inputs that are None were not available."""
     t = time.time() if now is None else float(now)
     items: list[dict[str, Any]] = []
     remote = remote or {}
     remote_on = bool(remote.get("wireguard") or remote.get("tailscale"))
+
+    if replaced:
+        items.append(_item(
+            "replaced", "bad", "Another Master has taken over these phones",
+            "This one no longer controls them. Its schedules, alerts and offsite copies are paused. Turn it off. Only if "
+            "it should be in charge again, run the command here.", command="pc master takeover", tab="settings"))
 
     if not login_required:
         items.append(_item(
@@ -93,6 +128,14 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         elif n.get("overheated") or (n.get("health") or {}).get("overheated"):
             items.append(_item(f"node-hot:{nid}", "warn", f"Phone {nid} is too hot",
                                "New work is held back until it cools down.", tab="overview"))
+        else:
+            h = n.get("health") or {}
+            if h.get("os_env") == "termux" and h.get("has_battery") and not n.get("no_battery") \
+                    and h.get("battery_pct") is None and h.get("temp_c") is None and not h.get("telemetry_stale"):
+                items.append(_item(f"node-blind:{nid}", "warn", f"No battery or temperature reading from {nid}",
+                                   "It cannot be protected from heat or from charging too long. Install the Termux:API app "
+                                   "on the phone from the same place as Termux, and open it once.",
+                                   command="pc doctor", tab="overview"))
         bg = n.get("battery_guard") or {}
         if n.get("online") is not False and not n.get("no_battery") and bg.get("risk_level") in ("warning", "critical"):
             msgs = [str(f.get("message") or "") for f in bg.get("findings") or [] if f.get("message")]
@@ -101,6 +144,15 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
                                ("; ".join(msgs)[:240] + ". " if msgs else "")
                                + "Unplug it from the charger and check the battery for swelling.",
                                tab="overview"))
+
+    groups, unfinished = ssh_keys or ([], [])
+    for group in groups:
+        names = f"{', '.join(group[:-1])} and {group[-1]}"
+        items.append(_item(f"ssh-keys:{group[0]}", "warn", f"{names} have the same SSH key", SHARED_KEY_TEXT,
+                           command=RENEW_COMMAND, tab="overview"))
+    if unfinished and not groups:
+        items.append(_item("ssh-keys-unfinished", "warn", f"New SSH keys for {', '.join(unfinished)} are not finished",
+                           UNFINISHED_TEXT, command=RENEW_COMMAND, tab="overview"))
 
     fo = failover or {}
     if fo.get("policy_error"):
@@ -164,6 +216,10 @@ def collect(*, login_required: bool, backups: dict[str, Any] | None = None, fail
         items.append(_item("offsite-key", "warn", "Save the backup key somewhere else",
                            "It is only on this Master. If the Master dies, nobody can open the offsite copies without it.",
                            command="pc backup offsite key", tab="apps"))
+
+    problem = settings_copy_problem(off)
+    if problem:
+        items.append(_item("settings-copy", "warn", problem[0], problem[1], command=problem[2], tab="apps"))
 
     rv = radios or {}
     bridges = rv.get("bridges") or []
@@ -302,6 +358,11 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
             LOG.debug("attention: %s unavailable", name, exc_info=True)
             return None
 
+    def ssh_keys() -> tuple[list[list[str]], list[str]]:
+        adb = {n.id: n.adb.serial for n in cfg.nodes if n.adb is not None}
+        return key_problems([{"id": n["id"], "host": n.get("host"), "adb": adb.get(n["id"], ""), "health": n.get("health")}
+                             for n in nodes or [] if n.get("id") and n.get("online")])
+
     if radios_view is None:
         from .serial_bridge import dashboard_view as radios_view
     if remote_view is None:
@@ -324,6 +385,9 @@ def gather(controller: Any, *, login_required: bool | None = None, nodes: list[d
         upgrades=(safe("upgrades", lambda: controller.app_upgrades.check_deployed_upgrades(ask_workers=False))
                   if hasattr(controller, "app_upgrades") else None),
         volume_report=cached_volumes,
+        ssh_keys=safe("ssh keys", ssh_keys),
+        replaced=bool(safe("mastership", lambda: controller.mastership.superseded()))
+        if hasattr(controller, "mastership") else False,
     )
 
 

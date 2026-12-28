@@ -8,7 +8,7 @@
     "ntfy-alerts",
     "stack"
   ],
-  "hardware_notes": "Audiobookshelf remembers the place for each person. Change Calibre-Web's public default login first.",
+  "hardware_notes": "Audiobookshelf remembers the place for each person. Calibre-Web's login: pc apps credentials calibre-web.",
   "description": "Audiobooks and e-books for the whole family",
   "services": [
     {

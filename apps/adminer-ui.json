@@ -22,8 +22,11 @@
   },
   "adapters": {
     "tier3_docker": {
-      "image": "adminer:latest",
+      "image": "adminer:6.3.4",
       "network_mode": "bridge",
+      "cap_drop": ["ALL"],
+      "no_new_privileges": true,
+      "pids_limit": 64,
       "mounts": [],
       "env": {}
     }

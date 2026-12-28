@@ -1,9 +1,10 @@
 name: Dashboard browser checks
 
-# Clicks through the dashboard in a real Chromium with fixture data (tests/check_dashboard_controls.py)
-# and runs the Node checks of its JavaScript actions. Playwright and its Chromium build are pinned
-# here and never become runtime dependencies. When a check fails, the Playwright traces are uploaded:
-# they only contain the fixture page, fixture responses and the synthetic "fixture" token.
+# Clicks through the dashboard and the print lab page in real browsers with fixture data: Chromium, Firefox and
+# WebKit (the engine of Safari and of every browser on an iPhone), side by side. Also runs the Node checks of the
+# dashboard's JavaScript actions. Playwright and its browser builds are pinned here and never become runtime
+# dependencies. When a check fails, the Playwright traces are uploaded: they only contain the fixture page, fixture
+# responses and the synthetic "fixture" token.
 
 on:
   pull_request:
@@ -12,6 +13,7 @@ on:
       - "phonecluster/dashboard.py"
       - "tests/check_dashboard_controls.py"
       - "tests/check_dashboard_actions.mjs"
+      - "tests/browser_choice.py"
       - "scripts/apps/printfarm_hub.py"
       - "tests/check_print_page.py"
       - "tests/print_page_fake.py"
@@ -22,24 +24,32 @@ on:
       - "phonecluster/dashboard.py"
       - "tests/check_dashboard_controls.py"
       - "tests/check_dashboard_actions.mjs"
+      - "tests/browser_choice.py"
       - "scripts/apps/printfarm_hub.py"
       - "tests/check_print_page.py"
       - "tests/print_page_fake.py"
       - ".github/workflows/dashboard-browser.yml"
   workflow_dispatch:
+  workflow_call: # release.yml runs these checks in all three browsers before publishing
 
 permissions:
   contents: read
 
 concurrency:
-  group: dashboard-browser-${{ github.event.pull_request.number || github.ref }}
+  group: dashboard-browser-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   browser:
+    name: ${{ matrix.browser }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     env:
+      PC_BROWSER: ${{ matrix.browser }}
       PLAYWRIGHT_VERSION: "1.66.1"
       PC_PLAYWRIGHT_BUNDLED: "1"  # use the pinned Chromium, not one preinstalled on the runner
     steps:
@@ -49,12 +59,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install pinned Playwright and Chromium (test tools only)
+      - name: Install pinned Playwright and its browser (test tools only)
         run: |
           python3 -m venv "$RUNNER_TEMP/pw-venv"
           "$RUNNER_TEMP/pw-venv/bin/pip" install "playwright==$PLAYWRIGHT_VERSION"
-          "$RUNNER_TEMP/pw-venv/bin/python" -m playwright install --with-deps chromium
+          "$RUNNER_TEMP/pw-venv/bin/python" -m playwright install --with-deps "$PC_BROWSER"
       - name: Node checks of dashboard actions
+        if: matrix.browser == 'chromium'  # they need no browser, so once is enough
         run: |
           node --version
           node tests/check_dashboard_actions.mjs
@@ -68,7 +79,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-traces
+          name: playwright-traces-${{ matrix.browser }}
           path: ${{ runner.temp }}/playwright-traces
           retention-days: 7
           if-no-files-found: ignore

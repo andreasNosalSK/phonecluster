@@ -8,7 +8,7 @@
     "kanboard",
     "stack"
   ],
-  "hardware_notes": "Luanti is a free block game on UDP port 30000. Wiki-Go explains the rules and how to join, Kanboard lists the building projects. Both start with admin / admin: change that first.",
+  "hardware_notes": "Luanti is a free block game on UDP port 30000. Wiki-Go explains the rules and how to join, Kanboard lists the building projects. Wiki-Go starts with the login admin / admin: change that first.",
   "description": "A free block world for a class or youth club, with rules and projects",
   "spread": true,
   "services": [

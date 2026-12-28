@@ -8,7 +8,7 @@
     "dokuwiki",
     "stack"
   ],
-  "hardware_notes": "Kiwix needs .zim files (Wikipedia, repair guides). Change Calibre-Web's public default login first.",
+  "hardware_notes": "Kiwix needs .zim files (Wikipedia, repair guides). Calibre-Web's login: pc apps credentials calibre-web.",
   "description": "A library that works without internet",
   "services": [
     {

@@ -43,7 +43,7 @@ def _detect_ipv4_via_sys_net() -> str | None:
     except ImportError:
         return None
     net_dir = Path("/sys/class/net")
-    if not net_dir.exists():
+    if not os.path.exists(net_dir):  # Path.exists raises where Android denies /sys (before Python 3.14)
         return None
     try:
         ifaces = sorted(p.name for p in net_dir.iterdir() if p.is_dir())
@@ -118,7 +118,7 @@ def _detect_interface_broadcasts() -> list[str]:
     except ImportError:
         return []
     net_dir = Path("/sys/class/net")
-    if not net_dir.is_dir():
+    if not os.path.isdir(net_dir):
         return []
     try:
         ifaces = sorted(p.name for p in net_dir.iterdir())
